@@ -239,9 +239,6 @@ pub(crate) fn applicable(sk: &Skill, ultimate: bool, tools: Option<&HashSet<Stri
 }
 
 fn available_skills(ultimate: bool, tools: Option<&HashSet<String>>) -> Vec<Skill> {
-    if tools.is_some_and(|names| !names.contains("skill_load")) {
-        return Vec::new();
-    }
     list()
         .into_iter()
         .filter(|sk| applicable(sk, ultimate, tools))
