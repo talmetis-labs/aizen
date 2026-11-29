@@ -38,6 +38,11 @@ pub(crate) enum CodebaseCmd {
     reason = "Parsed once per invocation; keep the clap command schema and dispatch types unboxed"
 )]
 pub(crate) enum Commands {
+    #[command(hide = true)]
+    McpBroker {
+        #[arg(long)]
+        unattended: bool,
+    },
     /// Stream a chat completion from an OpenAI-compatible endpoint.
     Chat(ChatArgs),
     /// Compact an existing saved session without opening the interactive REPL.
@@ -461,7 +466,7 @@ pub(crate) enum AgentsCmd {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum McpCmd {
-    /// Connect every enabled server and list its tools (shows the `~/.aizen/mcp.json` path).
+    /// Show configured MCP servers without starting them.
     List,
     /// Sign in (OAuth) to a remote server configured with `"auth": "oauth"` — opens your browser.
     Login {
@@ -1728,8 +1733,8 @@ pub(crate) struct AgentArgs {
     #[arg(long, value_name = "SLUG")]
     pub(crate) resume: Option<String>,
     /// Reasoning effort for this run: auto | low | medium | high | xhigh | max. `auto` classifies
-    /// the task the way the REPL classifies a typed turn. Omitted ⇒ the configured
-    /// `reasoning_effort` is used, exactly as before. This flag never writes the config.
+    /// the task the way the REPL classifies a typed turn. Omitted ⇒ Ultimate uses max,
+    /// otherwise the configured `reasoning_effort` is used. This flag never writes the config.
     #[arg(long, value_parser = ["auto", "low", "medium", "high", "xhigh", "max"])]
     pub(crate) effort: Option<String>,
     /// Attach an image for the model to SEE — PNG/JPEG/GIF/WebP, up to 8 MB each. Repeat the flag

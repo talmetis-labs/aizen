@@ -922,6 +922,7 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
     let harness_effort = match args.effort.as_deref() {
         Some("auto") => crate::ui::effort_ui::resolve_turn_effort(task.trim()),
         Some(other) => Some(other.to_string()),
+        None if cli_config::ultimate_enabled() => Some("max".to_string()),
         None => cli_config::load().reasoning_effort,
     };
     let endpoint = cli_config::ResolvedEndpoint {

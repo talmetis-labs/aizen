@@ -189,6 +189,12 @@ async fn main() -> Result<()> {
     if let Some(mode) = cli.sandbox {
         sandbox::set_mode(mode);
     }
+    if let Some(Commands::McpBroker { unattended }) = &cli.command {
+        if *unattended {
+            sandbox::set_process_unattended();
+        }
+        return agent::mcp::run_broker().await;
+    }
     // The client bridge must precede management dispatch and all startup migrations.
     if matches!(
         &cli.command,
@@ -235,7 +241,7 @@ async fn main() -> Result<()> {
         None => return run_menu().await,
     };
     match command {
-        Commands::Assistant { .. } | Commands::Remote { .. } => {
+        Commands::Assistant { .. } | Commands::Remote { .. } | Commands::McpBroker { .. } => {
             unreachable!("handled before startup")
         }
         Commands::Chat(args) => run_chat(args).await,
@@ -345,7 +351,7 @@ async fn main() -> Result<()> {
                 crate::agent::mcp::login(&name).await?;
                 println!(
                     "{}",
-                    style(format!("✓ signed in to '{name}'. Its tools load on your next message (/mcp to verify)."))
+                    style(format!("✓ signed in to '{name}'. Its tools load when requested (aizen apps info {name} to verify)."))
                         .color256(splash::ACCENT)
                 );
                 Ok(())

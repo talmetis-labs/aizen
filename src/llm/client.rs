@@ -989,8 +989,14 @@ fn safe_failure_message(detail: &str) -> String {
         return "provider rejected the request: context_length_exceeded".into();
     }
     let mut message = "provider rejected the request".to_string();
+    if body_blames_effort(&lower) {
+        message.push_str(if effort_value_rejected(&lower) {
+            "; unsupported value for reasoning_effort"
+        } else {
+            "; unsupported parameter reasoning_effort"
+        });
+    }
     for field in [
-        "reasoning_effort",
         "max_completion_tokens",
         "max_tokens",
         "parallel_tool_calls",
@@ -1001,9 +1007,6 @@ fn safe_failure_message(detail: &str) -> String {
             message.push_str("; unsupported parameter ");
             message.push_str(field);
         }
-    }
-    if lower.contains("reasoning effort") && !lower.contains("reasoning_effort") {
-        message.push_str("; unsupported reasoning_effort");
     }
     message
 }
@@ -1568,13 +1571,67 @@ fn body_blames_effort(detail: &str) -> bool {
     d.contains("reasoning_effort") || d.contains("reasoning effort")
 }
 
-/// POST a chat request with WIRE-LEVEL capability fallback: send the body as built; if the
-/// provider 400s SPECIFICALLY because of a field we sent — `reasoning_effort` (unknown, or the tier
-/// out of range), `max_tokens` on a model that wants `max_completion_tokens`, `parallel_tool_calls`
-/// or `tool_choice` on a strict local server, `cache_control` on a gateway that refuses it — rebuild
-/// without that field, remember the model for the rest of the session, and retry. A call can learn
-/// up to `MAX_QUIRK_RETRIES` such fields in a row; any other error propagates unchanged. Quirks
-/// already learned are stripped up front, so each costs one failed call per model, once.
+fn effort_value_rejected(lower: &str) -> bool {
+    [
+        "unsupported value",
+        "invalid value",
+        "supported values",
+        "allowed values",
+        "must be one of",
+        "input should be",
+        "not a valid",
+        "value is not supported",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+}
+
+// Provider validation can reject a tier without rejecting the whole effort field. Learn this
+// per endpoint and model, so the same model name on another gateway keeps its own capabilities.
+const REASONING_TIERS: [&str; 5] = ["max", "xhigh", "high", "medium", "low"];
+
+#[derive(Clone, Copy, Default)]
+struct EffortLimits {
+    rejected: u8,
+    unsupported: bool,
+}
+
+impl EffortLimits {
+    fn resolve(self, requested: &str) -> Option<&str> {
+        if self.unsupported {
+            return None;
+        }
+        let Some(start) = REASONING_TIERS.iter().position(|tier| *tier == requested) else {
+            return Some(requested);
+        };
+        REASONING_TIERS
+            .iter()
+            .enumerate()
+            .skip(start)
+            .find(|(index, _)| self.rejected & (1 << index) == 0)
+            .map(|(_, tier)| *tier)
+    }
+
+    fn reject(&mut self, effort: &str, detail: &str) {
+        if let Some(index) = REASONING_TIERS
+            .iter()
+            .position(|tier| *tier == effort)
+            .filter(|_| effort_value_rejected(&detail.to_ascii_lowercase()))
+        {
+            self.rejected |= 1 << index;
+        } else {
+            self.unsupported = true;
+        }
+    }
+}
+
+type EffortRoutes = std::collections::HashMap<(String, String), EffortLimits>;
+
+fn effort_routes() -> &'static std::sync::Mutex<EffortRoutes> {
+    static ROUTES: std::sync::OnceLock<std::sync::Mutex<EffortRoutes>> = std::sync::OnceLock::new();
+    ROUTES.get_or_init(Default::default)
+}
+
 struct PreparedChatRequest {
     body: ChatRequest,
     wire: Vec<u8>,
@@ -1595,6 +1652,10 @@ impl PreparedChatRequest {
 
     fn apply_quirk(&mut self, quirk: Quirk) -> Result<()> {
         apply_quirk(&mut self.body, quirk);
+        self.rebuild()
+    }
+
+    fn rebuild(&mut self) -> Result<()> {
         self.wire = serde_json::to_vec(&self.body)?;
         crate::llm::media::stage_wire_json(self.wire.len());
         self.request = None;
@@ -1620,6 +1681,24 @@ async fn send_prepared_chat(
     render: bool,
 ) -> Result<reqwest::Response> {
     let mut learned = 0usize;
+    let effort_route = prepared
+        .body
+        .reasoning_effort
+        .as_ref()
+        .map(|_| (url.to_string(), prepared.body.model.clone()));
+    if let (Some(route), Some(current)) = (&effort_route, prepared.body.reasoning_effort.as_deref())
+    {
+        let known = effort_routes()
+            .lock()
+            .ok()
+            .and_then(|routes| routes.get(route).copied())
+            .unwrap_or_default();
+        let resolved = known.resolve(current);
+        if resolved != Some(current) {
+            prepared.body.reasoning_effort = resolved.map(str::to_owned);
+            prepared.rebuild()?;
+        }
+    }
     loop {
         // `with_provider_auth`, NOT bare `bearer_auth`: Anthropic's native surface wants
         // `x-api-key` + `anthropic-version`, and OpenCode zen wants `x-opencode-client`. The
@@ -1657,6 +1736,30 @@ async fn send_prepared_chat(
             Err(e) => e,
         };
         let msg = err.to_string();
+        if matches!(extract_http_status(&msg), Some(400 | 422)) && body_blames_effort(&msg) {
+            if let (Some(route), Some(current)) =
+                (&effort_route, prepared.body.reasoning_effort.as_deref())
+            {
+                let mut limits = EffortLimits::default();
+                limits.reject(current, &msg);
+                if let Ok(mut routes) = effort_routes().lock() {
+                    let known = routes.entry(route.clone()).or_default();
+                    known.rejected |= limits.rejected;
+                    known.unsupported |= limits.unsupported;
+                    limits = *known;
+                }
+                let next = limits.resolve(current).map(str::to_owned);
+                if render {
+                    let value = next.as_deref().unwrap_or("provider default");
+                    crate::ui::tui::note_line(&format!(
+                        "Reasoning effort adjusted to {value} for this provider."
+                    ));
+                }
+                prepared.body.reasoning_effort = next;
+                prepared.rebuild()?;
+                continue;
+            }
+        }
         let quirk = if msg.contains("HTTP 400") {
             quirk_blamed(&msg, &prepared.body)
         } else {
@@ -2921,6 +3024,19 @@ async fn stream_chat_with_tools_eager_live(
     effort: Option<String>,
     cfg: &crate::core::cli_config::CliConfig,
 ) -> Result<ChatTurn> {
+    // A provider can emit an unoffered name. In particular, never speculatively start a
+    // worker withheld for the lead's post-verification closeout turn.
+    let offered_eager = |slot, call: &crate::core::types::ToolCall| {
+        if tools.iter().any(|t| t.function.name == call.function.name) {
+            sink.eager.and_then(|start| start(slot, call))
+        } else {
+            None
+        }
+    };
+    let sink = StreamSink {
+        eager: sink.eager.map(|_| &offered_eager as EagerStartFn<'_>),
+        ..sink
+    };
     // Experimental ChatGPT Codex path — full Responses dialect (not /chat/completions).
     if crate::llm::oauth_codex::is_codex_base_url(base_url) {
         let _ = api_key; // bearer comes from the OAuth token store
@@ -4193,6 +4309,23 @@ pub(crate) mod tests {
             None,
             "a field we never sent cannot be ours"
         );
+    }
+
+    #[test]
+    fn effort_fallback_prefers_the_highest_unrejected_tier() {
+        let mut limits = EffortLimits::default();
+        let detail = safe_failure_message("reasoning_effort: unsupported value max; echoed secret");
+        assert!(!detail.contains("echoed secret"));
+        limits.reject("max", &detail);
+        assert_eq!(limits.resolve("max"), Some("xhigh"));
+        limits.reject("xhigh", "invalid value for reasoning_effort");
+        assert_eq!(limits.resolve("max"), Some("high"));
+        assert_eq!(limits.resolve("low"), Some("low"));
+        limits.reject(
+            "high",
+            &safe_failure_message("unknown parameter reasoning_effort"),
+        );
+        assert_eq!(limits.resolve("max"), None);
     }
 
     #[test]

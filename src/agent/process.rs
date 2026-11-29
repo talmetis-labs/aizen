@@ -49,14 +49,15 @@ const TREE_SETTLE_WINDOW: Duration = Duration::from_secs(30);
 
 /// A bounded byte buffer: appends keep only the most-recent `cap` bytes (a coarse ring).
 ///
-/// `start_offset` is the ABSOLUTE position of `bytes[0]` in the process's whole output stream, so it
+/// `start_offset` is the absolute stream position of the oldest retained byte (at `first`), so it
 /// keeps counting up as the front is dropped. That is what makes an incremental read possible: a
 /// caller holding a cursor can be handed only the bytes it has not seen, and can be told exactly how
 /// many were evicted before it came back — instead of re-reading the full 200 KiB ring every poll.
-struct RingBuf {
+pub(super) struct RingBuf {
     bytes: Vec<u8>,
     cap: usize,
     start_offset: u64,
+    first: usize,
 }
 
 /// One incremental read of a [`RingBuf`], as produced by [`RingBuf::since`].
@@ -73,19 +74,32 @@ struct LogDelta {
 }
 
 impl RingBuf {
-    fn new(cap: usize) -> Self {
+    pub(super) fn new(cap: usize) -> Self {
         RingBuf {
             bytes: Vec::new(),
             cap,
             start_offset: 0,
+            first: 0,
         }
     }
-    fn push(&mut self, data: &[u8]) {
-        self.bytes.extend_from_slice(data);
-        if self.bytes.len() > self.cap {
-            let overflow = self.bytes.len() - self.cap;
-            self.bytes.drain(..overflow);
-            self.start_offset += overflow as u64;
+    pub(super) fn push(&mut self, data: &[u8]) {
+        if data.len() >= self.cap {
+            self.start_offset = self.end_offset() + (data.len() - self.cap) as u64;
+            self.bytes.clear();
+            self.bytes.extend_from_slice(&data[data.len() - self.cap..]);
+            self.first = 0;
+            return;
+        }
+        let grow = (self.cap - self.bytes.len()).min(data.len());
+        self.bytes.extend_from_slice(&data[..grow]);
+        let overwrite = &data[grow..];
+        if !overwrite.is_empty() {
+            let contiguous = (self.cap - self.first).min(overwrite.len());
+            self.bytes[self.first..self.first + contiguous]
+                .copy_from_slice(&overwrite[..contiguous]);
+            self.bytes[..overwrite.len() - contiguous].copy_from_slice(&overwrite[contiguous..]);
+            self.first = (self.first + overwrite.len()) % self.cap;
+            self.start_offset += overwrite.len() as u64;
         }
     }
     /// Absolute offset one past the last retained byte — the cursor a caller resumes from.
@@ -93,13 +107,32 @@ impl RingBuf {
         self.start_offset + self.bytes.len() as u64
     }
     /// The whole retained buffer (the no-cursor read).
-    fn text(&self) -> String {
-        let body = String::from_utf8_lossy(&self.bytes).into_owned();
+    pub(super) fn text(&self) -> String {
+        let body = self.retained_from(0);
         if self.start_offset > 0 {
             format!("…[{} earlier bytes dropped]…\n{body}", self.start_offset)
         } else {
             body
         }
+    }
+    pub(super) fn discarded_bytes(&self) -> u64 {
+        self.start_offset
+    }
+    pub(super) fn into_bytes(mut self) -> Vec<u8> {
+        self.bytes.rotate_left(self.first);
+        self.bytes
+    }
+    fn retained_from(&self, idx: usize) -> String {
+        let (wrapped, front) = self.bytes.split_at(self.first);
+        if idx >= front.len() {
+            return String::from_utf8_lossy(&wrapped[idx - front.len()..]).into_owned();
+        }
+        let front = &front[idx..];
+        if wrapped.is_empty() {
+            return String::from_utf8_lossy(front).into_owned();
+        }
+        // Join before decoding: the wrap boundary can bisect one UTF-8 character.
+        String::from_utf8_lossy(&[front, wrapped].concat()).into_owned()
     }
     /// Only the bytes at or after `cursor`. A cursor below the retained window reports how much was
     /// lost rather than silently presenting a gap as continuous output; a cursor past the end is
@@ -118,7 +151,7 @@ impl RingBuf {
         let from = cursor.max(self.start_offset);
         let idx = (from - self.start_offset) as usize;
         LogDelta {
-            text: String::from_utf8_lossy(&self.bytes[idx..]).into_owned(),
+            text: self.retained_from(idx),
             next_cursor: end,
             dropped_before,
             clamped: false,
@@ -476,7 +509,8 @@ static BACKGROUND_UNSETTLED: Lazy<Arc<UnsettledOwnership>> =
     Lazy::new(|| Arc::new(UnsettledOwnership::new()));
 
 pub(crate) fn check_background_effects() -> Result<()> {
-    if BACKGROUND_UNSETTLED.is_unsettled() {
+    // A recently stopped child can finish draining just after its registry row changes.
+    if !BACKGROUND_UNSETTLED.wait_for_recent_settlement(Duration::from_millis(180)) {
         return Err(anyhow::Error::new(crate::agent::tools::ToolEffectsUnsettled(
             crate::agent::tools::ToolEffectState::UnknownWorker,
         )).context("background process settlement is unknown; inspect/stop owned processes before continuing"));
@@ -546,6 +580,39 @@ impl ProcEntry {
 }
 
 static REGISTRY: Lazy<Mutex<HashMap<String, ProcEntry>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+static STARTING: AtomicUsize = AtomicUsize::new(0);
+
+/// Count starts before releasing the registry lock for OS process setup. Failed starts return
+/// their slot on every exit path; successful starts exchange it for a row under the same lock.
+struct StartSlot<'a>(&'a AtomicUsize);
+
+impl<'a> StartSlot<'a> {
+    fn reserve(reg: &mut HashMap<String, ProcEntry>, starting: &'a AtomicUsize) -> Result<Self> {
+        if reg.len() + starting.load(Ordering::Relaxed) >= MAX_PROCESSES {
+            let victim = reg
+                .iter()
+                .filter(|(_, e)| e._lifetime.released.load(Ordering::Acquire))
+                .min_by_key(|(_, e)| e.finished_at.lock().map(|g| *g).unwrap_or(None))
+                .map(|(k, _)| k.clone());
+            match victim {
+                Some(k) => {
+                    reg.remove(&k);
+                }
+                None => bail!(
+                    "process pool full ({MAX_PROCESSES} running or starting) — wait for a process to exit or stop one"
+                ),
+            }
+        }
+        starting.fetch_add(1, Ordering::Relaxed);
+        Ok(Self(starting))
+    }
+}
+
+impl Drop for StartSlot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// The execution scope of the CALLING tool body. Read per call, not per tool instance: the executor
@@ -615,24 +682,10 @@ fn start(
     // Prune a finished slot if we're at the cap; refuse if everything is still running. Scope-blind
     // on purpose: the cap counts live OS processes, not per-agent entitlements. A finished entry is
     // reclaimable whoever started it — its output has already been reported to its own scope.
-    {
+    let slot = {
         let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-        if reg.len() >= MAX_PROCESSES {
-            let victim = reg
-                .iter()
-                .filter(|(_, e)| e._lifetime.released.load(Ordering::Acquire))
-                .min_by_key(|(_, e)| e.finished_at.lock().map(|g| *g).unwrap_or(None))
-                .map(|(k, _)| k.clone());
-            match victim {
-                Some(k) => {
-                    reg.remove(&k);
-                }
-                None => bail!(
-                    "process pool full ({MAX_PROCESSES} running) — kill one first (process action=kill)"
-                ),
-            }
-        }
-    }
+        StartSlot::reserve(&mut reg, &STARTING)?
+    };
 
     // Strong lifetime admission is feature-gated until every platform can prove settlement.
     // Gate OFF keeps legacy serial background behavior, not a false tree-proof claim.
@@ -762,7 +815,9 @@ fn start(
     let notify = Arc::new((Mutex::new(false), Condvar::new()));
     let finished_at = Arc::new(Mutex::new(None));
 
-    // Monitor: reap the child when it exits, recording the code + done flag (no busy CPU), then wake
+    let exit_wait =
+        crate::core::proctree::ChildExitWait::new(&child.lock().unwrap_or_else(|e| e.into_inner()));
+    // Monitor: reap the child when it exits, recording the code + done flag, then wake
     // any `wait`. `done` is stored BEFORE the notify so a woken waiter always observes the exit.
     {
         let child = Arc::clone(&child);
@@ -796,7 +851,14 @@ fn start(
                             signal_done(&notify);
                             break;
                         }
-                        Ok(None) => std::thread::sleep(Duration::from_millis(60)),
+                        Ok(None) => {
+                            let delay_ms = if started.elapsed() < Duration::from_secs(1) {
+                                30
+                            } else {
+                                250
+                            };
+                            exit_wait.wait(Duration::from_secs(1), Duration::from_millis(delay_ms));
+                        }
                         Err(_) => {
                             // UI observer completion is not proof of physical completion.
                             mark_finished(&finished_at, &done, Instant::now());
@@ -849,10 +911,11 @@ fn start(
         #[cfg(test)]
         fixture_root: root.to_path_buf(),
     };
-    REGISTRY
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(id.clone(), entry);
+    {
+        let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        reg.insert(id.clone(), entry);
+        drop(slot);
+    }
     // Even a server that exits before the next controller iteration creates an opaque interval.
     // Invalidate coverage at admission rather than relying on the loop's later live-process probe.
     if let Some(context) = crate::core::exec_ctx::current() {
@@ -920,6 +983,8 @@ fn kill_tree(entry: &ProcEntry) {
     }
     let mut child = entry.child.lock().unwrap_or_else(|e| e.into_inner());
     crate::core::proctree::kill_tree(&mut child, &entry.containment);
+    let reaped = matches!(child.try_wait(), Ok(Some(_)));
+    drop(child);
     mark_finished(&entry.finished_at, &entry.done, Instant::now());
     entry
         .sandbox
@@ -928,6 +993,10 @@ fn kill_tree(entry: &ProcEntry) {
         .finish(crate::sandbox::runner::Outcome::Exit(None));
     // Wake a `wait` immediately rather than leaving it to sit out its remaining timeout.
     signal_done(&entry.notify);
+    if reaped && matches!(entry.containment.known_quiescent(), Ok(Some(true))) {
+        entry._lifetime.prove_tree_settled();
+        return;
+    }
     if !entry._lifetime.released.load(Ordering::Acquire) {
         let containment = Arc::clone(&entry.containment);
         let lifetime = Arc::clone(&entry._lifetime);
@@ -1392,7 +1461,10 @@ mod tests {
             while !lifetime.released.load(Ordering::Acquire) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            assert!(lifetime.released.load(Ordering::Acquire), "owned process {id} must prove tree/pipe settlement and release ownership before teardown");
+            assert!(
+                lifetime.released.load(Ordering::Acquire),
+                "owned process {id} must prove tree/pipe settlement and release ownership before teardown"
+            );
         }
         REGISTRY
             .lock()
@@ -2086,6 +2158,48 @@ mod tests {
     }
 
     // ── RingBuf offsets ──────────────────────────────────────────────────────
+
+    #[test]
+    fn in_flight_starts_count_towards_the_pool_cap_and_release_on_error() {
+        let mut reg = HashMap::new();
+        let starting = AtomicUsize::new(0);
+        let mut held: Vec<_> = (0..MAX_PROCESSES)
+            .map(|_| StartSlot::reserve(&mut reg, &starting).unwrap())
+            .collect();
+        assert!(StartSlot::reserve(&mut reg, &starting).is_err());
+        held.pop();
+        assert!(StartSlot::reserve(&mut reg, &starting).is_ok());
+        drop(held);
+        assert_eq!(starting.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn ring_wraps_utf8_and_matches_linear_suffix_at_every_cursor() {
+        let mut r = RingBuf::new(11);
+        let mut all = Vec::new();
+        for chunk in [
+            "123456789",
+            "ab",
+            "Việt",
+            "📞",
+            "",
+            "one large write exceeding capacity",
+            "x",
+            "结束",
+        ] {
+            all.extend_from_slice(chunk.as_bytes());
+            r.push(chunk.as_bytes());
+            let first = all.len().saturating_sub(11);
+            for cursor in 0..=all.len() {
+                let delta = r.since(cursor as u64);
+                assert_eq!(
+                    delta.text,
+                    String::from_utf8_lossy(&all[cursor.max(first)..])
+                );
+                assert_eq!(delta.dropped_before, first.saturating_sub(cursor) as u64);
+            }
+        }
+    }
 
     #[test]
     fn ring_offsets_track_absolute_positions() {

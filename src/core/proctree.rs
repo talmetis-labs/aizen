@@ -20,11 +20,56 @@
 //! fails closed, returning owned child/containment when cleanup cannot be verified.
 
 use std::process::{Child, Command};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[path = "proctree_timing.rs"]
 mod timing;
 pub(crate) use timing::{BoundedDeadlines, BoundedTiming};
+
+/// Wait for an exit without holding the child lock needed by shutdown and cancellation.
+/// The caller still reaps the child and decides when to check its deadline or cancel token.
+pub(crate) struct ChildExitWait {
+    #[cfg(windows)]
+    handle: Option<std::os::windows::io::OwnedHandle>,
+}
+
+impl ChildExitWait {
+    pub(crate) fn new(child: &Child) -> Self {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsHandle;
+            Self {
+                handle: child.as_handle().try_clone_to_owned().ok(),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = child;
+            Self {}
+        }
+    }
+
+    pub(crate) fn wait(&self, max_wait: Duration, fallback: Duration) {
+        if max_wait.is_zero() {
+            return;
+        }
+        #[cfg(windows)]
+        if let Some(handle) = &self.handle {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::{
+                Foundation::WAIT_FAILED, System::Threading::WaitForSingleObject,
+            };
+            // Round a sub-millisecond remainder up so it does not turn into a busy poll.
+            let ms = max_wait.as_nanos().div_ceil(1_000_000);
+            let ms = ms.min(u128::from(u32::MAX - 1)) as u32;
+            // SAFETY: the duplicate handle is owned for the duration of the wait.
+            if unsafe { WaitForSingleObject(handle.as_raw_handle(), ms) } != WAIT_FAILED {
+                return;
+            }
+        }
+        std::thread::sleep(fallback.min(max_wait));
+    }
+}
 
 /// `CREATE_NO_WINDOW` (winbase.h): a spawned console child (git.exe, cmd.exe, a build tool) gets no
 /// console window of its own. Applied to every child Aizen spawns through [`prepare`] /
@@ -310,9 +355,8 @@ pub fn kill_tree(child: &mut Child, containment: &Containment) {
 
 /// Kill every process in the containment WITHOUT touching a `Child` handle.
 ///
-/// The async spawn path (verify gate) hands its child to `wait_with_output()`, which consumes it, so
-/// there is no `Child` left to kill when the timeout fires — only `kill_on_drop`, which reaps the
-/// wrapper alone. This kills the tree the wrapper left behind.
+/// The async verifier owns its child in a wait/drain future. On timeout this terminates the
+/// entire tree while the future retains the direct child's wait and pipe ownership.
 pub fn terminate_tree(containment: &Containment) {
     match containment {
         #[cfg(windows)]
@@ -324,26 +368,6 @@ pub fn terminate_tree(containment: &Containment) {
             unsafe { libc_killpg(*pgid, 9) };
         }
         Containment::None => {}
-    }
-}
-
-/// Join a pipe-drain thread with a deadline, returning `(text, timed_out)`.
-///
-/// `JoinHandle::join` has no timeout, so the wait moves onto a channel: the drain thread's result
-/// arrives through `tx`, and a lapsed `recv_timeout` means the thread is still parked on a pipe that
-/// nobody is going to close. We then abandon it — a detached thread blocked in `read` costs one stack
-/// and exits if EOF ever arrives, which beats blocking the caller forever.
-pub fn join_drain<T: Send + Default + 'static>(
-    handle: std::thread::JoinHandle<T>,
-    deadline: Duration,
-) -> (T, bool) {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(handle.join().unwrap_or_default());
-    });
-    match rx.recv_timeout(deadline) {
-        Ok(value) => (value, false),
-        Err(_) => (T::default(), true),
     }
 }
 
@@ -439,10 +463,13 @@ fn latch_bounded_unknown_now() {
 
 /// Only strict bounded bodies latch this; legacy serial UNKNOWN results never block new work.
 pub(crate) fn check_bounded_effects() -> Result<(), BoundedExecutionError> {
-    if bounded_unknown_latched() {
+    if bounded_unknown_latched()
+        || !bounded_cleanup_tracker()
+            .wait_for_recent_settlement(std::time::Duration::from_millis(180))
+    {
         Err(BoundedExecutionError {
             cause: std::io::Error::other(
-                "a bounded child has unverified physical effects until CLI exit",
+                "an owned process or its output workers have not finished cleanup",
             ),
             settlement: BoundedSettlement::Unknown,
         })
@@ -480,6 +507,64 @@ fn quarantine_bounded_body(owner: BoundedOwnership) {
     // Legacy serial callers release only after actual worker tokens finish, but do not claim proof.
 }
 type BoundedLifetime = crate::agent::process::SettlementLifetime<BoundedOwnership>;
+
+fn bounded_cleanup_tracker() -> std::sync::Arc<crate::agent::process::UnsettledOwnership> {
+    use crate::agent::process::UnsettledOwnership;
+    #[cfg(not(test))]
+    {
+        static TRACKER: std::sync::OnceLock<std::sync::Arc<UnsettledOwnership>> =
+            std::sync::OnceLock::new();
+        TRACKER
+            .get_or_init(|| std::sync::Arc::new(UnsettledOwnership::new()))
+            .clone()
+    }
+    #[cfg(test)]
+    {
+        type Trackers = std::collections::HashMap<String, std::sync::Arc<UnsettledOwnership>>;
+        static TRACKERS: std::sync::OnceLock<std::sync::Mutex<Trackers>> =
+            std::sync::OnceLock::new();
+        TRACKERS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entry(crate::core::workspace_txn::test_namespace_key())
+            .or_insert_with(|| std::sync::Arc::new(UnsettledOwnership::new()))
+            .clone()
+    }
+}
+
+/// A reaped wrapper with a real containment handle still has a proof path. Keep the
+/// underlying owners charged until the kernel reports an empty tree and all workers finish.
+fn observe_bounded_cleanup(body: &BoundedBody, tree_already_empty: bool) {
+    let lifetime = body.lifetime.clone();
+    let tracker = bounded_cleanup_tracker();
+    let charge = tracker.track(&lifetime);
+    charge.mark_failed();
+    if tree_already_empty {
+        lifetime.prove_tree_settled();
+        return;
+    }
+    let containment = body.containment.clone();
+    let _ = std::thread::Builder::new()
+        .name("bounded-cleanup".into())
+        .spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                match containment.known_quiescent() {
+                    Ok(Some(true)) => {
+                        lifetime.prove_tree_settled();
+                        return;
+                    }
+                    Ok(Some(false)) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    _ => return,
+                }
+            }
+        });
+    // If the observer cannot prove even the tree, the lifetime retains the owners on drop.
+    // The tracked charge still blocks admission when there is no release receipt.
+}
 
 /// What [`output_bounded`] came back with.
 pub struct BoundedOutput {
@@ -829,6 +914,7 @@ pub(crate) fn output_bounded_spawned_timed(
     let out_pipe = child.stdout.take();
     let err_pipe = child.stderr.take();
     let stdin = child.stdin.take();
+    let exit_wait = ChildExitWait::new(&child);
     let child = Arc::new(Mutex::new(child));
     let containment = Arc::new(containment);
     let lifetime = Arc::new(BoundedLifetime::new(
@@ -892,7 +978,8 @@ pub(crate) fn output_bounded_spawned_timed(
             let _ = input_tx.send(Ok(()));
         }
     }
-    let run_deadline = timing.run_deadline(std::time::Instant::now());
+    let started = Instant::now();
+    let run_deadline = timing.run_deadline(started);
     let mut timed_out = false;
     let mut cleanup_deadline = None;
     let code = loop {
@@ -918,7 +1005,12 @@ pub(crate) fn output_bounded_spawned_timed(
                         "owned child did not exit during bounded cleanup",
                     )));
                 }
-                std::thread::sleep(Duration::from_millis(10).min(remaining));
+                let fallback = if started.elapsed() < Duration::from_secs(1) {
+                    Duration::from_millis(10)
+                } else {
+                    Duration::from_millis(25)
+                };
+                exit_wait.wait(remaining, fallback);
             }
             Err(error) => return Err(body.error(error)),
         }
@@ -931,12 +1023,15 @@ pub(crate) fn output_bounded_spawned_timed(
     let all_workers_done = stdout.is_some() && stderr.is_some() && input_result.is_some();
     let tree_settled = loop {
         match body.containment.known_quiescent() {
-            Ok(Some(true)) => break true,
-            Ok(Some(false)) if std::time::Instant::now() < deadline => std::thread::yield_now(),
-            _ => break false,
+            Ok(Some(false)) if !remaining().is_zero() => {
+                // A live descendant can outlast the wrapper and both pipes. Avoid polling its
+                // Job/process group at full CPU until the shared cleanup deadline expires.
+                std::thread::sleep(Duration::from_millis(5).min(remaining()));
+            }
+            proof => break proof.ok().flatten(),
         }
     };
-    let settlement = if tree_settled && all_workers_done {
+    let settlement = if tree_settled == Some(true) && all_workers_done {
         body.lifetime.prove_tree_settled();
         BoundedSettlement::Proven
     } else {
@@ -944,7 +1039,12 @@ pub(crate) fn output_bounded_spawned_timed(
         if strict_unknown || !all_workers_done {
             body.terminate();
         }
-        latch_bounded_unknown(strict_unknown);
+        if strict_unknown {
+            match tree_settled {
+                Some(empty) => observe_bounded_cleanup(&body, empty),
+                None => latch_bounded_unknown(true),
+            }
+        }
         BoundedSettlement::Unknown
     };
     let output_truncated =
@@ -1688,6 +1788,27 @@ mod tests {
     #[test]
     fn bounded_stdin_start_failure_retains_both_started_drain_owners() -> anyhow::Result<()> {
         assert_bounded_startup_failure(2)
+    }
+
+    #[test]
+    fn bounded_cleanup_guard_reopens_only_after_tree_and_workers_settle() {
+        use std::sync::Arc;
+        let lifetime = Arc::new(crate::agent::process::SettlementLifetime::new((), |_| {
+            panic!("the fixture's owners must be released by proof");
+        }));
+        let drain = lifetime.drain();
+        let charge = bounded_cleanup_tracker().track(&lifetime);
+        charge.mark_failed();
+        lifetime.prove_tree_settled();
+        assert!(
+            check_bounded_effects().is_err(),
+            "an active drain holds the gate"
+        );
+        drop(drain);
+        assert!(
+            check_bounded_effects().is_ok(),
+            "proven cleanup opens the gate"
+        );
     }
 
     #[test]

@@ -609,6 +609,12 @@ impl Tool for SkillInstall {
                 repository, path, reference, name,
             ))?,
         };
+        if sk.ultimate_only && !crate::core::cli_config::ultimate_enabled() {
+            return Ok(format!(
+                "{}\nAvailable in Ultimate mode.",
+                install_report(&sk)
+            ));
+        }
         Ok(format!(
             "{}\n\n{}",
             install_report(&sk),

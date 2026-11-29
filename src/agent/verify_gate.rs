@@ -444,14 +444,30 @@ pub fn plan_ladder(
         });
     }
     for cmd in narrow_tests(root, edited) {
-        ladder.steps.push(Step {
-            rung: Rung::NarrowTest,
-            cmd,
-        });
+        let line = cmd.command_line();
+        if !ladder
+            .steps
+            .iter()
+            .any(|step| step.cmd.command_line() == line)
+        {
+            ladder.steps.push(Step {
+                rung: Rung::NarrowTest,
+                cmd,
+            });
+        }
     }
     if edited.len() >= 2 {
         if let Some(suite) = suite_command(root) {
             let line = suite.command_line();
+            // A project may configure its test script as both the mandatory check and its suite.
+            // Keep the earlier mandatory rung, including its timeout/failure semantics.
+            if ladder
+                .steps
+                .iter()
+                .any(|step| step.cmd.command_line() == line)
+            {
+                return ladder;
+            }
             match measured.get(&line) {
                 Some(ms) if *ms > budget_secs.saturating_mul(1000) => ladder.skipped.push(format!(
                     "{line}: last run took {} s, over the {budget_secs} s verify budget — run it yourself before shipping",
@@ -971,8 +987,13 @@ pub async fn run_completion_ladder_in_context(
     let baseline = source_fingerprint(root);
     let record = load_record(root);
     let mut ladder = plan_ladder(root, edited, timeout_secs, &record.measured_ms);
-    let mut known = detect_verify_commands(root);
-    known.extend(suite_command(root));
+    let known = if commands.is_empty() {
+        Vec::new()
+    } else {
+        let mut known = detect_verify_commands(root);
+        known.extend(suite_command(root));
+        known
+    };
     for command in commands {
         if let Some(step) = ladder
             .steps
@@ -1011,7 +1032,8 @@ pub async fn run_completion_ladder_in_context(
     let custom_timeout = custom_verify_timeout(root);
     let mut last_pass: Option<VerifyGateResult> = None;
     let mut passed_commands = Vec::new();
-    for step in ladder.steps {
+    let count = ladder.steps.len();
+    for (index, step) in ladder.steps.into_iter().enumerate() {
         if crate::core::cancel::current().is_some_and(|c| c.is_cancelled()) {
             return verify_terminated(
                 "verify",
@@ -1050,7 +1072,11 @@ pub async fn run_completion_ladder_in_context(
                 r.duration_ms as u64
             },
         );
-        validate_source_result(&mut r, root, baseline);
+        // The final pass is validated at publication below. Intermediate passes and failed
+        // rungs need their own check, including a timed-out optional suite.
+        if index + 1 != count || !r.passed {
+            validate_source_result(&mut r, root, baseline);
+        }
         if !r.stable {
             return Some(r);
         }
@@ -1107,7 +1133,7 @@ pub async fn init_verify(root: &Path, timeout_secs: u64) -> Vec<String> {
         let _ = save_record(root, &record);
         return lines;
     }
-    for cmd in &cmds {
+    for (index, cmd) in cmds.iter().enumerate() {
         match run_one_verify(root, cmd, timeout_secs, &ctx).await {
             Some(mut r) => {
                 if r.effect_state != crate::agent::tools::ToolEffectState::Settled {
@@ -1115,7 +1141,9 @@ pub async fn init_verify(root: &Path, timeout_secs: u64) -> Vec<String> {
                     lines.push(format!("verify: `{}` incomplete: {}", r.command, r.output));
                     return lines;
                 }
-                validate_source_result(&mut r, root, baseline);
+                if index + 1 != cmds.len() {
+                    validate_source_result(&mut r, root, baseline);
+                }
                 if !r.stable {
                     lines.clear();
                     lines.push(format!("verify: `{}` discarded: {}", r.command, r.output));
@@ -1242,7 +1270,8 @@ pub async fn run_verify_gate_in_context(
     let custom_timeout = custom_verify_timeout(cwd);
     let mut last_pass: Option<VerifyGateResult> = None;
     let mut passed_commands = Vec::new();
-    for cmd in cmds {
+    let count = cmds.len();
+    for (index, cmd) in cmds.into_iter().enumerate() {
         if crate::core::cancel::current().is_some_and(|c| c.is_cancelled()) {
             return verify_terminated(
                 "verify",
@@ -1261,7 +1290,9 @@ pub async fn run_verify_gate_in_context(
                 if r.effect_state != crate::agent::tools::ToolEffectState::Settled {
                     return Some(r);
                 }
-                validate_source_result(&mut r, cwd, baseline);
+                if index + 1 != count || !r.passed {
+                    validate_source_result(&mut r, cwd, baseline);
+                }
                 if !r.stable || !r.passed {
                     return Some(r);
                 }
@@ -1404,6 +1435,34 @@ async fn run_one_verify(
     run_one_verify_owned(cwd, cmd, timeout_secs, ctx, None).await
 }
 
+/// Drain to EOF even after the displayed diagnostic window fills, so a verbose child can exit.
+/// Four bytes per character retain the full displayed tail in any UTF-8 script.
+async fn verify_pipe_tail<R: tokio::io::AsyncRead + Unpin>(
+    pipe: Option<R>,
+) -> std::io::Result<String> {
+    use tokio::io::AsyncReadExt;
+    let Some(mut pipe) = pipe else {
+        return Ok(String::new());
+    };
+    const CHUNK: usize = 16 * 1024;
+    // The last nonblank read may itself end with almost a full chunk of spaces.
+    let mut tail = super::process::RingBuf::new(MAX_OUTPUT_CHARS * 4 + CHUNK + 4);
+    let mut before_blank_run = None;
+    let mut chunk = vec![0u8; CHUNK];
+    loop {
+        let count = pipe.read(&mut chunk).await?;
+        if count == 0 {
+            return Ok(before_blank_run.unwrap_or_else(|| tail.text()));
+        }
+        if chunk[..count].iter().all(u8::is_ascii_whitespace) {
+            before_blank_run.get_or_insert_with(|| tail.text());
+        } else {
+            before_blank_run = None;
+        }
+        tail.push(&chunk[..count]);
+    }
+}
+
 async fn run_one_verify_owned(
     cwd: &Path,
     cmd: &VerifyCommand,
@@ -1432,6 +1491,39 @@ async fn run_one_verify_owned(
             )
         }
     };
+    match sbx
+        .reserve_test_workers_until(Duration::from_secs(timeout_secs.max(1)), cancel.clone())
+        .await
+    {
+        Ok(()) => {}
+        Err(crate::sandbox::WorkWaitError::Cancelled) => {
+            sbx.finish(crate::sandbox::runner::Outcome::Cancelled);
+            return verify_terminated(
+                &command_line,
+                start,
+                VerifyTermination::Cancelled,
+                "verification cancelled while waiting for the shared test budget",
+            );
+        }
+        Err(crate::sandbox::WorkWaitError::TimedOut) => {
+            sbx.finish(crate::sandbox::runner::Outcome::Timeout);
+            return verify_terminated(
+                &command_line,
+                start,
+                VerifyTermination::TimedOut,
+                "verification timed out while waiting for the shared test budget",
+            );
+        }
+        Err(crate::sandbox::WorkWaitError::Unavailable) => {
+            sbx.finish(crate::sandbox::runner::Outcome::SpawnFailed);
+            return verify_terminated(
+                &command_line,
+                start,
+                VerifyTermination::Unavailable,
+                "verification could not acquire the shared machine test budget",
+            );
+        }
+    }
     // OFF deliberately retains the legacy unsupported-platform lifecycle. ON admits each opaque
     // physical body independently; no ancestor/sidecar physical handle may authorize this spawn.
     let admission = if strict {
@@ -1473,7 +1565,7 @@ async fn run_one_verify_owned(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let (child, containment) = match sbx.spawn_contained_tokio() {
+    let (mut child, containment) = match sbx.spawn_contained_tokio_async().await {
         Ok(spawned) => spawned,
         Err(error) => {
             if !error.cleanup_verified() {
@@ -1511,12 +1603,18 @@ async fn run_one_verify_owned(
             quarantine_verify,
         ))
     });
-    // One token covers wait_with_output's child wait AND both pipe drains. Seat it before any
+    // One token covers the child wait AND both pipe drains. Seat it before any
     // polling/proof, and leave it inside the actual future across timeout/cancel cleanup.
     let drain = lifetime.as_ref().map(|lifetime| lifetime.drain());
     let mut waited = Box::pin(async move {
         let _drain = drain;
-        child.wait_with_output().await
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        tokio::try_join!(
+            child.wait(),
+            verify_pipe_tail(stdout),
+            verify_pipe_tail(stderr)
+        )
     });
     let dur = Duration::from_secs(timeout_secs.max(1));
     let outcome = match &cancel {
@@ -1560,7 +1658,7 @@ async fn run_one_verify_owned(
         false
     };
     let audit = match &outcome {
-        Some(Ok(Ok(output))) => crate::sandbox::runner::Outcome::Exit(output.status.code()),
+        Some(Ok(Ok((status, _, _)))) => crate::sandbox::runner::Outcome::Exit(status.code()),
         Some(Ok(Err(_))) => crate::sandbox::runner::Outcome::SpawnFailed,
         Some(Err(_)) => crate::sandbox::runner::Outcome::Timeout,
         None => crate::sandbox::runner::Outcome::Cancelled,
@@ -1588,9 +1686,7 @@ async fn run_one_verify_owned(
         );
     };
     match outcome {
-        Ok(Ok(output)) => {
-            let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
-            let stderr = String::from_utf8_lossy(&output.stderr);
+        Ok(Ok((status, mut combined, stderr))) => {
             if !stderr.trim().is_empty() {
                 if !combined.is_empty() && !combined.ends_with('\n') {
                     combined.push('\n');
@@ -1604,8 +1700,7 @@ async fn run_one_verify_owned(
                     format!("verification failed: wrapper exited with live descendants requiring tree termination; cleanup settled\n{}", tail_chars(combined.trim_end(), MAX_OUTPUT_CHARS)),
                 );
             }
-            if !output.status.success() && looks_like_missing_tool(output.status.code(), &combined)
-            {
+            if !status.success() && looks_like_missing_tool(status.code(), &combined) {
                 return verify_terminated(
                     &command_line,
                     start,
@@ -1614,19 +1709,19 @@ async fn run_one_verify_owned(
                 );
             }
             Some(VerifyGateResult {
-                termination: if output.status.success() {
+                termination: if status.success() {
                     VerifyTermination::Passed
                 } else {
                     VerifyTermination::Failed
                 },
                 source_identity: None,
-                passed_commands: if output.status.success() {
+                passed_commands: if status.success() {
                     vec![command_line.clone()]
                 } else {
                     Vec::new()
                 },
                 background_deferred: false,
-                passed: output.status.success(),
+                passed: status.success(),
                 command: command_line,
                 output: tail_chars(combined.trim_end(), MAX_OUTPUT_CHARS),
                 duration_ms: start.elapsed().as_millis(),
@@ -2360,6 +2455,24 @@ mod tests {
         assert_eq!(tail_chars("short", 4000), "short");
     }
 
+    #[tokio::test]
+    async fn verbose_verify_pipe_drains_to_eof_and_preserves_unicode_diagnostic_tail() {
+        let mut bytes = vec![b'x'; 700_000];
+        let detail = "编译失败📞".repeat(1000);
+        bytes.extend(detail.as_bytes());
+        let output = verify_pipe_tail(Some(bytes.as_slice())).await.unwrap();
+        assert!(output.len() < 33_000 && output.contains("earlier bytes dropped"));
+        assert!(output.ends_with(&detail));
+        bytes.resize(bytes.len() + 200_000, b' ');
+        let padded = verify_pipe_tail(Some(bytes.as_slice())).await.unwrap();
+        assert!(padded.trim_end().ends_with(&detail));
+        let spaces = vec![b' '; 200_000];
+        assert!(verify_pipe_tail(Some(spaces.as_slice()))
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
     #[test]
     fn shapes_cargo_errors_deduped_and_capped() {
         // 3 error blocks, one duplicated header, plus warnings — dedup + count, keep ≤5 lines each.
@@ -2494,6 +2607,38 @@ src/lib.ts(3,1): error TS2304: Cannot find name 'foo'.
             vec![VerifyCommand::Cargo],
             "untrusted verify.json ignored: {cmds:?}"
         );
+    }
+
+    #[test]
+    fn mandatory_check_matching_the_suite_is_planned_once() {
+        use crate::core::config::{EnvGuard, TEST_HOME_LOCK};
+        use crate::core::file_placement::tests::TestDir;
+        let _lock = TEST_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let temp = TestDir::new();
+        let home = temp.path().join("home");
+        let root = temp.path().join("project");
+        let _env = EnvGuard::set([("AIZEN_HOME", &home)]);
+        std::fs::create_dir_all(root.join(".aizen")).unwrap();
+        std::fs::write(
+            root.join(".aizen/verify.json"),
+            r#"{"commands":["echo test"],"suite":"echo test"}"#,
+        )
+        .unwrap();
+        let ctx = ExecutionContext::default().with_placement(
+            crate::core::file_placement::PlacementContext::new(root.clone(), home).unwrap(),
+        );
+        crate::core::exec_ctx::with_current(ctx, || {
+            crate::agent::mcp::trust_project().unwrap();
+            let plan = plan_ladder(
+                &root,
+                &[root.join("a"), root.join("b")],
+                10,
+                &BTreeMap::new(),
+            );
+            assert_eq!(plan.steps.len(), 1);
+            assert_eq!(plan.steps[0].rung, Rung::Typecheck);
+            assert_eq!(plan.steps[0].cmd.command_line(), "echo test");
+        });
     }
 
     #[test]

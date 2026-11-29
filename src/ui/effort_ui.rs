@@ -135,11 +135,8 @@ fn apply_effort_choice(idx: usize) {
     let msg = match idx {
         ULTIMATE => {
             cfg.ultimate = Some(true);
-            // Pinned as well as flagged: `ultimate_enabled` is what forces max at turn time, and
-            // this is what `/effort status` and the next slider open both read back.
-            cfg.reasoning_effort = Some("max".to_string());
-            cfg.auto_effort = Some(false);
-            "✦ ultimate ON — max reasoning effort every turn + prefers launching workflows for fan-out-able tasks.".to_string()
+            "✦ ultimate ON — strongest available reasoning, focused delegation and verification."
+                .to_string()
         }
         1..=5 => {
             let tier = ["", "low", "medium", "high", "xhigh", "max"][idx];
@@ -179,9 +176,14 @@ pub(crate) fn effort_status_report() {
         .reasoning_effort
         .as_deref()
         .unwrap_or("(none — omitted)");
+    let ultimate = if cli_config::ultimate_enabled_in(&cfg) {
+        "on (requests max, falls back to the provider's supported effort)"
+    } else {
+        "off"
+    };
     tui::emit_line(
         &style(format!(
-            "effort: auto-detect {auto} · fixed reasoning_effort {fixed}\n\
+            "Ultimate {ultimate} · regular effort: auto-detect {auto}, fixed {fixed}\n\
              /effort auto|off · /effort low|medium|high (pins it, turns auto off) · /effort none (clear)"
         ))
         .dim()
@@ -234,16 +236,17 @@ mod tests {
     /// The slider's top stop is a real stop. It used to fall through to the catch-all arm, so
     /// dragging to `ultimate` and pressing Enter turned auto-detect ON — the opposite of the label.
     #[test]
-    fn the_top_stop_turns_ultimate_on_rather_than_auto() {
+    fn the_top_stop_uses_max_and_preserves_the_regular_effort_pin() {
         let _g = isolated("on");
+        apply_effort_choice(3);
 
         apply_effort_choice(ULTIMATE);
 
         let cfg = cli_config::load();
         assert_eq!(cfg.ultimate, Some(true));
-        assert_eq!(cfg.reasoning_effort.as_deref(), Some("max"));
+        assert_eq!(cfg.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(cfg.auto_effort, Some(false));
-        assert!(cli_config::ultimate_enabled());
+        assert_eq!(resolve_turn_effort("hi").as_deref(), Some("max"));
         // And the slider reopens where it was left, which it could not do before either.
         assert_eq!(effort_slider_start(), ULTIMATE);
     }

@@ -19,6 +19,38 @@ fn record(task: &TaskContext, token: EvidenceToken, result: CheckResult) -> Resu
     task.record_check(token, "cargo check", "workspace", "source-v1", result)
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_check_paths_preserve_pending_work_and_match_the_original_receipt() {
+    let req = |root: &str| Requirement::Check {
+        command: "npm test".into(),
+        root: root.into(),
+        source_identity: None,
+    };
+    let task = requested(req(r"C:\work\checkout"));
+    let old = task.evidence_capture().unwrap();
+    let mut rows = task.effective_items();
+    rows[0].status = Status::Done;
+    let id = rows[0].id.clone();
+    task.replace_with_requirements(
+        rows.clone(),
+        vec![(id.clone(), req(r"\\?\C:\work\checkout"))],
+    )
+    .unwrap();
+    assert!(task
+        .replace_with_requirements(rows, vec![(id, req(r"C:\work\different"))])
+        .is_err());
+    task.record_check(
+        old,
+        "npm test",
+        "C:/work/checkout",
+        "verified-source",
+        CheckResult::Pass,
+    )
+    .unwrap();
+    assert!(task.is_complete());
+}
+
 #[test]
 fn completion_request_waits_for_matching_evidence_without_repeat_update() {
     let task = requested(check());
@@ -103,10 +135,20 @@ fn omitted_pending_or_weakened_check_never_disappears() {
         ..task.snapshot().items[0].clone()
     }];
     let id = rows[0].id.clone();
-    task.replace_with_requirements(rows, vec![(id, Requirement::Report)])
-        .unwrap();
+    let before = task.snapshot();
+    assert!(task
+        .replace_with_requirements(rows, vec![(id, Requirement::Report)])
+        .is_err());
+    assert_eq!(task.snapshot(), before);
     task.record_report().unwrap();
     assert!(!task.is_complete());
+    let token = task.evidence_capture().unwrap();
+    let Requirement::Check { command, root, .. } = token.requirement().clone() else {
+        panic!("original check was lost")
+    };
+    task.record_check(token, command, root, "original", CheckResult::Pass)
+        .unwrap();
+    assert!(task.is_complete());
 }
 
 #[test]

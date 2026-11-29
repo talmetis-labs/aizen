@@ -7,6 +7,30 @@ development log lives in that monorepo's history.
 
 ## [Unreleased]
 
+## [0.7.6]
+
+### Added
+- Share a local MCP server between CLI terminals in the same workspace when its configuration
+  and sandbox policy match. The broker queues calls to each server and reaps idle server
+  processes to release workspace admission.
+- Scope project skills to Ultimate with `aizen-mode: ultimate`. Delegated workers can load
+  matching skills when their tool permissions cover the skill's requirements.
+
+### Changed
+- Discover MCP tools on demand. Local tasks and `aizen mcp list` leave MCP servers stopped.
+  Use `aizen apps info <name>` to query an individual server's live tool catalog.
+- Ultimate assigns independent work to agents with explicit file ownership, checks the merged
+  workspace, and uses a passing integration check to skip a redundant review when it covers
+  the outstanding work. It requests the provider's highest supported reasoning effort and
+  preserves the regular effort setting when toggled.
+- Budget CPU and memory across matching test and build commands in all agent modes. Run a check
+  once when multiple steps of the same verification plan request the same command.
+
+### Fixed
+- Preserve TODO verification requirements across edits and accept equivalent workspace paths
+  when matching check results.
+- Improve process cleanup and resource accounting across background jobs and verification runs.
+
 ## [0.7.5]
 
 ### Added

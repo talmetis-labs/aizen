@@ -1340,6 +1340,19 @@ Behavior worth knowing:
   detects the commands and the suite and times the fast rung; the record lives in
   `~/.aizen/verify/<project>.json`, never in the checkout. A trusted `.aizen/verify.json`
   overrides detection: `{"commands": [...], "suite": "...", "timeout_secs": N}`.
+  Aizen runs a suite already listed as a mandatory command once per ladder. Direct Cargo
+  build/check/test/clippy and Go build/test/vet commands launched by verification, shell, or
+  background process tools share one per-user machine budget across agent modes and Aizen
+  processes. The default reserves half the available CPUs, capped at eight workers total.
+  On Windows and Linux, available memory can further limit that budget to roughly one worker
+  per two GiB. Each child receives only the
+  slots granted while its process tree is alive, so concurrent Aizen test runs cannot each claim
+  the full default. Set `AIZEN_TEST_JOBS=2` to request two workers per run or
+  `AIZEN_TEST_JOBS=native` to use the tool's own defaults without Aizen scheduling. Explicit
+  tool settings stay in control and reserve the shared budget exclusively when Aizen cannot safely
+  lower their worker count. Cargo retains build parallelism from project or user config files.
+  Vitest 4+ test runs and pytest-xdist's automatic worker selection use the shared budget.
+  Other npm runners keep their own scheduling.
   The same engine runs headless as `aizen init` (`--status` reports without scanning, `--force`
   rebuilds, `--progress` prints machine-readable `PROGRESS {json}` lines for the desktop app's
   Codebase map tab, and the verify-command measurement runs only on an explicit `--verify` —
@@ -1896,6 +1909,27 @@ aizen skill restore team-release
 aizen skill where                                                   # scope folders + counts
 ```
 
+**Extend Ultimate with a project skill.** Save this example at
+`.aizen/skills/release-review/SKILL.md` and enable `/ultimate`. Ask Aizen to use
+`release-review` when reviewing a release.
+
+```markdown
+---
+name: release-review
+when: Review the release notes and test evidence before publishing
+aizen-mode: ultimate
+requires: [file_read]
+---
+1. Read the release notes and the test report named in the assignment.
+2. For each change, cite its test result and flag any missing evidence.
+```
+
+The optional `aizen-mode: ultimate` field limits automatic suggestions and agent loads
+to Ultimate. Omit it for a procedure usable in both modes. The normal skill management
+commands can inspect the file in either mode. During delegation, a worker sees matching
+procedures whose required tools it holds. It loads the steps on demand. Installing a
+procedure does not change the worker's tool permissions or approval settings.
+
 **Identity, scopes, and layouts.** The lookup key is the local install slug, not necessarily the
 upstream `name:`. A GitHub install defaults to the selected directory's name (repository name for
 `--path .`); `--name` gives it an alias without rewriting the source. Use that key in
@@ -1995,26 +2029,24 @@ local child process) or **HTTP** (a remote endpoint):
 }
 ```
 
-At startup `aizen` connects each enabled server, lists its tools, and exposes each one to the agent as
-**`mcp_<server>_<tool>`** (per-server `include`/`exclude` filters which). External tools are
-**approval-gated by default** (unless the server marks a tool read-only). A pure-Rust client — no
-Node/Python MCP SDK, no extra runtime; the single static binary is preserved. `aizen mcp list` or
-**`/mcp`** shows the manager/connection generation, sanitized health, pinned schema hash, and tools.
+Aizen reads the configured server names when it prepares a turn. Local questions such as
+available disk space use local tools without starting MCP servers. When a task needs an
+integration, the agent calls `mcp_discover` for that server and can supply a tool name or
+capability query. Matching schemas are attached to the next request as
+`mcp_<server>_<tool>`. `tool_search` can find other tools from servers already opened in
+that turn. The default search returns three matches and the maximum is ten.
 
-**Tool Search — big surfaces stop bloating the context.** Every advertised tool's JSON Schema rides
-on *every* request, so a few schema-heavy servers (GitHub-sized) can burn thousands of tokens per
-turn before a single call is made. Aizen defers them instead: a deferred server's tools are still
-fully callable, but their schemas leave the request — the agent discovers them through a small
-`tool_search` tool. Search results report names and short descriptions. The agent loop attaches the
-full schemas once, in the next request's tool list, and the model calls the tool by name. The
-default result limit is three. A unique exact name selects one tool. A later matching search replaces
-the selection, up to ten tools.
-The selection belongs to this run. Browsing names alone does not advertise any schemas.
-Control it per server with `"defer": true` (always
-deferred) / `"defer": false` (always advertised), or opt into the automatic budget: set
-`"deferAutoTokens"` (top-level in mcp.json) and when the combined schema estimate of all connected
-servers exceeds it, the **largest servers defer first** until the advertised remainder fits.
-`/mcp` marks a deferred server with `deferred → tool_search`.
+For `stdio` servers, Aizen starts a local broker on demand. Terminals in the same
+workspace with the same sandbox policy reuse the same child for each matching server
+configuration. The broker queues calls to that child and stops it after 20 seconds of
+inactivity. A running child retains workspace exclusion until its process tree has exited.
+HTTP servers connect only when requested and retain separate client sessions.
+
+`aizen mcp list` and `/mcp` show the configured servers offline.
+`aizen apps info <name>` opens only that server and lists its live tools. External MCP
+tools keep their approval rules and per-server `include` and `exclude` filters.
+Existing `defer` and `deferAutoTokens` settings are accepted. On-demand discovery
+selects schemas by query.
 
 **Built-in tools** such as workflow, skill editing and symbolic edits also load on demand.
 This works on gateways that validate tool names: a successful search advertises the matched
@@ -2040,24 +2072,11 @@ identifiers independent of the request's language. Aizen accepts `fallback_query
 search when the catalog uses another language. When the first query matches nothing, discovery tries
 the fallback in the same call. Aliases have no effect on permission checks.
 
-**MCP deferral** is configured separately in Desktop Plugins or `mcp.json`. A zero automatic
-budget honors explicit server pins only.
-
-```json
-{
-  "deferAutoTokens": 4000,
-  "mcpServers": {
-    "github": { "url": "https://api.githubcopilot.com/mcp/", "auth": "oauth", "defer": true },
-    "time":   { "command": "uvx", "args": ["mcp-server-time"], "defer": false }
-  }
-}
-```
-
 MCP schemas are **pinned for one agent run**. If a server emits `notifications/tools/list_changed`,
 Aizen defers the new schema until the next fresh user message instead of mutating the tool registry
-mid-run. Connection EOF/send/read/timeout poisons that connection: a read-only MCP call may reconnect
-and replay once after confirming the schema is unchanged; a state-changing call is never replayed
-after an ambiguous transport failure (its side effect may already have happened). HTTP 404 session
+mid-run. Transport EOF or a timeout leaves the result uncertain. The local broker does not replay a
+request in that state. A read-only HTTP call may reconnect and replay once after confirming
+the schema is unchanged. A state-changing call is never replayed after an ambiguous failure. HTTP 404 session
 expiry and OAuth refresh retain their narrow one-retry behavior.
 
 For an HTTP integration whose credentials enforce read-only access, the user's own

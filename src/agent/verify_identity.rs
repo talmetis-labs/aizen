@@ -5,7 +5,6 @@
 //! shell/editor overlap or reuse a build: external inputs, environment and toolchains are absent.
 
 use crate::core::file_placement::{is_link_or_reparse, NodeStamp};
-use crate::core::persist::FileFingerprint;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -149,6 +148,7 @@ fn capture_with_limits(root: &Path, limits: Limits) -> Option<[u8; 32]> {
     let deadline = Instant::now().checked_add(limits.duration)?;
     let entries = collect(root, limits, deadline)?;
     let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut scratch = vec![0; 32 * 1024];
     digest.update(b"aizen-local-drift-v1\0");
     for entry in &entries {
         if Instant::now() >= deadline {
@@ -163,25 +163,31 @@ fn capture_with_limits(root: &Path, limits: Limits) -> Option<[u8; 32]> {
             if NodeStamp::capture(&entry.path, &md, false).ok()? != entry.stamp {
                 return None;
             }
-            let file = fs::File::open(&entry.path).ok()?;
+            let mut file = fs::File::open(&entry.path).ok()?;
             let opened = file.metadata().ok()?;
             if !opened.is_file() || opened.len() != entry.len || mode(&opened) != entry.mode {
                 return None;
             }
-            let mut bytes = Vec::with_capacity(entry.len as usize);
-            file.take(limits.file_bytes.checked_add(1)?)
-                .read_to_end(&mut bytes)
-                .ok()?;
-            if bytes.len() as u64 != entry.len || Instant::now() >= deadline {
+            let mut file_digest = ring::digest::Context::new(&ring::digest::SHA256);
+            let mut remaining = entry.len;
+            while remaining > 0 {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                let take = remaining.min(scratch.len() as u64) as usize;
+                file.read_exact(&mut scratch[..take]).ok()?;
+                file_digest.update(&scratch[..take]);
+                remaining -= take as u64;
+            }
+            if file.read(&mut scratch[..1]).ok()? != 0 || Instant::now() >= deadline {
                 return None;
             }
             let md = fs::symlink_metadata(&entry.path).ok()?;
             if NodeStamp::capture(&entry.path, &md, false).ok()? != entry.stamp {
                 return None;
             }
-            let fingerprint = FileFingerprint::for_bytes(&bytes);
-            digest.update(&fingerprint.byte_len.to_le_bytes());
-            digest.update(&fingerprint.sha256);
+            digest.update(&entry.len.to_le_bytes());
+            digest.update(file_digest.finish().as_ref());
         }
     }
     // Fail closed on concurrent membership/replacement/metadata changes during capture. This is

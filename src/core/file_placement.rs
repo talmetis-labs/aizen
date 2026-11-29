@@ -1033,7 +1033,11 @@ impl ResolvedDestination {
                 fs::create_dir(&ancestor.path).with_context(|| {
                     format!("creating managed directory {}", ancestor.path.display())
                 })?;
-                crate::core::exec_ctx::note_native_mutation(&ancestor.path);
+                // Private scratch scaffolding belongs to the runtime. Its parent may even
+                // contain an unrelated project manifest. The payload write is tracked separately.
+                if self.scratch_lock_root.is_none() {
+                    crate::core::exec_ctx::note_native_mutation(&ancestor.path);
+                }
                 let stamp = optional_stamp(&ancestor.path, false)?
                     .context("managed directory disappeared after creation")?;
                 if stamp.kind != 2 {
