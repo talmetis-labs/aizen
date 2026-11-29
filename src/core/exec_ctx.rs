@@ -614,7 +614,7 @@ impl ExecutionContext {
         let task = self.task()?;
         let absolute = path.to_str()?;
         let relative = path.strip_prefix(root).ok().and_then(|path| path.to_str());
-        for target in std::iter::once(absolute).chain(relative) {
+        let capture = |target: &str| {
             if let Some(token) = task.observation_capture(target) {
                 return Some(TaskObservation {
                     task: task.clone(),
@@ -632,6 +632,36 @@ impl ExecutionContext {
                         target: portable,
                         path: path.to_path_buf(),
                     });
+                }
+            }
+            None
+        };
+        if let Some(captured) = std::iter::once(absolute).chain(relative).find_map(capture) {
+            return Some(captured);
+        }
+        // Windows canonicalizes reads to verbatim paths. The model/user sees a normal drive
+        // or UNC path. Issue the receipt for its original spelling only if both resolve identically.
+        #[cfg(windows)]
+        {
+            use std::path::{Component, Prefix};
+            let ordinary = match path.components().next()? {
+                Component::Prefix(prefix) => match prefix.kind() {
+                    Prefix::VerbatimDisk(_) => absolute.strip_prefix(r"\\?\")?.to_owned(),
+                    Prefix::VerbatimUNC(_, _) => {
+                        format!(r"\\{}", absolute.strip_prefix(r"\\?\UNC\")?)
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            if let Some(captured) = capture(&ordinary) {
+                if std::path::Path::new(&ordinary)
+                    .canonicalize()
+                    .ok()
+                    .as_deref()
+                    == Some(path)
+                {
+                    return Some(captured);
                 }
             }
         }
@@ -1049,7 +1079,25 @@ impl ExecutionContext {
         // Preserve every actual verification root instead of recording an unresolvable unknown or
         // letting the last root stand in for all earlier effects. Deleted targets still have a parent.
         let mut roots = std::collections::BTreeSet::new();
+        let mut workspace_paths = Vec::new();
         for path in paths {
+            // A script in this run's private scratch is an intermediate, not a separate
+            // project to build. Resolve the parent physically before applying this exception.
+            if self.placement().is_some_and(|p| {
+                let scratch = p.scratch_root();
+                scratch.canonicalize().ok().is_some_and(|root| {
+                    (path.starts_with(scratch) || path.starts_with(&root))
+                        && !p.workspace_root().starts_with(scratch)
+                        && !p.workspace_root().starts_with(&root)
+                        && path
+                            .parent()
+                            .and_then(|parent| parent.canonicalize().ok())
+                            .is_some_and(|parent| parent.starts_with(root))
+                })
+            }) {
+                continue;
+            }
+            workspace_paths.push(path.clone());
             let root = std::path::absolute(path).ok().and_then(|path| {
                 let parent = path.parent()?;
                 let root = crate::agent::verify_gate::verify_root(parent)
@@ -1058,13 +1106,24 @@ impl ExecutionContext {
             });
             roots.insert(root);
         }
+        if !paths.is_empty() && workspace_paths.is_empty() {
+            if let Some(task) = self.task() {
+                task.invalidate_workspace_evidence();
+            }
+            for sink in &self.0.task_effect_sinks {
+                if self.task().is_none_or(|task| !task.same_owner(sink)) {
+                    sink.invalidate_workspace_evidence();
+                }
+            }
+            return;
+        }
         if roots.is_empty() {
             roots.insert(None);
         }
         for root in roots {
             self.note_task_effects_at(root.as_deref());
         }
-        self.note_workspace_changes(paths);
+        self.note_workspace_changes(&workspace_paths);
     }
 
     pub(crate) fn note_workspace_changes(&self, paths: &[std::path::PathBuf]) {
@@ -1805,6 +1864,50 @@ mod tests {
     }
 
     #[test]
+    fn native_scratch_script_does_not_create_a_spurious_project_check() {
+        use crate::core::file_placement::{tests::TestDir, PlacementContext};
+        let dir = TestDir::new();
+        let root = dir.path().canonicalize().unwrap();
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("package.json"), "{}").unwrap();
+        let place = PlacementContext::with_paths(
+            project.clone(),
+            root.join("home"),
+            root.join("scratch"),
+            "check",
+        )
+        .unwrap();
+        let scratch = place.scratch_root().to_path_buf();
+        let task = crate::agent::todo::TaskContext::private();
+        let ctx = ExecutionContext::default()
+            .with_task(task.clone())
+            .with_placement(place);
+        let dest = crate::core::file_placement::prepare_destination(
+            ctx.placement(),
+            "edge-tests.cjs",
+            Some(crate::core::file_placement::FilePurpose::Scratch),
+        )
+        .unwrap();
+        with_current(ctx.clone(), || dest.ensure()).unwrap();
+        assert!(
+            task.verification_roots().is_empty(),
+            "host-created scratch parents are not project effects"
+        );
+        ctx.note_native_mutation(&[scratch.join("edge-tests.cjs")]);
+        assert!(task.verification_roots().is_empty());
+        ctx.note_native_mutation(&[project.join("actual.cjs"), scratch.join("edge-tests.cjs")]);
+        assert_eq!(
+            task.verification_roots(),
+            vec![project.canonicalize().unwrap().to_string_lossy()]
+        );
+        let before = task.effect_epoch();
+        ctx.note_native_mutation(&[scratch.join("edge-tests.cjs")]);
+        assert!(task.effect_epoch() > before);
+        assert_eq!(task.verification_roots().len(), 1);
+    }
+
+    #[test]
     fn opaque_effect_has_runtime_root_but_explicit_unknown_stays_unknown() {
         let task = crate::agent::todo::TaskContext::private();
         ExecutionContext::default()
@@ -1824,6 +1927,35 @@ mod tests {
         let state = unknown.snapshot();
         assert_eq!(state.obligations.len(), 1);
         assert!(state.obligations[0].root.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ordinary_absolute_observation_matches_a_verbatim_native_read() {
+        use crate::agent::todo::{Requirement, Status, TaskContext, Todo};
+        let dir = crate::core::file_placement::tests::TestDir::new();
+        let path = dir.path().join("report.md");
+        std::fs::write(&path, b"read me").unwrap();
+        let native = path.canonicalize().unwrap();
+        let plain = native.to_str().unwrap().strip_prefix(r"\\?\").unwrap();
+        let task = TaskContext::private();
+        task.replace_with_requirements(
+            vec![Todo::new("read report", Status::Done)],
+            vec![(
+                "@index:0".into(),
+                Requirement::Observe {
+                    target: plain.into(),
+                },
+            )],
+        )
+        .unwrap();
+        let ctx = ExecutionContext::default().with_task(task.clone());
+        ctx.capture_task_observation(&native, dir.path())
+            .unwrap()
+            .record(&crate::core::persist::FileFingerprint::for_bytes(
+                b"read me",
+            ));
+        assert!(task.is_complete());
     }
 
     #[test]

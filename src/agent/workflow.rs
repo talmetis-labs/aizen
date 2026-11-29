@@ -222,8 +222,12 @@ fn prepare_workflow_spec_at_date_in_context(
             .unwrap_or(model);
         let ep = crate::core::cli_config::endpoint_for_model(synth_model, &caller);
         let config = crate::core::cli_config::load();
-        let effort =
-            crate::core::cli_config::resolved_reasoning_effort(config.reasoning_effort.clone());
+        let default_effort = if crate::core::cli_config::ultimate_enabled_in(&config) {
+            Some("max".into())
+        } else {
+            config.reasoning_effort.clone()
+        };
+        let effort = crate::core::cli_config::resolved_reasoning_effort(default_effort);
         let relay_allowed = crate::agent::task_tool::evidence_destination_matches(&caller, &ep);
         spec.prepared_synthesis = Some(std::sync::Arc::new(ResolvedSynthesis {
             ep,
@@ -346,7 +350,11 @@ fn freeze_workflow_planner_scope(
         .as_ref()
         .context("planner requires a frozen original dispatch")?;
     if let Some(scope) = &original.native_scope {
-        dispatch.registry.retain(|name| name == "file_read");
+        crate::agent::task_tool::restrict_native_surface(
+            &mut dispatch.registry,
+            &mut dispatch.system,
+            false,
+        );
         dispatch.system.push_str(&scope.prompt());
         dispatch.system.push_str("\nRecovery planner is read-only: only file_read is available; never edit or expand the original worker's scope.\n");
         dispatch.native_scope = Some(scope.clone());
@@ -411,6 +419,7 @@ fn resolve_workflow_dispatch(
                 &ep.model,
                 date,
                 Some(&contract),
+                Some(&task.prompt),
             );
             (def.slug(), ep, registry, system)
         }
@@ -1026,6 +1035,21 @@ fn logical_failures(results: &[TaskOutcome]) -> usize {
         .iter()
         .filter(|r| !completed_status(&r.status) || verdict_failed(r))
         .count()
+}
+
+fn ready_for_parent_check(results: &[TaskOutcome], expected: usize) -> bool {
+    let final_tasks = logical_outcomes(results);
+    expected > 0
+        && final_tasks.len() == expected
+        && final_tasks
+            .iter()
+            .map(|r| outcome_task_id(r))
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            == expected
+        && final_tasks
+            .iter()
+            .all(|r| integration_candidate_status(&r.status) && !verdict_failed(r))
 }
 
 fn selected_workflow_images(results: &[TaskOutcome]) -> Vec<crate::core::tool_media::ToolImage> {
@@ -2066,7 +2090,12 @@ pub(crate) async fn run_workflow_collect_observation(
             out.push_str(&format!("\n── {} ──\n{}\n", r.id, r.summary));
         }
         let fails = logical_failures(&results);
-        if fails > 0 || stopped {
+        // A settled native handoff transfers verification to the parent. Treating the dispatch
+        // itself as a failed tool causes the lead to retry workers before checking their files.
+        if !stopped && fails > 0 && ready_for_parent_check(&results, spec.tasks.len()) {
+            out.push_str("\n[Handoff: scoped edits are ready for parent integration checks.]\n");
+            wf_track.finish_ok("handed off for verification");
+        } else if fails > 0 || stopped {
             out.push_str("\n[Workflow incomplete: final task outcomes remain unresolved; raw reports are not completed work.]\n");
             wf_track.finish_err(format!("{fails} unresolved · raw verdicts"));
         } else {
@@ -4471,6 +4500,21 @@ mod tests {
             chained("r", "nemesis", &["v"], None),
         ]))
         .unwrap();
+    }
+
+    #[test]
+    fn parent_check_requires_a_complete_set_of_settled_handoffs() {
+        let mut a = outcome("a", "edits ready");
+        a.status = UNVERIFIED_HANDOFF_STATUS.into();
+        let mut b = outcome("b", "edits ready");
+        b.status = "done".into();
+        assert!(ready_for_parent_check(&[a.clone(), b.clone()], 2));
+        assert!(!ready_for_parent_check(&[a.clone(), a.clone()], 2));
+        assert!(!ready_for_parent_check(std::slice::from_ref(&a), 2));
+        b.summary = "VERDICT: FAIL".into();
+        assert!(!ready_for_parent_check(&[a.clone(), b.clone()], 2));
+        b.status = "cancelled".into();
+        assert!(!ready_for_parent_check(&[a, b], 2));
     }
 
     #[test]

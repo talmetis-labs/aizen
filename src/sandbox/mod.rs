@@ -38,6 +38,8 @@ pub mod policy;
 pub mod request;
 pub(crate) mod review;
 pub mod runner;
+mod test_jobs;
+pub(crate) use test_jobs::WorkWaitError;
 
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;

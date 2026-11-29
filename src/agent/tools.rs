@@ -713,6 +713,7 @@ struct Entry {
 #[derive(Default, Clone)]
 pub struct ToolRegistry {
     tools: Vec<Entry>,
+    pub(super) mcp_discovery: Option<std::sync::Arc<super::mcp::Discovery>>,
 }
 
 impl ToolRegistry {
@@ -743,6 +744,19 @@ impl ToolRegistry {
             deferred: true,
             origin: Some(origin),
         });
+    }
+
+    pub(super) fn remove_discovered_mcp_tools(&mut self, server: &str) -> Vec<String> {
+        let mut removed = Vec::new();
+        self.tools.retain(|entry| {
+            let matches =
+                entry.origin.as_deref() == Some(server) && entry.tool.name().starts_with("mcp_");
+            if matches {
+                removed.push(entry.tool.name().to_owned());
+            }
+            !matches
+        });
+        removed
     }
 
     pub(crate) fn is_deferred(&self, name: &str) -> bool {

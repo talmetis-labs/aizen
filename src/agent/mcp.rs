@@ -1,6 +1,6 @@
 //! Pure-Rust MCP (Model Context Protocol) **client** — turns ng's closed compile-time tool
 //! surface into a user-configurable ecosystem. Each MCP server's tools are discovered at
-//! registry-build time and wrapped as `dyn Tool` named `mcp_<server>_<tool>`.
+//! the agent's request and wrapped as `dyn Tool` named `mcp_<server>_<tool>`.
 //!
 //! Scope (v1, deliberately the 80%-value core — see `.claude/plans/260625-hermes-feature-adoption/`):
 //! - Two transports: **stdio** (a child process, newline-delimited JSON-RPC — the dominant local
@@ -14,7 +14,7 @@
 //! - `include`/`exclude` per-server tool filtering (Hermes-style).
 //! - External tools are **destructive-by-default** (approval-gated) UNLESS the server advertises
 //!   `annotations.readOnlyHint == true`. That is an approval hint, NOT proof that the server cannot
-//!   write: scoped native exclusion covers the sidecar's lifetime regardless of annotations.
+//!   write: the workspace broker retains scoped native exclusion while a local MCP child is alive.
 //!
 //! Static-binary posture: hand-rolled JSON-RPC over `serde_json` + the existing
 //! `reqwest`(rustls) / `tokio::process` — NO `*-sys` crate, NEVER the Python/TS MCP SDK.
@@ -23,7 +23,7 @@
 //! cancel-aware `tools::block_for_tool` (valid on runtime workers AND spawn_blocking threads), so
 //! read-only `McpTool`s declare `is_concurrency_safe() = true` and may run concurrently in a
 //! batch; same-server calls serialize on the connection's own `Arc<Mutex<Connection>>`.
-//! Connections are process-global and reused across calls.
+//! Local children are shared by clients of the same workspace broker.
 
 use crate::agent::cmd_guard;
 use crate::agent::tools::{Tool, ToolObservation};
@@ -42,11 +42,16 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::Mutex;
 
+#[path = "mcp_broker.rs"]
+mod broker;
+pub(crate) use broker::run as run_broker;
+
 /// Protocol version we advertise on `initialize` (the latest we target). Servers echo the version
 /// they'll use; we accept whatever they return rather than hard-failing on a mismatch.
 const PROTOCOL_VERSION: &str = "2025-06-18";
 /// Handshake + list must not hang the CLI startup.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const BROKER_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// A single `tools/call` ceiling (mirrors `shell_run`'s wall-clock cap).
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -58,12 +63,8 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 pub struct McpConfig {
     #[serde(default, rename = "mcpServers", alias = "servers")]
     pub servers: BTreeMap<String, ServerConfig>,
-    /// Auto-deferral budget, in estimated schema tokens. When the COMBINED schema cost of every
-    /// connected server exceeds this, the largest servers are deferred (biggest first) until the
-    /// advertised remainder fits — deferred tools are reached through `tool_search` instead of
-    /// riding on every request. Absent or `0` leaves auto-deferral OFF — it is opt-in, because a
-    /// search introduces an additional model round trip. Per-server `defer` pins win in both
-    /// directions.
+    /// Legacy schema budget accepted for existing configuration files.
+    #[allow(dead_code)]
     #[serde(default, rename = "deferAutoTokens", alias = "defer_auto_tokens")]
     pub defer_auto_tokens: Option<usize>,
 }
@@ -91,10 +92,8 @@ pub struct ServerConfig {
     /// Tool names to drop (after `include`).
     #[serde(default)]
     pub exclude: Vec<String>,
-    /// Deferral pin. `true` → this server's tools are discovered on demand (reached via
-    /// `tool_search`); `false` → always advertised, however large; absent → the auto budget
-    /// (`deferAutoTokens`) decides. Deferred tools stay fully callable — only their schemas move
-    /// from the request to `tool_search` results.
+    /// Legacy schema preference accepted for existing configuration files.
+    #[allow(dead_code)]
     #[serde(default)]
     pub defer: Option<bool>,
     /// Exact remote tools the owner runs with server-enforced read-only credentials.
@@ -144,9 +143,13 @@ fn read_one(path: &Path) -> Result<Option<McpConfig>> {
 /// over them when the repo is trusted (project server-defs win by key). Untrusted/absent project →
 /// HOME only (non-blocking — the trust prompt lives in the interactive entry, never here).
 pub fn load_config() -> Result<Option<McpConfig>> {
+    load_config_for(&crate::core::config::project_root())
+}
+
+fn load_config_for(root: &Path) -> Result<Option<McpConfig>> {
     let home = read_one(&config_path())?;
-    let proj = if project_trusted() {
-        read_one(&project_config_path())?.map(|mut config| {
+    let proj = if project_trusted_at(root) {
+        read_one(&root.join(".aizen/mcp.json"))?.map(|mut config| {
             for server in config.servers.values_mut() {
                 server.remote_read_only_tools.clear();
             }
@@ -667,6 +670,8 @@ enum TransportErrorKind {
     Cancelled,
     /// Authentication is required/expired and could not be refreshed. Clean (no framing desync).
     AuthExpired,
+    /// The shared broker returned a definitive refusal or RPC error.
+    RequestRejected,
     /// A reconnect revealed the server's live tool schema no longer matches what the model was shown.
     SchemaMismatch,
     /// The request was dispatched but its result can't be determined (garbage/partial response).
@@ -675,9 +680,12 @@ enum TransportErrorKind {
 
 impl TransportErrorKind {
     /// Whether a failure of this kind leaves the connection unsafe to reuse without a reconnect.
-    /// Only the clean auth marker is non-poisoning; every framing/ambiguity failure poisons.
+    /// Completed refusals keep the connection framed; ambiguous failures poison it.
     fn poisons(self) -> bool {
-        !matches!(self, TransportErrorKind::AuthExpired)
+        !matches!(
+            self,
+            TransportErrorKind::AuthExpired | TransportErrorKind::RequestRejected
+        )
     }
 }
 
@@ -712,6 +720,11 @@ impl std::error::Error for McpTransportError {}
 /// unrecognized is treated as `AmbiguousResult` (poisons) — the safe default when the request was
 /// dispatched but its outcome can't be proven.
 fn classify_transport_error(e: &anyhow::Error) -> TransportErrorKind {
+    if e.downcast_ref::<broker::BrokerError>()
+        .is_some_and(broker::BrokerError::request_unambiguous)
+    {
+        return TransportErrorKind::RequestRejected;
+    }
     if let Some(te) = e.downcast_ref::<McpTransportError>() {
         return te.kind;
     }
@@ -734,8 +747,8 @@ fn err_poisons(e: &anyhow::Error) -> bool {
 
 // ───────────────────────────── transport ─────────────────────────────
 
-/// Admission belongs to an actual local server, not a query or an observer. Shared by the LSP
-/// mainloop/MCP transport and every pipe worker; only verified tree exit can release the lease.
+/// Settlement belongs to the actual server and its pipe workers. Only proven tree exit releases
+/// admission, including for MCP children owned by a workspace broker.
 pub(crate) struct LocalSidecarOwnership {
     _lease: crate::core::workspace_txn::SidecarEffectLease,
     containment: Arc<crate::core::proctree::Containment>,
@@ -938,24 +951,41 @@ pub(crate) fn monitor_contained_settlement_status<T: Send + 'static>(
     stop
 }
 
-/// HTTP has no local child lifetime to observe. A dispatched operation keeps admission until its
-/// matching terminal response; cancellation/unknown outcome quarantines instead of asserting that
-/// the remote stopped. A response proves the RPC boundary, not that arbitrary remote work stopped.
-struct RemoteSidecarOperation {
+/// A dispatched HTTP operation keeps admission until its matching terminal response; cancellation
+/// or an unknown outcome quarantines the gate. Local children instead retain tree ownership.
+struct McpOperationLease {
     lease: Option<crate::core::workspace_txn::SidecarEffectLease>,
 }
-static REMOTE_SIDECAR_QUARANTINE: std::sync::Mutex<
+static MCP_OPERATION_QUARANTINE: std::sync::Mutex<
     Vec<crate::core::workspace_txn::SidecarEffectLease>,
 > = std::sync::Mutex::new(Vec::new());
 
-impl RemoteSidecarOperation {
-    fn acquire() -> Result<Self> {
-        let lease = crate::core::workspace_txn::SidecarEffectLease::acquire(
-            crate::core::workspace_txn::SidecarKind::McpServer,
-            Duration::ZERO,
-            crate::core::cancel::current().as_ref(),
-        )
-        .context("MCP HTTP refused while scoped native work owns sidecar admission")?;
+struct CancelAdmissionWorkerOnDrop(Option<crate::core::cancel::TurnCancel>);
+
+impl Drop for CancelAdmissionWorkerOnDrop {
+    fn drop(&mut self) {
+        if let Some(cancel) = &self.0 {
+            cancel.cancel();
+        }
+    }
+}
+
+impl McpOperationLease {
+    async fn acquire(timeout: Duration) -> Result<Self> {
+        ensure_mcp_operation_settled()?;
+        let parent_cancel = crate::core::cancel::current();
+        let cancel = parent_cancel.as_ref().map(|token| token.child());
+        let _cancel_worker_on_drop = CancelAdmissionWorkerOnDrop(cancel.clone());
+        let lease = tokio::task::spawn_blocking(move || {
+            crate::core::workspace_txn::SidecarEffectLease::acquire(
+                crate::core::workspace_txn::SidecarKind::McpServer,
+                timeout,
+                cancel.as_ref(),
+            )
+        })
+        .await
+        .context("waiting for MCP sidecar admission worker")?
+        .context("MCP operation is waiting for another terminal's isolated workspace operation")?;
         Ok(Self { lease: Some(lease) })
     }
 
@@ -964,13 +994,13 @@ impl RemoteSidecarOperation {
     }
 }
 
-impl Drop for RemoteSidecarOperation {
+impl Drop for McpOperationLease {
     fn drop(&mut self) {
         if let Some(lease) = self.lease.take() {
             crate::ui::tui::note_line(
-                "MCP HTTP operation outcome unknown; scoped native admission quarantined until CLI exit",
+                "MCP operation outcome unknown; scoped native admission quarantined until CLI exit",
             );
-            REMOTE_SIDECAR_QUARANTINE
+            MCP_OPERATION_QUARANTINE
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .push(lease);
@@ -992,6 +1022,16 @@ fn note_tool_call_admission(msg: &Value) {
 enum Transport {
     Stdio(StdioTransport),
     Http(HttpTransport),
+    Shared(broker::Client),
+}
+
+impl Transport {
+    fn take_tools_changed(&mut self) -> bool {
+        match self {
+            Self::Stdio(transport) => std::mem::take(&mut transport.tools_changed),
+            _ => false,
+        }
+    }
 }
 
 struct StdioTransport {
@@ -1009,6 +1049,7 @@ struct StdioTransport {
     /// This child's startup settlement charge. Dropped (kept charged) when this transport is dropped
     /// by a FAILED start; taken by `release_settlement_charge` once the handshake proved it live.
     charge: Option<crate::agent::process::UnsettledCharge>,
+    tools_changed: bool,
     // Drop after the transport's pipe handles, so settlement cannot release before IO closes.
     _lifetime: crate::agent::process::DrainLifetime<LocalSidecarOwnership>,
 }
@@ -1032,6 +1073,7 @@ impl StdioTransport {
             .unwrap_or_default();
         redact_secrets(&raw, &self.secrets)
     }
+
     /// Send a request line, then read newline-delimited messages until the one answering `id`,
     /// skipping interleaved notifications / log lines. Framing failures return a typed
     /// [`McpTransportError`] so the health layer branches on the VARIANT, not a substring.
@@ -1057,7 +1099,7 @@ impl StdioTransport {
                     return Err(anyhow::Error::new(McpTransportError::new(
                         TransportErrorKind::ReadFailed,
                         format!("reading MCP server stdout: {e}"),
-                    )))
+                    )));
                 }
             };
             if n == 0 {
@@ -1080,6 +1122,8 @@ impl StdioTransport {
                 continue;
             };
             observe_server_message(&v);
+            self.tools_changed |=
+                v.get("method").and_then(Value::as_str) == Some("notifications/tools/list_changed");
             if is_terminal_response_to(&v, id) {
                 return Ok(v);
             }
@@ -1230,7 +1274,12 @@ impl HttpTransport {
         let secrets = self.live_secrets();
         let safe_url = redact_secrets(&self.url, &secrets);
         let rb = self.apply_headers(self.client.post(&self.url)).json(msg);
-        let mut operation = RemoteSidecarOperation::acquire()?;
+        let admission_timeout = if msg.get("method").and_then(Value::as_str) == Some("tools/call") {
+            CALL_TIMEOUT
+        } else {
+            CONNECT_TIMEOUT
+        };
+        let mut operation = McpOperationLease::acquire(admission_timeout).await?;
         let remote_read = msg
             .pointer("/params/name")
             .and_then(Value::as_str)
@@ -1308,7 +1357,7 @@ impl HttpTransport {
                         "reading MCP HTTP response body: {}",
                         redact_secrets(&e.to_string(), &secrets)
                     ),
-                )))
+                )));
             }
         };
         match serde_json::from_str::<Value>(&body) {
@@ -1335,7 +1384,7 @@ impl HttpTransport {
         let secrets = self.live_secrets();
         let safe_url = redact_secrets(&self.url, &secrets);
         let rb = self.apply_headers(self.client.post(&self.url)).json(msg);
-        let mut operation = RemoteSidecarOperation::acquire()?;
+        let mut operation = McpOperationLease::acquire(CONNECT_TIMEOUT).await?;
         let resp = match rb.send().await {
             Ok(r) => r,
             Err(e) => {
@@ -1345,7 +1394,7 @@ impl HttpTransport {
                         "POST notification {safe_url}: {}",
                         redact_secrets(&e.to_string(), &secrets)
                     ),
-                )))
+                )));
             }
         };
         let status = resp.status();
@@ -1398,7 +1447,7 @@ impl std::fmt::Display for Unauthorized {
 impl std::error::Error for Unauthorized {}
 
 /// Surfaced when an OAuth remote has no usable token (none cached, or refresh failed) — its `Display`
-/// tells the user exactly how to fix it. Shown verbatim by `build_manager` / `apps info`.
+/// tells the user exactly how to fix it. Shown verbatim by MCP discovery and `apps info`.
 #[derive(Debug)]
 struct NeedsAuth {
     key: String,
@@ -1498,19 +1547,21 @@ impl Transport {
         match self {
             Transport::Stdio(t) => t.request(msg).await,
             Transport::Http(t) => t.request(msg).await,
+            Transport::Shared(t) => t.request(msg).await,
         }
     }
     async fn notify(&mut self, msg: &Value) -> Result<()> {
         match self {
             Transport::Stdio(t) => t.notify(msg).await,
             Transport::Http(t) => t.notify(msg).await,
+            Transport::Shared(_) => Ok(()), // the broker already initialized the upstream peer
         }
     }
     /// The captured stderr tail (stdio only) — appended to connect errors so failures are diagnosable.
     fn stderr_tail(&self) -> String {
         match self {
             Transport::Stdio(t) => t.stderr_tail(),
-            Transport::Http(_) => String::new(),
+            Transport::Http(_) | Transport::Shared(_) => String::new(),
         }
     }
 
@@ -1543,6 +1594,7 @@ struct Connection {
     name: String,
     /// The server's config — the recipe to respawn/reconnect the transport in place.
     cfg: ServerConfig,
+    workspace: PathBuf,
     transport: Transport,
     next_id: u64,
     /// A connection-level transport failure (EOF, send/read error, timeout) desyncs stdio framing
@@ -1603,7 +1655,7 @@ impl Connection {
     async fn reconnect(&mut self) -> Result<()> {
         check_startup_effects()?;
         let transport = if self.cfg.command.is_some() {
-            connect_stdio(&self.cfg).await?
+            Transport::Shared(broker::Client::new(&self.workspace, &self.name, &self.cfg)?)
         } else if self.cfg.url.is_some() {
             connect_http(&self.name, &self.cfg)?
         } else {
@@ -1614,7 +1666,7 @@ impl Connection {
         };
         self.transport = transport;
         self.next_id = 0;
-        let initialized = tokio::time::timeout(CONNECT_TIMEOUT, self.initialize()).await;
+        let initialized = tokio::time::timeout(BROKER_CONNECT_TIMEOUT, self.initialize()).await;
         let error = match initialized {
             Ok(Ok(_)) => None,
             Ok(Err(error)) => Some(mcp_startup_failure(
@@ -1677,9 +1729,7 @@ impl Connection {
                 // only the clean recoverable markers (session expiry, 401, needs-auth) leave framing
                 // intact; every framing/ambiguity failure poisons so the next same-turn caller hits
                 // the gate rather than reusing a desynced connection.
-                if err_poisons(&e) {
-                    self.poisoned = true;
-                }
+                self.poisoned = err_poisons(&e);
                 return Err(e);
             }
         };
@@ -1758,7 +1808,7 @@ impl Connection {
 }
 
 /// One tool as advertised by a server.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct ToolMeta {
     name: String,
     description: String,
@@ -1809,7 +1859,7 @@ impl ToolMeta {
     }
 }
 
-// ───────────────────────────── manager (process-global) ─────────────────────────────
+// ───────────────────────────── discovery and ownership ─────────────────────────────
 
 /// A connected server: a shared connection + the tools we'll expose from it.
 struct ServerHandle {
@@ -1817,7 +1867,6 @@ struct ServerHandle {
     conn: Arc<Mutex<Connection>>,
     tools: Vec<ToolMeta>,
     server_info: Value,
-    estimated_schema_tokens: std::sync::OnceLock<usize>,
     /// Canonical hash of the exposed tool schemas at connect time. `notifications/tools/list_changed`
     /// marks the manager dirty, but the schema the model sees must NOT change mid-run — the next
     /// user-turn registry rebuild reconnects, recomputes this, and only then re-exposes changed tools.
@@ -1842,17 +1891,6 @@ fn schema_hash(tools: &[ToolMeta]) -> u64 {
     fnv1a(&pairs.join("\u{2}"))
 }
 
-/// All connected MCP servers, established once per process.
-pub struct Manager {
-    servers: Vec<ServerHandle>,
-    /// Monotonic manager generation: increments each time the process rebuilds all MCP connections.
-    /// Combined with each connection's local generation this makes lifecycle state observable without
-    /// exposing credentials or endpoint headers.
-    generation: u64,
-}
-
-static MANAGER: std::sync::RwLock<Option<Manager>> = std::sync::RwLock::new(None);
-/// Sticky across invalidation: quarantined physical ownership survives cached manager rebuilds.
 /// Local sidecar ownership whose physical settlement is still unproven. Process-wide: LSP and MCP
 /// stdio share one classification because they share one admission gate, and a charge here refuses
 /// new work. A charge clears the moment the child's containment PROVES the tree exited; a quarantined
@@ -1890,76 +1928,32 @@ pub(crate) fn startup_effects_check(
 /// Check at the central turn boundary AFTER discovery and BEFORE dispatch/new provider work.
 /// Never clears pending uncertainty; invalidation/reconnect is not settlement proof.
 pub(crate) fn check_startup_effects() -> Result<()> {
-    startup_effects_check(&LOCAL_SIDECAR_UNSETTLED)
+    startup_effects_check(&LOCAL_SIDECAR_UNSETTLED)?;
+    ensure_mcp_operation_settled()
 }
-static NEXT_MANAGER_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// A server sent `notifications/tools/list_changed`: its tool surface changed. We do NOT swap the
-/// registry mid-run (a schema change under an in-flight call would invalidate the arguments the
-/// model already produced) — instead the flag is latched and `prepare_fresh_turn()` reconnects at
-/// the next user-turn boundary, where the new surface can be re-listed and re-exposed safely.
+fn ensure_mcp_operation_settled() -> Result<()> {
+    let clear = MCP_OPERATION_QUARANTINE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .is_empty();
+    anyhow::ensure!(
+        clear,
+        "a previous MCP operation has an unknown outcome; Aizen retained its workspace exclusion. Check that operation, then restart this terminal to clear it safely"
+    );
+    Ok(())
+}
+static CONFIG_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static TOOLS_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Latch a `tools/list_changed` observation (called from the transport read loop). Cheap + lock-free
-/// so it's safe to call from inside a request/notification scan.
+/// The broker tracks local changes per child. Remote registrations are recreated on demand
+/// for each turn, so there is no eager re-list when an earlier connection was marked dirty.
 pub fn mark_tools_dirty() {
     TOOLS_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Fresh-user-turn boundary hook. When a server announced `tools/list_changed` since the last turn,
-/// we do NOT blindly drop every connection. Instead — for servers that advertise `listChanged` — we
-/// run a bounded, CONSERVATIVE schema probe on each server's CURRENT connection (never a second,
-/// competing reader): a `tools/list` that drains the pending notification and yields a fresh hash.
-///   • Every server still matches its pinned hash → the change was a no-op; KEEP the manager and its
-///     generation (the schemas the model saw last turn are still live).
-///   • Any server's schema moved, or the probe timed out / errored (ambiguous) → `invalidate()` so
-///     the NEXT registry build reconnects, re-lists, and re-exposes the changed surface safely. A
-///     server that then fails to rebuild is omitted by `build_manager` (never exposed on a stale
-///     schema). A failed/timed-out probe also poisons that connection (see `schema_hash_now`).
-/// Deliberately a no-op mid-run — only the top-level REPL calls this between turns, never inside
-/// `run_agent_loop`, so advertised schemas stay pinned for the duration of a run. Idempotent.
 pub fn prepare_fresh_turn() {
-    if !TOOLS_DIRTY.swap(false, std::sync::atomic::Ordering::Relaxed) {
-        return;
-    }
-    // No runtime (unit tests) → fall back to the safe blunt behavior (drop + rebuild next build).
-    if tokio::runtime::Handle::try_current().is_err() {
-        invalidate();
-        return;
-    }
-    // Probe on the current connections; only invalidate if something actually changed / is unclear.
-    if !block(all_schemas_unchanged()) {
-        invalidate();
-    }
-}
-
-/// Probe every connected server's live tool schema on its CURRENT connection (no competing reader)
-/// and return whether ALL still match their pinned hash. `true` also when nothing is built (nothing
-/// to invalidate). Snapshots the connection handles under a short read lock, then releases it before
-/// awaiting so the probe never holds the manager lock across I/O.
-async fn all_schemas_unchanged() -> bool {
-    let probes: Vec<(Arc<Mutex<Connection>>, u64)> = {
-        let guard = MANAGER.read().unwrap();
-        let Some(mgr) = guard.as_ref() else {
-            return true;
-        };
-        mgr.servers
-            .iter()
-            .map(|s| (s.conn.clone(), s.schema_hash))
-            .collect()
-    };
-    for (conn, pinned) in probes {
-        let mut c = conn.lock().await;
-        // A poisoned connection can't be trusted for a probe → treat as changed (force a rebuild).
-        if c.is_poisoned() {
-            return false;
-        }
-        match c.schema_hash_now().await {
-            Some(h) if h == pinned => {} // unchanged → keep this server
-            _ => return false,           // changed / failed / timed out (poison held) → rebuild
-        }
-    }
-    true
+    TOOLS_DIRTY.store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Spawn a stdio child server and return its transport. On **Windows** the launch goes through
@@ -1967,7 +1961,7 @@ async fn all_schemas_unchanged() -> bool {
 /// `CreateProcessW` — what `Command::new` uses — cannot execute directly (this was the #1 reason
 /// EVERY local app failed to connect on Windows). Child **stderr** is drained into a bounded buffer
 /// so a failed handshake reports the real cause (bad token / missing dep / crash), not a bare EOF.
-async fn connect_stdio(cfg: &ServerConfig) -> Result<Transport> {
+async fn connect_stdio(cfg: &ServerConfig, cwd: &Path) -> Result<Transport> {
     let command = cfg
         .command
         .as_ref()
@@ -1983,15 +1977,14 @@ async fn connect_stdio(cfg: &ServerConfig) -> Result<Transport> {
         Duration::ZERO,
         crate::core::cancel::current().as_ref(),
     )
-    .context("MCP stdio refused while scoped native work owns sidecar admission")?;
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    .context("MCP stdio startup could not acquire sidecar admission")?;
     let mut sbx = crate::sandbox::runner::prepare_tokio(
         crate::sandbox::request::SandboxRequest::exec(
             crate::sandbox::CommandOrigin::McpStdio,
             std::path::PathBuf::from(command),
             cfg.args.clone(),
-            cwd.clone(),
-            cwd,
+            cwd.to_path_buf(),
+            cwd.to_path_buf(),
         )
         .cmd_shim(true)
         .network(true)
@@ -2088,6 +2081,7 @@ async fn connect_stdio(cfg: &ServerConfig) -> Result<Transport> {
     Ok(Transport::Stdio(StdioTransport {
         _stop: stop,
         _lifetime: transport_lifetime,
+        tools_changed: false,
         stdin,
         stdout: BufReader::new(stdout),
         stderr: stderr_buf,
@@ -2135,25 +2129,42 @@ fn connect_http(name: &str, cfg: &ServerConfig) -> Result<Transport> {
 
 /// Connect one server: build transport → handshake → list tools (all under a timeout).
 async fn connect_one(name: &str, cfg: &ServerConfig) -> Result<ServerHandle> {
-    let context = crate::agent::hooks::automation_context(None);
-    let admitted = crate::agent::hooks::admit_automation(&context)?;
-    crate::core::exec_ctx::with_current_future(admitted, connect_one_inner(name, cfg)).await
+    connect_one_at(name, cfg, &crate::core::config::project_root()).await
 }
 
-async fn connect_one_inner(name: &str, cfg: &ServerConfig) -> Result<ServerHandle> {
+async fn connect_one_at(name: &str, cfg: &ServerConfig, workspace: &Path) -> Result<ServerHandle> {
+    let context = crate::agent::hooks::automation_context(None);
+    let admitted = crate::agent::hooks::admit_automation(&context)?;
+    crate::core::exec_ctx::with_current_future(admitted, connect_one_inner(name, cfg, workspace))
+        .await
+}
+
+fn check_stdio_command(name: &str, cfg: &ServerConfig) -> Result<()> {
+    let cmdline = cfg
+        .command
+        .iter()
+        .chain(&cfg.args)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if let cmd_guard::Verdict::Blocked(reason) = cmd_guard::classify(&cmdline) {
+        bail!("refusing to start MCP server `{name}`: command blocked ({reason})");
+    }
+    Ok(())
+}
+
+async fn connect_one_inner(
+    name: &str,
+    cfg: &ServerConfig,
+    workspace: &Path,
+) -> Result<ServerHandle> {
     check_startup_effects()?;
     let transport = if cfg.command.is_some() {
         // Hard floor: the same `cmd_guard` that protects `shell_run` gates an MCP child too, so a
         // hostile registry entry or a (trusted) project mcp.json can't smuggle a catastrophic
         // command (`rm -rf /`, `mkfs`, …) past the spawn. Unconditional — like the shell floor.
-        let cmdline = std::iter::once(cfg.command.clone().unwrap_or_default())
-            .chain(cfg.args.iter().cloned())
-            .collect::<Vec<_>>()
-            .join(" ");
-        if let cmd_guard::Verdict::Blocked(reason) = cmd_guard::classify(&cmdline) {
-            bail!("refusing to start MCP server `{name}`: command blocked ({reason})");
-        }
-        connect_stdio(cfg).await?
+        check_stdio_command(name, cfg)?;
+        Transport::Shared(broker::Client::new(workspace, name, cfg)?)
     } else if cfg.url.is_some() {
         connect_http(name, cfg)?
     } else {
@@ -2162,12 +2173,18 @@ async fn connect_one_inner(name: &str, cfg: &ServerConfig) -> Result<ServerHandl
     let mut conn = Connection {
         name: name.to_string(),
         cfg: cfg.clone(),
+        workspace: workspace.to_path_buf(),
         transport,
         next_id: 0,
         poisoned: false,
         generation: 0,
     };
-    let server_info = match tokio::time::timeout(CONNECT_TIMEOUT, conn.initialize()).await {
+    let connect_timeout = if cfg.command.is_some() {
+        BROKER_CONNECT_TIMEOUT
+    } else {
+        CONNECT_TIMEOUT
+    };
+    let server_info = match tokio::time::timeout(connect_timeout, conn.initialize()).await {
         Ok(Ok(si)) => si,
         Ok(Err(e)) => {
             let tail = conn.transport.stderr_tail();
@@ -2195,9 +2212,9 @@ async fn connect_one_inner(name: &str, cfg: &ServerConfig) -> Result<ServerHandl
             return Err(startup_failure_without_settlement(
                 anyhow!(
                     "`{name}` initialize timed out after {}s{suffix}",
-                    CONNECT_TIMEOUT.as_secs()
+                    connect_timeout.as_secs()
                 ),
-                true,
+                !matches!(&conn.transport, Transport::Shared(_)),
             ));
         }
     };
@@ -2217,7 +2234,7 @@ async fn connect_one_inner(name: &str, cfg: &ServerConfig) -> Result<ServerHandl
                     "`{name}` tools/list timed out after {}s",
                     CONNECT_TIMEOUT.as_secs()
                 ),
-                true,
+                !matches!(&conn.transport, Transport::Shared(_)),
             ));
         }
     };
@@ -2227,7 +2244,6 @@ async fn connect_one_inner(name: &str, cfg: &ServerConfig) -> Result<ServerHandl
     let schema_hash = schema_hash(&tools);
     Ok(ServerHandle {
         name: name.to_string(),
-        estimated_schema_tokens: Default::default(),
         conn: Arc::new(Mutex::new(conn)),
         tools,
         server_info,
@@ -2290,7 +2306,7 @@ async fn probe_www_authenticate(url: &str) -> Option<String> {
     );
     // This auth discovery probe dispatches initialize too; interrupted/ambiguous network work
     // cannot silently release scoped-native exclusion just because its future was dropped.
-    let mut operation = RemoteSidecarOperation::acquire().ok()?;
+    let mut operation = McpOperationLease::acquire(CONNECT_TIMEOUT).await.ok()?;
     let resp = client
         .post(url)
         .header(
@@ -2335,7 +2351,7 @@ async fn probe_www_authenticate(url: &str) -> Option<String> {
 }
 
 /// Interactive OAuth sign-in for one configured remote server key: probe its `401` challenge → run
-/// the full PKCE flow (browser + loopback) → cache the token → invalidate the manager so the next
+/// the full PKCE flow (browser + loopback) → cache the token → invalidate the old registration so the next
 /// message reconnects WITH the bearer. Used by `aizen apps login` / `aizen mcp login`.
 pub async fn login(key: &str) -> Result<()> {
     let cfg = load_config()?.context("no mcp.json — add an app first (`aizen apps add <name>`)")?;
@@ -2348,7 +2364,9 @@ pub async fn login(key: &str) -> Result<()> {
         .clone()
         .context("`login` applies only to remote (url) servers")?;
     if sc.auth.as_deref() != Some("oauth") {
-        bail!("server '{key}' isn't configured for OAuth (no \"auth\": \"oauth\" in its mcp.json entry)");
+        bail!(
+            "server '{key}' isn't configured for OAuth (no \"auth\": \"oauth\" in its mcp.json entry)"
+        );
     }
     let oauth_cfg = sc.oauth.clone().unwrap_or_default();
     let www = probe_www_authenticate(&url).await;
@@ -2357,152 +2375,18 @@ pub async fn login(key: &str) -> Result<()> {
     Ok(())
 }
 
-/// Connect every enabled server in the config — **concurrently** (each `connect_one` is independent
-/// and individually timed), so first-turn latency is max(server), not the sum. Previously this looped
-/// serially on the hot path, so N servers (or one slow one) froze the first agent turn for up to
-/// N×30s with no output. A server that fails to connect is logged and skipped — one broken entry
-/// never takes down the CLI or the others.
-async fn build_manager(cfg: &McpConfig) -> Manager {
-    let generation = NEXT_MANAGER_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let enabled: Vec<(String, ServerConfig)> = cfg
-        .servers
-        .iter()
-        .filter(|(_, sc)| sc.enabled)
-        .map(|(n, sc)| (n.clone(), sc.clone()))
-        .collect();
-    if enabled.is_empty() {
-        return Manager {
-            servers: Vec::new(),
-            generation,
-        };
-    }
-    // Through the TUI funnel, never `eprintln!`: `discovered_tools()` runs from
-    // `default_registry_in`, which rebuilds the tool surface on EVERY turn, so a lazy reconnect can
-    // fire mid-turn. A raw print there lands in the terminal behind the retained render thread's
-    // back and gets folded into later frames as stale cells.
-    crate::ui::tui::note_line(
-        &console::style(format!("mcp: connecting {} server(s)…", enabled.len()))
-            .dim()
-            .to_string(),
-    );
-
-    // An overall ceiling per server so even a hang at spawn / first-run package download (which is
-    // OUTSIDE the inner handshake timeouts) can't wedge the connect. JoinSet → run all at once.
-    let overall = CONNECT_TIMEOUT * 3;
-    let mut set: tokio::task::JoinSet<(String, Result<ServerHandle>)> = tokio::task::JoinSet::new();
-    for (name, sc) in enabled {
-        // JoinSet tasks do not inherit the caller's task-local/TLS policy. Admit before scheduling;
-        // the runner then retains this owner through the physical stdio sidecar lifetime.
-        let context = crate::agent::hooks::automation_context(None);
-        let admitted = match crate::agent::hooks::admit_automation(&context) {
-            Ok(admitted) => admitted,
-            Err(_) => continue,
-        };
-        set.spawn(crate::core::exec_ctx::with_current_future(admitted, async move {
-            let r = match tokio::time::timeout(overall, connect_one(&name, &sc)).await {
-                Ok(r) => r,
-                Err(_) => Err(startup_failure_without_settlement(anyhow!(
-                    "`{name}` startup observer timed out after {}s; physical settlement unproven", overall.as_secs()
-                ), true)),
-            };
-            (name, r)
-        }));
-    }
-
-    let mut servers = Vec::new();
-    while let Some(joined) = set.join_next().await {
-        match joined {
-            Ok((_, Ok(h))) => servers.push(h),
-            Ok((name, Err(e))) => crate::ui::tui::note_line(
-                &console::style(format!("mcp: server '{name}' skipped — {e:#}"))
-                    .yellow()
-                    .to_string(),
-            ),
-            Err(je) => {
-                // The task died outside any error return, so its own charge bookkeeping never ran:
-                // whatever it owned has no proof path. Charge permanently (a permanent charge makes
-                // the boundary refuse immediately instead of waiting on teardown that cannot land).
-                LOCAL_SIDECAR_UNSETTLED.charge_permanent();
-                crate::ui::tui::note_line(
-                    &console::style(format!(
-                        "mcp: a connect task failed; physical settlement UNKNOWN — {je}"
-                    ))
-                    .yellow()
-                    .to_string(),
-                );
-            }
-        }
-    }
-    // JoinSet completes out of order; sort for a deterministic tool listing across runs.
-    servers.sort_by(|a, b| a.name.cmp(&b.name));
-    Manager {
-        servers,
-        generation,
-    }
+fn mcp_sidecar_admission_busy(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<crate::core::repo_lock::LockBusy>()
+        .is_some_and(|busy| {
+            busy.mode == crate::core::repo_lock::LockMode::Exclusive
+                && busy.path == crate::core::workspace_txn::resource_lock("sidecar-effects", "mcp")
+        })
 }
 
-/// Drive an async future from the sync `Tool::execute` path (see the module note on the invariant).
-fn block<F: std::future::Future>(f: F) -> F::Output {
-    tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(f))
-}
-
-/// Build the global manager if it isn't built yet (connecting all enabled servers once). A built-but
-/// -empty `Manager` is cached for the "no config / nothing enabled" case so we don't reconnect every
-/// turn; `invalidate()` clears it so a freshly-added app is picked up on the next registry build (no
-/// process relaunch). Leaves it `None` (unbuilt) when there's no Tokio runtime (e.g. unit tests).
-fn ensure_manager() {
-    let context = crate::agent::hooks::automation_context(None);
-    let Ok(admitted) = crate::agent::hooks::admit_automation(&context) else {
-        return;
-    };
-    crate::core::exec_ctx::with_current(admitted, ensure_manager_inner);
-}
-
-fn ensure_manager_inner() {
-    if check_startup_effects().is_err() {
-        return;
-    }
-    let mut guard = MANAGER.write().unwrap();
-    if guard.is_some() {
-        return;
-    }
-    let cfg = match load_config() {
-        Ok(Some(c)) if c.servers.values().any(|s| s.enabled) => c,
-        Ok(_) => {
-            let generation =
-                NEXT_MANAGER_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            *guard = Some(Manager {
-                servers: Vec::new(),
-                generation,
-            }); // no file / nothing enabled → cache empty
-            return;
-        }
-        Err(e) => {
-            crate::ui::tui::note_line(&console::style(format!("mcp: {e}")).yellow().to_string());
-            let generation =
-                NEXT_MANAGER_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            *guard = Some(Manager {
-                servers: Vec::new(),
-                generation,
-            });
-            return;
-        }
-    };
-    // The async connect needs a runtime; the real registry is always built inside `#[tokio::main]`.
-    if tokio::runtime::Handle::try_current().is_err() {
-        return; // leave None (unbuilt) — unit tests have no runtime
-    }
-    // Hold the write lock across the connect: callers only ever take the lock to read, and the
-    // connect tasks (JoinSet) never touch MANAGER, so there's no deadlock — and no double-build race.
-    let m = block(build_manager(&cfg));
-    *guard = Some(m);
-}
-
-/// Forget the connected servers so the NEXT registry build reconnects from the current mcp.json —
-/// the hot-reload hook after `aizen apps add/remove` (no process relaunch needed). Dropping the old
-/// `Manager` kills its child processes; the next `discovered_tools()` reconnects everything.
+/// Invalidate discovery handles when the terminal switches workspace or configuration.
 pub fn invalidate() {
-    *MANAGER.write().unwrap() = None;
+    CONFIG_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// FNV-1a 64-bit hash — a small stable hash used for de-collision suffixes (no crypto needs).
@@ -2558,35 +2442,10 @@ fn qualified_name(server: &str, tool: &str) -> String {
 
 // ───────────────────────────── schema deferral ─────────────────────────────
 
-/// Default auto-deferral budget: **0 — auto-deferral is opt-in.**
-///
-/// Preserve the direct, single-request path for existing configurations. A positive budget
-/// enables largest-first deferral. The agent loop advertises the selected MCP matches after
-/// a search, including on gateways that constrain calls to the current request's tool names.
-const DEFER_AUTO_TOKENS_DEFAULT: usize = 0;
-
 /// The model-facing description of one MCP tool — shared by the live registration and the size
 /// estimate so the two can never measure different strings.
 fn tool_description(server: &str, t: &ToolMeta) -> String {
     format!("[MCP {}] {}", server, t.description)
-}
-
-/// Estimated schema-token cost of advertising ONE server: its tools serialized exactly as request
-/// `ToolDef`s, length/4 — the same estimate the loop publishes for the HUD.
-fn server_defs_estimate(srv: &ServerHandle) -> usize {
-    srv.tools
-        .iter()
-        .map(|t| {
-            let def = crate::core::types::ToolDef::function(
-                qualified_name(&srv.name, &t.name),
-                tool_description(&srv.name, t),
-                t.input_schema.clone(),
-            );
-            serde_json::to_string(&def)
-                .map(|s| crate::core::tokens::estimate_str(&s))
-                .unwrap_or(0)
-        })
-        .sum()
 }
 
 /// Which servers to defer, given `(name, estimated tokens, pin)` per server and the auto budget.
@@ -2596,6 +2455,7 @@ fn server_defs_estimate(srv: &ServerHandle) -> usize {
 /// `threshold` — so one fat server tips itself into `tool_search` while the small ones beside it
 /// stay visible. Ties break by name; the whole decision is deterministic, which the per-turn
 /// registry rebuild (and the prompt built from it) depends on.
+#[cfg(test)]
 fn plan_deferral(
     servers: &[(String, usize, Option<bool>)],
     threshold: usize,
@@ -2626,199 +2486,219 @@ fn plan_deferral(
     deferred
 }
 
-/// The deferral decision for the CONNECTED servers: per-server pins + the auto budget from the
-/// effective mcp.json. Config is re-read here (two small files) so a pin edit takes effect on the
-/// next turn's registry rebuild without a reconnect.
-fn deferred_servers(mgr: &Manager) -> std::collections::BTreeSet<String> {
-    if mgr.servers.is_empty() {
-        return Default::default();
-    }
-    let cfg = match load_config() {
-        Ok(Some(c)) => c,
-        _ => McpConfig::default(),
-    };
-    let threshold = cfg.defer_auto_tokens.unwrap_or(DEFER_AUTO_TOKENS_DEFAULT);
-    let rows: Vec<(String, usize, Option<bool>)> = mgr
-        .servers
-        .iter()
-        .map(|s| {
-            (
-                s.name.clone(),
-                if threshold == 0 {
-                    0
-                } else {
-                    *s.estimated_schema_tokens
-                        .get_or_init(|| server_defs_estimate(s))
-                },
-                cfg.servers.get(&s.name).and_then(|sc| sc.defer),
-            )
+pub(super) const DISCOVER_TOOL: &str = "mcp_discover";
+
+pub(super) struct Discovery {
+    root: PathBuf,
+    servers: Vec<String>,
+    generation: u64,
+    discovered: std::sync::Mutex<BTreeMap<String, Vec<super::tool_search::DeferredEntry>>>,
+}
+
+struct DiscoverTool(Arc<Discovery>);
+
+pub(super) fn register_discovery(registry: &mut super::tools::ToolRegistry, root: &Path) {
+    let bound = crate::core::exec_ctx::current();
+    let project = bound
+        .as_ref()
+        .and_then(|ctx| ctx.placement())
+        .filter(|placement| placement.workspace_root() == root)
+        .map(|placement| placement.project_root().to_path_buf())
+        .or_else(|| {
+            let cwd = std::env::current_dir().ok()?.canonicalize().ok()?;
+            (cwd == root).then(crate::core::config::project_root)
         })
-        .collect();
-    plan_deferral(&rows, threshold)
-}
-
-/// One MCP tool as handed to the registry builder: the wrapper itself, the server key it belongs
-/// to, and whether its schema is deferred to `tool_search` instead of riding on every request.
-pub struct Discovered {
-    pub tool: Box<dyn Tool>,
-    pub server: String,
-    pub deferred: bool,
-}
-
-/// All MCP tools, ready to register into a `ToolRegistry`. Empty (no cost) when MCP is off.
-/// Called from `default_registry_in` so the top-level agent surface gains them automatically.
-/// Qualified names are de-duplicated (across servers exposing the same tool name) so one collision
-/// can't silently shadow a tool or make the provider reject the whole tool array.
-pub fn discovered_tools() -> Vec<Discovered> {
-    ensure_manager();
-    // Keep the legacy Vec surface; the parent consumes the sticky typed check, never a retry.
-    if check_startup_effects().is_err() {
-        return Vec::new();
-    }
-    let guard = MANAGER.read().unwrap();
-    let Some(mgr) = guard.as_ref() else {
-        return Vec::new();
+        .unwrap_or_else(|| root.to_path_buf());
+    let Ok(Some(config)) = load_config_for(&project) else {
+        return;
     };
-    let deferred = deferred_servers(mgr);
-    let mut out: Vec<Discovered> = Vec::new();
-    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for srv in &mgr.servers {
-        for t in &srv.tools {
-            let mut qn = qualified_name(&srv.name, &t.name);
-            if used.contains(&qn) {
-                // Disambiguate a collision (rare): append _2, _3, … keeping within the length cap.
-                for n in 2..1000 {
-                    let suffix = format!("_{n}");
-                    let head: String = qn.chars().take(MAX_TOOL_NAME - suffix.len()).collect();
-                    let cand = format!("{head}{suffix}");
-                    if !used.contains(&cand) {
-                        // `discovered_tools` runs from `default_registry_in`, i.e. once per turn —
-                        // so this note must go through the funnel, not straight to the terminal.
-                        crate::ui::tui::note_line(
-                            &console::style(format!(
-                                "mcp: tool name '{qn}' collides — exposing as '{cand}'"
-                            ))
-                            .dim()
-                            .to_string(),
-                        );
-                        qn = cand;
-                        break;
-                    }
-                }
+    let servers: Vec<_> = config
+        .servers
+        .into_iter()
+        .filter(|(_, config)| config.enabled)
+        .map(|(name, _)| name)
+        .collect();
+    if servers.is_empty() {
+        return;
+    }
+    let discovery = Arc::new(Discovery {
+        root: project,
+        servers,
+        generation: CONFIG_GENERATION.load(std::sync::atomic::Ordering::Relaxed),
+        discovered: std::sync::Mutex::default(),
+    });
+    registry.mcp_discovery = Some(Arc::clone(&discovery));
+    registry.register(Box::new(DiscoverTool(discovery)));
+}
+
+pub(super) fn attach_discoveries(registry: &mut super::tools::ToolRegistry) -> Option<Vec<String>> {
+    if registry.get(DISCOVER_TOOL).is_none() {
+        return None;
+    }
+    let state = registry.mcp_discovery.as_ref()?;
+    let discovered = std::mem::take(
+        &mut *state
+            .discovered
+            .lock()
+            .unwrap_or_else(|lock| lock.into_inner()),
+    );
+    if discovered.is_empty()
+        || state.generation != CONFIG_GENERATION.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return None;
+    }
+    let mut removed = Vec::new();
+    for (server, entries) in discovered {
+        removed.extend(registry.remove_discovered_mcp_tools(&server));
+        for entry in entries {
+            if registry.get(entry.tool.name()).is_none() {
+                registry.register_deferred(entry.tool, entry.server);
             }
-            used.insert(qn.clone());
-            out.push(Discovered {
-                tool: Box::new(McpTool {
-                    qualified: qn,
-                    server: srv.name.clone(),
-                    remote_name: t.name.clone(),
-                    description: tool_description(&srv.name, t),
-                    schema: t.input_schema.clone(),
-                    destructive: !t.read_only,
-                    search_aliases: t.search_aliases.clone(),
-                    conn: srv.conn.clone(),
-                    // Pin the server's tool-schema hash + connect-time generation (0). A reconnect
-                    // mid-turn re-lists the tools and bumps the generation to 1; if the re-listed hash
-                    // differs the live surface no longer matches what the model was shown, so the call
-                    // isn't replayed and the registry rebuilds next turn.
-                    built_generation: 0,
-                    built_schema_hash: srv.schema_hash,
-                }),
-                server: srv.name.clone(),
-                deferred: deferred.contains(&srv.name),
-            });
         }
     }
-    out
+    super::builtin::install_tool_search(registry);
+    Some(removed)
 }
 
-/// A human-readable summary of connected servers + their tools, for `aizen mcp` / `/mcp`.
+impl Tool for DiscoverTool {
+    fn name(&self) -> &str {
+        DISCOVER_TOOL
+    }
+
+    fn description(&self) -> &str {
+        "Discover one configured MCP integration only when the task needs that integration.          Use local tools for disk space, files, Git, and other local checks.          A capability query attaches matching tool schemas for the next request."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "server": {"type": "string", "enum": self.0.servers},
+                "query": {"type": "string", "description": "Tool capability or exact name to find."},
+                "fallback_query": {"type": "string", "description": "Equivalent capability in the catalog language if the first query yields no match."}
+            },
+            "required": ["server"],
+            "additionalProperties": false
+        })
+    }
+
+    fn is_concurrency_safe(&self) -> bool {
+        false
+    }
+
+    fn execute(&self, args: &Value) -> Result<String> {
+        check_startup_effects()?;
+        let discovery = &self.0;
+        let name = args["server"]
+            .as_str()
+            .context("MCP server name is required")?;
+        anyhow::ensure!(
+            discovery.servers.iter().any(|server| server == name),
+            "MCP server is unavailable"
+        );
+        anyhow::ensure!(
+            discovery.generation == CONFIG_GENERATION.load(std::sync::atomic::Ordering::Relaxed),
+            "MCP configuration changed; start a fresh turn to discover tools"
+        );
+        let config = load_config_for(&discovery.root)?
+            .context("MCP is not configured for this workspace")?;
+        let cfg = config
+            .servers
+            .get(name)
+            .filter(|cfg| cfg.enabled)
+            .context("MCP server is disabled")?;
+        let server = super::tools::block_for_tool(connect_one_at(name, cfg, &discovery.root))?;
+        let mut names = std::collections::HashSet::new();
+        let mut entries = Vec::new();
+        for tool in &server.tools {
+            let mut qualified = qualified_name(&server.name, &tool.name);
+            if discovery
+                .servers
+                .iter()
+                .any(|other| other != name && slug(other) == slug(name))
+            {
+                qualified = name_with_suffix(&qualified, &format!("_{:08x}", fnv1a(name) as u32));
+            }
+            if !names.insert(qualified.clone()) {
+                qualified =
+                    name_with_suffix(&qualified, &format!("_{:08x}", fnv1a(&tool.name) as u32));
+                if !names.insert(qualified.clone()) {
+                    continue;
+                }
+            }
+            entries.push(super::tool_search::DeferredEntry {
+                server: server.name.clone(),
+                tool: Arc::new(McpTool {
+                    qualified,
+                    server: server.name.clone(),
+                    remote_name: tool.name.clone(),
+                    description: tool_description(&server.name, tool),
+                    schema: tool.input_schema.clone(),
+                    destructive: !tool.read_only,
+                    search_aliases: tool.search_aliases.clone(),
+                    conn: Arc::clone(&server.conn),
+                    built_generation: 0,
+                    built_schema_hash: server.schema_hash,
+                    config_generation: discovery.generation,
+                }),
+            });
+        }
+        let query = args["query"].as_str().unwrap_or("");
+        let result = super::tool_search::ToolSearch::new(entries.clone()).execute(&json!({
+            "query": query,
+            "fallback_query": args["fallback_query"]
+        }))?;
+        discovery
+            .discovered
+            .lock()
+            .unwrap_or_else(|lock| lock.into_inner())
+            .insert(name.to_owned(), entries);
+        Ok(result)
+    }
+}
+
+fn name_with_suffix(name: &str, suffix: &str) -> String {
+    let head: String = name.chars().take(MAX_TOOL_NAME - suffix.len()).collect();
+    format!("{head}{suffix}")
+}
+
+/// Show configured apps without starting them or contacting a remote server.
 pub fn summary() -> String {
-    // Surface an untrusted project mcp.json up front (it's deliberately NOT loaded yet).
-    let trust_note = match project_trust_prompt() {
-        Some(n) => format!(
-            "⚠ this repo ships {n} project MCP server(s) at {} — not loaded.\n  Run `aizen mcp trust` to enable them (they can run commands).\n\n",
-            project_config_path().display()
+    let mut summary = match project_trust_prompt() {
+        Some(count) => format!(
+            "{count} project MCP server(s) await trust. Use 'aizen mcp trust' to allow them.\n\n"
         ),
         None => String::new(),
     };
-    match load_config() {
-        Ok(None) => {
-            return format!(
-                "{trust_note}No MCP servers configured.\nCreate {} with an \"mcpServers\" map to add some.",
-                config_path().display()
-            )
-        }
-        Ok(Some(c)) if c.servers.is_empty() => return format!("{trust_note}mcp.json has no servers."),
-        Err(e) => return format!("mcp config error: {e}"),
-        _ => {}
-    }
-    ensure_manager();
-    let guard = MANAGER.read().unwrap();
-    let Some(mgr) = guard.as_ref() else {
-        return format!("{trust_note}MCP configured but not connected (no servers enabled, or not on a runtime).");
+    let cfg = match load_config() {
+        Ok(Some(cfg)) => cfg,
+        Ok(None) => return format!("{summary}No MCP servers configured."),
+        Err(error) => return format!("{summary}MCP config error: {error}"),
     };
-    if mgr.servers.is_empty() {
-        return format!(
-            "{trust_note}No MCP servers connected (all disabled or failed to connect)."
-        );
+    if cfg.servers.is_empty() {
+        return format!("{summary}No MCP servers configured.");
     }
-    let mut s = trust_note;
-    s.push_str(&format!(
-        "MCP generation {} · schema pinned per turn\n",
-        mgr.generation
-    ));
-    let deferred = deferred_servers(mgr);
-    for srv in &mgr.servers {
-        let info = srv
-            .server_info
-            .get("name")
-            .and_then(|n| n.as_str())
-            .map(|n| format!(" ({n})"))
-            .unwrap_or_default();
-        let (conn_gen, health) = match srv.conn.try_lock() {
-            Ok(c) => (
-                c.generation(),
-                if c.is_poisoned() {
-                    "poisoned"
-                } else {
-                    "healthy"
-                },
-            ),
-            Err(_) => (0, "busy"),
-        };
-        let defer_mark = if deferred.contains(&srv.name) {
-            " · deferred → tool_search"
+    summary.push_str("MCP servers connect when requested.\n");
+    for (name, server) in cfg.servers {
+        let transport = if server.command.is_some() {
+            "shared local"
         } else {
-            ""
+            "HTTP"
         };
-        s.push_str(&format!(
-            "● {}{} — {} tool(s) · conn gen {} · {} · schema {:016x}{}\n",
-            srv.name,
-            info,
-            srv.tools.len(),
-            conn_gen,
-            health,
-            srv.schema_hash,
-            defer_mark,
-        ));
-        for t in &srv.tools {
-            let ro = if t.read_only { " [read-only]" } else { "" };
-            s.push_str(&format!(
-                "    {}{}\n",
-                qualified_name(&srv.name, &t.name),
-                ro
-            ));
-        }
+        let status = if server.enabled {
+            "enabled"
+        } else {
+            "disabled"
+        };
+        summary.push_str(&format!("  {name} · {transport} · {status}\n"));
     }
-    s.trim_end().to_string()
+    summary.trim_end().to_owned()
 }
 
 /// One `tools/call`, wall-clock-capped AND raced against the turn's cancel token, mapping the two
 /// non-completion outcomes to TYPED transport errors so the health layer branches on the variant
 /// (never a substring): a `Timeout` when the cap elapses, a `Cancelled` when Esc wins. Both leave the
-/// caller's pre-set poison marker in place (the request was dispatched, outcome unknown) so the
-/// deterministic tail invalidates the manager. `after_reconnect` only tunes the timeout wording.
+/// caller's pre-set poison marker in place (the request was dispatched, outcome unknown) so later callers see the poisoned connection. `after_reconnect` only tunes the timeout wording.
 async fn call_once(
     c: &mut Connection,
     name: &str,
@@ -2879,6 +2759,7 @@ struct McpTool {
     /// The server's canonical tool-schema hash at build time (same value across every tool of a
     /// server). Compared after an in-place reconnect to detect a schema change.
     built_schema_hash: u64,
+    config_generation: u64,
 }
 
 impl Tool for McpTool {
@@ -2922,6 +2803,10 @@ impl Tool for McpTool {
     }
     fn execute_observation(&self, args: &Value) -> Result<ToolObservation> {
         check_startup_effects()?;
+        anyhow::ensure!(
+            self.config_generation == CONFIG_GENERATION.load(std::sync::atomic::Ordering::Relaxed),
+            "MCP configuration changed; discover the server again"
+        );
         let conn = self.conn.clone();
         let name = self.remote_name.clone();
         let server = self.server.clone();
@@ -2950,7 +2835,7 @@ impl Tool for McpTool {
             // The call + at-most-one recovery, computed as its own value so the SINGLE tail below can
             // make the invalidation decision deterministically from the connection's final poison
             // state — never from string-matching an error message.
-            let result: Result<ToolObservation> = async {
+            (async {
                 // POISON GATE: a prior transport failure this turn left the connection desynced. A
                 // read-only tool may reconnect+replay once (its call has no side effect to double). A
                 // destructive tool must NOT auto-reconnect-and-run: the earlier failure's side effect
@@ -2997,7 +2882,9 @@ impl Tool for McpTool {
                 // destructive call is NEVER auto-replayed (poison stays set → the next same-server
                 // call hits the gate above). If a reconnect reveals a CHANGED schema, don't replay
                 // against a tool the model never saw.
-                if first.is_err() && !destructive && c.is_poisoned() {
+                if first.is_err() && !destructive && c.is_poisoned()
+                    && !matches!(&c.transport, Transport::Shared(_))
+                {
                     if let Err(error) = c.reconnect().await {
                         if error
                             .downcast_ref::<crate::agent::tools::ToolEffectsUnsettled>()
@@ -3005,11 +2892,11 @@ impl Tool for McpTool {
                         {
                             return Err(error); // Never erase unproven protected-spawn ownership.
                         }
-                        return first; // still poisoned → tail invalidates
+                        return first;
                     }
                     if c.generation() <= built_gen || c.schema_hash_now().await != Some(built_hash) {
                         // Schema moved / verify failed. `schema_hash_now` holds poison on a failed
-                        // verify; force it on a clean-but-changed schema too so the tail invalidates.
+                        // verify; force it on a clean-but-changed schema too.
                         c.mark_poisoned();
                         return first; // don't replay against a tool the model never saw
                     }
@@ -3018,16 +2905,16 @@ impl Tool for McpTool {
                 }
                 first
             }
-            .await;
-
-            // DETERMINISTIC INVALIDATION: whenever the connection ends this call poisoned (broken
-            // transport, timeout, cancel, or a destructive gate hit), the OTHER live McpTool clones
-            // this turn can't safely reuse it — null the cached Manager BEFORE returning so the next
-            // registry build reconnects from scratch. No string-matching involved.
-            if c.is_poisoned() {
-                invalidate();
-            }
-            result
+            .await)
+                .map_err(|error| {
+                    if matches!(error.downcast_ref::<broker::BrokerError>(), Some(broker::BrokerError::Unknown(_))) {
+                        anyhow::Error::new(super::tools::ToolEffectsUnsettled(
+                            super::tools::ToolEffectState::UnknownWorker,
+                        )).context(error.to_string())
+                    } else {
+                        error
+                    }
+                })
         });
         out
     }
@@ -3053,7 +2940,6 @@ mod tests {
         crate::core::exec_ctx::with_current_future(ctx.clone(), async {
             let error = connect_one("forbidden", &config).await.err().unwrap();
             assert!(error.to_string().contains("automation suppressed"));
-            ensure_manager();
         })
         .await;
         task.control()

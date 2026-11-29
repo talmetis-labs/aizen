@@ -459,23 +459,9 @@ fn registry_for_browser(root: &Path, browser_configured: bool, connect_mcp: bool
             root.to_path_buf(),
         )));
     }
-    // User-configurable MCP servers (`~/.aizen/mcp.json`) — each remote tool wrapped as
-    // `mcp_<server>_<tool>`. Empty (zero cost) when MCP is unconfigured. Top-level only, like
-    // todo/process: sub-agents share the same live connections via the global manager but don't
-    // need the surface advertised to them.
-    //
-    // A server the deferral plan marked (pinned `defer: true`, or auto — the combined schema
-    // estimate over `deferAutoTokens`) registers its tools DEFERRED: dispatchable by name, absent
-    // from `defs()`. `tool_search` is their discovery door and registers only when at least one
-    // tool is deferred — a session with a small surface pays neither the tool nor its schema.
+    // Read configured MCP names only. Discovery connects just the server the task needs.
     if connect_mcp {
-        for d in crate::agent::mcp::discovered_tools() {
-            if d.deferred {
-                r.register_deferred(std::sync::Arc::from(d.tool), d.server);
-            } else {
-                r.register_from(d.tool, Some(d.server));
-            }
-        }
+        crate::agent::mcp::register_discovery(&mut r, root);
     }
     r.register(Box::new(crate::agent::image_read::ImageRead::new(
         root.to_path_buf(),
@@ -493,7 +479,7 @@ fn registry_for_browser(root: &Path, browser_configured: bool, connect_mcp: bool
 /// empty `<skills>` index). Available to every registry.
 fn register_skill_load(r: &mut ToolRegistry) {
     if crate::skills::has_any() {
-        r.register(Box::new(SkillLoad));
+        r.register(Box::new(SkillLoad { scoped_tools: None }));
     }
 }
 
@@ -776,6 +762,11 @@ pub(crate) fn deferred_builtins(
         }
         _ => out.push("web_crawl"),
     }
+    // Ultimate's lead needs to see both delegation schemas on its first request,
+    // even when the size or language of the request leaves the turn shape narrow.
+    if crate::core::cli_config::ultimate_enabled() {
+        out.retain(|name| !matches!(*name, "task" | "workflow"));
+    }
     out
 }
 
@@ -862,7 +853,6 @@ fn subagent_read_only_base(root: &Path) -> ToolRegistry {
     // Read-only git queries for the roles that hold NO shell: without this, a reviewer literally
     // cannot see the diff it was dispatched to review. Closed argv schema — not a shell escape.
     r.register(Box::new(GitInspect::new(root.to_path_buf())));
-    register_skill_load(&mut r);
     register_skill_registry(&mut r);
     // W17: a private, per-instance `todo_write` scratch plan (never the top-level TodoWrite — that
     // one owns the process-global list + the user's scroll region, which no sub-agent may touch).
@@ -951,7 +941,7 @@ pub fn role_registry(role: &str, root: &Path) -> ToolRegistry {
     let mut r = subagent_read_only_base(root);
     let Some(p) = crate::agent::roles::canonical(role) else {
         // Unknown role → conservative read-only (already has LSP nav + git_inspect when enabled).
-        return r;
+        return finish_child_skills(r, false);
     };
     if p.web {
         register_subagent_web(&mut r);
@@ -980,10 +970,9 @@ pub fn role_registry(role: &str, root: &Path) -> ToolRegistry {
         r.register(Box::new(FileWrite::new(root.to_path_buf())));
         r.register(Box::new(FileMove::new(root.to_path_buf())));
         r.register(Box::new(SkillSave));
-        register_skill_refine(&mut r);
         register_subagent_lsp_write(&mut r, root);
     }
-    r
+    finish_child_skills(r, p.edit)
 }
 
 /// Build a tool registry for a dispatched SPECIALIST agent (see [`crate::agents`]). Same read-only
@@ -1012,7 +1001,7 @@ pub fn agent_registry(def: &crate::agents::AgentDef, root: &Path) -> ToolRegistr
     // (`tools: Edit, Bash, …`). Older cards that relied on the implicit scope add one line —
     // see the migration note in docs/REFERENCE.md.
     if def.tools.is_empty() {
-        return r;
+        return finish_child_skills(r, false);
     }
     let mut granted: HashSet<&'static str> = HashSet::new();
     let mut has_file_edit = false;
@@ -1052,7 +1041,6 @@ pub fn agent_registry(def: &crate::agents::AgentDef, root: &Path) -> ToolRegistr
                 // A persona granted skill authoring gets the refine companion too (gated on any
                 // skill existing — see register_skill_refine), so it can evolve, not just mint.
                 r.register(Box::new(SkillSave));
-                register_skill_refine(&mut r);
             }
             _ => unreachable!("canonical_subagent_tool only yields grantable destructive tools"),
         }
@@ -1060,6 +1048,23 @@ pub fn agent_registry(def: &crate::agents::AgentDef, root: &Path) -> ToolRegistr
     // Symbolic edit rides with any file-edit capability (same intent as top-level coder scope).
     if has_file_edit || granted.contains("file_write") {
         register_subagent_lsp_write(&mut r, root);
+    }
+    finish_child_skills(r, granted.contains("skill_save"))
+}
+
+fn finish_child_skills(mut r: ToolRegistry, refine: bool) -> ToolRegistry {
+    if crate::skills::has_any() {
+        let mut names: HashSet<_> = r.names().into_iter().collect();
+        names.insert("skill_load".into());
+        if refine {
+            names.insert("skill_refine".into());
+        }
+        r.register(Box::new(SkillLoad {
+            scoped_tools: Some(names),
+        }));
+        if refine {
+            register_skill_refine(&mut r);
+        }
     }
     r
 }
@@ -5072,12 +5077,39 @@ fn quarantine_shell(ownership: ShellOwnership) {
 
 type ShellLifetime = crate::agent::process::SettlementLifetime<ShellOwnership>;
 
+fn spawn_shell_drain<R: std::io::Read + Send + 'static>(
+    name: &str,
+    pipe: Option<R>,
+    lifetime: Option<crate::agent::process::DrainLifetime<ShellOwnership>>,
+) -> std::io::Result<mpsc::Receiver<String>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let output = drain(pipe);
+            drop(lifetime);
+            let _ = tx.send(output);
+        })?;
+    Ok(rx)
+}
+
 /// Also runs on early error/unwind. Unknown containment never becomes a fabricated exit proof.
 struct ShellSettlement {
     lifetime: Option<std::sync::Arc<ShellLifetime>>,
     child: std::sync::Arc<Mutex<std::process::Child>>,
     containment: std::sync::Arc<crate::core::proctree::Containment>,
     waiter: Option<crate::agent::process::DrainLifetime<ShellOwnership>>,
+}
+
+impl ShellSettlement {
+    fn settle_reaped_tree(&mut self) {
+        if let Some(lifetime) = &self.lifetime {
+            if matches!(self.containment.known_quiescent(), Ok(Some(true))) {
+                lifetime.prove_tree_settled();
+                self.waiter.take();
+            }
+        }
+    }
 }
 
 impl Drop for ShellSettlement {
@@ -5090,7 +5122,9 @@ impl Drop for ShellSettlement {
         };
         let child = self.child.clone();
         let containment = self.containment.clone();
-        let waiter = self.waiter.take();
+        let Some(waiter) = self.waiter.take() else {
+            return; // The normal return already proved the reaped tree empty.
+        };
         let _ = std::thread::Builder::new()
             .name("shell-settlement".into())
             .spawn(move || {
@@ -5305,6 +5339,7 @@ impl Tool for ShellRun {
         let containment = std::sync::Arc::new(containment);
         let out_pipe = child.stdout.take();
         let err_pipe = child.stderr.take();
+        let exit_wait = crate::core::proctree::ChildExitWait::new(&child);
         let child = std::sync::Arc::new(Mutex::new(child));
         let lifetime = physical.map(|physical| {
             std::sync::Arc::new(ShellLifetime::new(
@@ -5321,25 +5356,16 @@ impl Tool for ShellRun {
         // Gate ON registers every actual worker before any can publish settlement.
         let out_lifetime = lifetime.as_ref().map(|lifetime| lifetime.drain());
         let err_lifetime = lifetime.as_ref().map(|lifetime| lifetime.drain());
-        let _settlement = ShellSettlement {
+        let mut settlement = ShellSettlement {
             waiter: lifetime.as_ref().map(|lifetime| lifetime.drain()),
             lifetime,
             child: child.clone(),
             containment: containment.clone(),
         };
-        // Drain tokens outlive bounded observer joins, including detached pipe workers.
-        let oh = std::thread::Builder::new()
-            .name("shell-stdout".into())
-            .spawn(move || {
-                let _lifetime = out_lifetime;
-                drain(out_pipe)
-            })?;
-        let eh = std::thread::Builder::new()
-            .name("shell-stderr".into())
-            .spawn(move || {
-                let _lifetime = err_lifetime;
-                drain(err_pipe)
-            })?;
+        // The actual readers publish directly. A timed-out observer leaves their ownership
+        // intact until they finish rather than starting a second thread to join each reader.
+        let out = spawn_shell_drain("shell-stdout", out_pipe, out_lifetime)?;
+        let err = spawn_shell_drain("shell-stderr", err_pipe, err_lifetime)?;
 
         let start = Instant::now();
         let mut next_note = SLOW_NOTE_EVERY_SECS;
@@ -5384,7 +5410,17 @@ impl Tool for ShellRun {
                         note_slow_command(command, waited, timeout.as_secs());
                         next_note = waited + SLOW_NOTE_EVERY_SECS;
                     }
-                    std::thread::sleep(Duration::from_millis(40));
+                    let interval = Duration::from_millis(40);
+                    let remaining = timeout.saturating_sub(start.elapsed());
+                    // Esc is cooperative, so cap the kernel wait at the cancellation cadence.
+                    // Without a cancel token, wake only for exit, the next progress note or timeout.
+                    let max_wait = if cancel.is_some() {
+                        remaining.min(interval)
+                    } else {
+                        remaining
+                            .min(Duration::from_secs(next_note).saturating_sub(start.elapsed()))
+                    };
+                    exit_wait.wait(max_wait, interval);
                 }
             }
         };
@@ -5396,9 +5432,18 @@ impl Tool for ShellRun {
         // only returns on EOF = last writer closed — a wait that a wedged process never ends. A
         // reproduction of exactly this blocked >12s on a 45s sleeper. Take whatever the readers have
         // finished within the grace window; a lost tail beats a frozen agent.
-        let (mut stdout, out_cut) = crate::core::proctree::join_drain(oh, DRAIN_GRACE);
-        let (stderr, err_cut) = crate::core::proctree::join_drain(eh, DRAIN_GRACE);
-        if out_cut || err_cut {
+        let deadline = Instant::now() + DRAIN_GRACE;
+        let out = out.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        let err = err.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        let pipes_cut = out.is_err() || err.is_err();
+        let mut stdout = out.unwrap_or_default();
+        let stderr = err.unwrap_or_default();
+        if status.is_some() {
+            // End the physical lease before returning a normal exit, including a nonzero exit.
+            // A pending pipe still holds its own token and therefore retains the lease.
+            settlement.settle_reaped_tree();
+        }
+        if pipes_cut {
             // Say so rather than presenting a truncated log as complete — the model would otherwise
             // reason from output it cannot tell is partial.
             stdout.push_str(
@@ -5487,12 +5532,11 @@ pub(crate) fn drain<R: std::io::Read>(pipe: Option<R>) -> String {
         return String::new();
     };
     let mut head: Vec<u8> = Vec::new();
-    let mut tail: std::collections::VecDeque<u8> = std::collections::VecDeque::new();
-    let mut dropped: usize = 0;
+    let mut tail = crate::agent::process::RingBuf::new(TAIL);
     let mut buf = [0u8; 8192];
     loop {
         match p.read(&mut buf) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
             Ok(n) => {
                 let mut chunk = &buf[..n];
                 if head.len() < HEAD {
@@ -5500,28 +5544,29 @@ pub(crate) fn drain<R: std::io::Read>(pipe: Option<R>) -> String {
                     head.extend_from_slice(&chunk[..take]);
                     chunk = &chunk[take..];
                 }
-                if !chunk.is_empty() {
-                    tail.extend(chunk.iter().copied());
-                    if tail.len() > TAIL {
-                        let excess = tail.len() - TAIL;
-                        tail.drain(..excess);
-                        dropped += excess;
-                    }
-                }
+                tail.push(chunk);
             }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
     }
-    let mut out = String::from_utf8_lossy(&head).into_owned();
-    if dropped > 0 {
-        out.push_str(&format!(
-            "\n… [{dropped} bytes omitted — output exceeded the in-memory cap; first and last \
-             1 MB kept] …\n"
-        ));
+    let dropped = tail.discarded_bytes();
+    let tail = tail.into_bytes();
+    let decode = |bytes| {
+        String::from_utf8(bytes)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+    };
+    if dropped == 0 {
+        // Decode once when no bytes are missing so a UTF-8 character spanning the split survives.
+        head.extend_from_slice(&tail);
+        return decode(head);
     }
-    if !tail.is_empty() {
-        let tail_bytes: Vec<u8> = tail.into();
-        out.push_str(&String::from_utf8_lossy(&tail_bytes));
-    }
+    let mut out = decode(head);
+    out.push_str(&format!(
+        "\n… [{dropped} bytes omitted — output exceeded the in-memory cap; first and last \
+         1 MB kept] …\n"
+    ));
+    out.push_str(&String::from_utf8_lossy(&tail));
     out
 }
 
@@ -5800,7 +5845,10 @@ fn git_inspect_result(
 
 // ── skill_load ───────────────────────────────────────────────────────────────
 
-struct SkillLoad;
+struct SkillLoad {
+    // Parent tools can change during a session; a child's registry is frozen per dispatch.
+    scoped_tools: Option<HashSet<String>>,
+}
 impl Tool for SkillLoad {
     fn name(&self) -> &str {
         "skill_load"
@@ -5821,6 +5869,22 @@ impl Tool for SkillLoad {
         let name = str_arg(args, "name")?;
         match crate::skills::load_checked(name)? {
             Some(sk) => {
+                let parent_tools = if self.scoped_tools.is_none() {
+                    active_tool_names()
+                } else {
+                    None
+                };
+                let tools = self.scoped_tools.as_ref().or(parent_tools.as_ref());
+                if !crate::skills::applicable(
+                    &sk,
+                    crate::core::cli_config::ultimate_enabled(),
+                    tools,
+                ) {
+                    bail!(
+                        "skill '{}' is unavailable in the current mode, platform, or tool scope",
+                        sk.key()
+                    );
+                }
                 // Voyager reinforcement: a real load is organic reuse — bump `uses` so a repeatedly
                 // useful skill floats to the top of the always-on index and survives its line cap.
                 // Best-effort: a bump failure (repo-shipped skill, or I/O) must never break the load.
@@ -5832,16 +5896,7 @@ impl Tool for SkillLoad {
                 crate::skills::note_skill_cofire(sk.key());
                 Ok(crate::skills::render_loaded(&sk))
             }
-            None => {
-                let avail: Vec<String> = crate::skills::list()
-                    .into_iter()
-                    .map(|s| s.key().to_string())
-                    .collect();
-                Ok(format!(
-                    "(no skill named '{name}'; available: {})",
-                    avail.join(", ")
-                ))
-            }
+            None => bail!("no installed skill named '{name}' in this workspace"),
         }
     }
 }

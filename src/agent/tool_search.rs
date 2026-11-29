@@ -22,6 +22,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 /// One deferred tool plus the server key it came from (for per-server counts and `server:` labels
 /// in results — the qualified name's slug is lossy, so the key rides along explicitly).
+#[derive(Clone)]
 pub struct DeferredEntry {
     pub tool: Arc<dyn Tool>,
     pub server: String,

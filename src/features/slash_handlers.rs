@@ -1310,21 +1310,12 @@ SlashId::Yolo => {
             let mut cfg = cli_config::load();
             let now = !cfg.ultimate.unwrap_or(false);
             cfg.ultimate = Some(now);
-            if now {
-                // ultracode = max effort + orchestrate-by-default: pin max, bypass auto-detect.
-                cfg.reasoning_effort = Some("max".to_string());
-                cfg.auto_effort = Some(false);
-            } else {
-                // back to the default: auto-detect ON, no pinned tier.
-                cfg.reasoning_effort = None;
-                cfg.auto_effort = None;
-            }
             match cli_config::save(&cfg) {
                 Ok(_) if now => tui::emit_line(
-                    &style("✦ ultimate ON — max reasoning effort every turn + prefers launching workflows for fan-out-able tasks. /ultimate again to turn it off.")
+                    &style("✦ ultimate ON — strongest available reasoning, focused delegation and verification. /ultimate again to turn it off.")
                         .color256(splash::ACCENT).to_string(),
                 ),
-                Ok(_) => tui::emit_line(&style("ultimate OFF — effort back to auto-detect, no orchestration nudge.").dim().to_string()),
+                Ok(_) => tui::emit_line(&style("ultimate OFF — restored the regular effort setting.").dim().to_string()),
                 Err(e) => tui::emit_line(&format!("{} {e}", style("ultimate:").red())),
             }
             // Recolour the input box to match: gold framing while ultimate is ON (mirrors the

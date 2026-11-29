@@ -38,7 +38,33 @@ pub enum Requirement {
     Report,
 }
 
+pub(crate) fn same_check_root(left: &str, right: &str) -> bool {
+    left == right
+        || (cfg!(windows)
+            && Path::new(left).is_absolute()
+            && Path::new(right).is_absolute()
+            && crate::core::config::normalize_path_key(Path::new(left))
+                == crate::core::config::normalize_path_key(Path::new(right)))
+}
+
 impl Requirement {
+    fn equivalent(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Check {
+                    command: a,
+                    root: x,
+                    source_identity: i,
+                },
+                Self::Check {
+                    command: b,
+                    root: y,
+                    source_identity: j,
+                },
+            ) => a == b && i == j && same_check_root(x, y),
+            _ => self == other,
+        }
+    }
     fn validate(&self) -> Result<()> {
         match self {
             Self::Unspecified | Self::Report => Ok(()),
@@ -200,10 +226,13 @@ impl EvidenceToken {
                 command: expected,
                 root: expected_root,
                 ..
-            } => expected == command && expected_root == root,
+            } => expected == command && same_check_root(expected_root, root),
             _ => {
                 self.item_id.is_empty()
-                    && self.scope_root.as_deref() == Some(root)
+                    && self
+                        .scope_root
+                        .as_deref()
+                        .is_some_and(|expected| same_check_root(expected, root))
                     && !command.is_empty()
             }
         }
@@ -405,6 +434,15 @@ impl Default for TaskState {
 
 fn identifier(s: &str) -> bool {
     !s.is_empty() && s.len() <= 80 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+// Caller-supplied IDs cannot impersonate runtime-allocated item-N IDs or positional references.
+fn custom_item_id(id: &str) -> bool {
+    !id.starts_with("item-")
+        && id.len() <= 80
+        && id.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 fn bounded(s: &str, max: usize, label: &str) -> Result<()> {
     ensure!(
@@ -647,7 +685,8 @@ impl TaskState {
             .strip_prefix("item-")
             .and_then(|n| n.parse::<u64>().ok());
         ensure!(
-            identifier(&row.id) && sequence.is_some_and(|n| n > 0 && n < self.next_item),
+            custom_item_id(&row.id)
+                || (identifier(&row.id) && sequence.is_some_and(|n| n > 0 && n < self.next_item)),
             "invalid task item ID"
         );
         bounded(&row.content, MAX_CONTENT, "task content")?;
@@ -723,7 +762,7 @@ impl TaskState {
                         && r.requirement_revision == req.revision
                         && r.epoch == self.effect_epoch
                         && &r.command == command
-                        && &r.root == root
+                        && same_check_root(&r.root, root)
                 })
                 .is_some_and(|r| {
                     r.result.accepted()
@@ -841,7 +880,10 @@ impl TaskState {
         let mut used = HashSet::new();
         for row in items.iter().filter(|r| !r.id.is_empty()) {
             ensure!(
-                self.items.iter().any(|old| old.id == row.id) && used.insert(row.id.clone()),
+                (self.items.iter().any(|old| old.id == row.id)
+                    || (custom_item_id(&row.id)
+                        && !self.history.iter().any(|old| old.id == row.id)))
+                    && used.insert(row.id.clone()),
                 "unknown or duplicate task item ID"
             );
         }
@@ -896,7 +938,7 @@ impl TaskState {
                         .or_else(|| requested.get(&format!("@index:{index}")))
                         .is_some_and(|new| {
                             self.requirement(&row.id)
-                                .is_none_or(|old| &old.requirement != new)
+                                .is_none_or(|old| !old.requirement.equivalent(new))
                         })
             });
         if semantic_change {
@@ -929,7 +971,8 @@ impl TaskState {
                 .iter()
                 .find(|r| r.id == row.id)
                 .is_none_or(|r| r.content != row.content);
-            let changed = content_changed || old.is_none_or(|r| r.requirement != requirement);
+            let changed =
+                content_changed || old.is_none_or(|r| !r.requirement.equivalent(&requirement));
             let revision = if changed {
                 next.semantic_revision.max(1)
             } else {
@@ -938,12 +981,13 @@ impl TaskState {
             // Requirement weakening cannot erase an unsatisfied check or a failed runtime check.
             if let Some(old) = old {
                 if matches!(old.requirement, Requirement::Check { .. })
-                    && old.requirement != requirement
+                    && !old.requirement.equivalent(&requirement)
                     && !self.satisfies(old)
                 {
-                    if let Some(old_row) = self.items.iter().find(|r| r.id == row.id) {
-                        next.abandon_row(old_row)?;
-                    }
+                    anyhow::bail!(
+                        "Keep the pending check for row '{}': {:?}. To request another check, add a new row. Return the final answer when ready so Core can run the original check.",
+                        row.id, old.requirement
+                    );
                 }
             }
             let metadata = ItemRequirement {
@@ -965,7 +1009,8 @@ impl TaskState {
         }
         next.completion_requests = requests;
         next.items = items;
-        next.abandoned = next.items.is_empty();
+        next.abandoned = next.items.is_empty()
+            && (self.abandoned || next.obligations.iter().any(|o| o.abandoned));
         next.active = true;
         next.carry_over = true;
         next.terminal = None;
@@ -1050,9 +1095,12 @@ impl TaskContext {
     pub fn effective_items(&self) -> Vec<Todo> {
         self.snapshot().items
     }
-    #[cfg(test)]
+    pub fn verification_revision(&self) -> (u64, u64) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (state.effect_epoch, state.semantic_revision)
+    }
     pub fn effect_epoch(&self) -> u64 {
-        self.snapshot().effect_epoch
+        self.verification_revision().0
     }
     pub fn restore(&self, state: TaskState) -> Result<()> {
         self.install_inner(state, true)
@@ -1294,14 +1342,14 @@ impl TaskContext {
         self.evidence_captures().into_iter().next()
     }
     pub fn verification_roots(&self) -> Vec<String> {
-        let mut roots = Vec::new();
+        let mut roots = Vec::<String>::new();
         for token in self.evidence_captures() {
             let root = match token.requirement() {
                 Requirement::Check { root, .. } => Some(root.as_str()),
                 _ => token.scope_root(),
             };
             if let Some(root) = root {
-                if !roots.iter().any(|r| r == root) {
+                if !roots.iter().any(|r| same_check_root(r, root)) {
                     roots.push(root.to_string());
                 }
             }
@@ -1346,7 +1394,7 @@ impl TaskContext {
                     && state
                         .requirement(&token.item_id)
                         .is_some_and(|r| r.revision == token.requirement_revision
-                            && r.requirement == token.requirement),
+                            && r.requirement.equivalent(&token.requirement)),
                 "evidence requirement changed"
             );
         }
@@ -1397,7 +1445,12 @@ impl TaskContext {
         });
         if token.item_id.is_empty() {
             for obligation in &mut next.obligations {
-                if obligation.item_id.is_empty() && obligation.root.as_deref() == Some(&root) {
+                if obligation.item_id.is_empty()
+                    && obligation
+                        .root
+                        .as_deref()
+                        .is_some_and(|expected| same_check_root(expected, &root))
+                {
                     obligation.resolved = result.accepted();
                 }
             }
@@ -1464,7 +1517,7 @@ impl TaskContext {
                     && next
                         .requirement(&binding.item_id)
                         .is_some_and(|r| r.revision == binding.requirement_revision
-                            && r.requirement == token.requirement),
+                            && r.requirement.equivalent(&token.requirement)),
                 "observation requirement changed"
             );
             next.observations.push(ObservationReceipt {

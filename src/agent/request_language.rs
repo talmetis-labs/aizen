@@ -42,7 +42,7 @@ pub(super) fn contains_phrase(text: &str, phrase: &str) -> bool {
     contains_bounded(text, phrase, |c| !c.is_alphanumeric() || untokenized(c))
 }
 
-pub(super) fn contains_identifier(text: &str, identifier: &str) -> bool {
+pub(crate) fn contains_identifier(text: &str, identifier: &str) -> bool {
     contains_bounded(text, identifier, |c| {
         (!c.is_alphanumeric() && !matches!(c, '_' | '-')) || untokenized(c)
     })

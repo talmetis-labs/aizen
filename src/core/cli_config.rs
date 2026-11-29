@@ -1458,13 +1458,17 @@ pub fn auto_effort_enabled() -> bool {
 /// Is "ultimate mode" ON? `AIZEN_ULTIMATE` env wins (`1`/`true`/`on`/`yes` ⇒ on); otherwise the
 /// `ultimate` config field, defaulting to OFF. Mirrors `auto_effort_enabled` (env-forced, else config).
 pub fn ultimate_enabled() -> bool {
+    ultimate_enabled_in(&load())
+}
+
+pub(crate) fn ultimate_enabled_in(cfg: &CliConfig) -> bool {
     if let Ok(v) = std::env::var("AIZEN_ULTIMATE") {
         return matches!(
             v.trim().to_ascii_lowercase().as_str(),
             "1" | "true" | "on" | "yes"
         );
     }
-    load().ultimate.unwrap_or(false)
+    cfg.ultimate.unwrap_or(false)
 }
 
 /// Is TUI auto-copy-on-select-release ON?

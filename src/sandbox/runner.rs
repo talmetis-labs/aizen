@@ -76,6 +76,8 @@ pub struct Sandboxed<C> {
     state: AuditState,
     bounded_root: PathBuf,
     bounded_scope: String,
+    worker_request: Option<super::test_jobs::TestWorkRequest>,
+    worker_lease: Option<super::test_jobs::TestWorkLease>,
     #[cfg(windows)]
     job_limits: Option<crate::core::proctree::windows_job::JobLimits>,
     /// Degradations worth surfacing to the caller (already in the audit record too).
@@ -99,6 +101,7 @@ impl<C> Sandboxed<C> {
                 execution: self.state.execution,
                 spawn_execution: self.state.spawn_execution,
             },
+            _worker_lease: self.worker_lease.take(),
         }
     }
 
@@ -140,6 +143,15 @@ struct BoundedAdmission {
     _activity: std::sync::Arc<crate::core::workspace_txn::WorkspaceActivity>,
     _writer: crate::core::workspace_txn::WorkspaceWriterLease,
     _physical: crate::core::workspace_txn::PhysicalEffectLease,
+}
+
+fn worker_spawn_error<T>(message: String) -> crate::core::proctree::ContainedSpawnError<T> {
+    crate::core::proctree::ContainedSpawnError {
+        cause: std::io::Error::other(message),
+        cleanup_verified: true,
+        child: None,
+        containment: None,
+    }
 }
 
 impl Sandboxed<std::process::Command> {
@@ -381,6 +393,20 @@ impl Sandboxed<std::process::Command> {
         (std::process::Child, crate::core::proctree::Containment),
         crate::core::proctree::ContainedSpawnError<std::process::Child>,
     > {
+        if let Some(request) = self.worker_request.take() {
+            match request.reserve() {
+                Ok((lease, env)) => {
+                    self.command.envs(env);
+                    self.worker_lease = Some(lease);
+                }
+                Err(error) => {
+                    self.finish(Outcome::SpawnFailed);
+                    return Err(worker_spawn_error(format!(
+                        "test worker admission failed: {error:?}"
+                    )));
+                }
+            }
+        }
         self.check_protected_spawn::<std::process::Child>()?;
         let result = crate::core::proctree::spawn_contained_std_until(
             &mut self.command,
@@ -438,6 +464,87 @@ impl Sandboxed<tokio::process::Command> {
         (tokio::process::Child, crate::core::proctree::Containment),
         crate::core::proctree::ContainedSpawnError<tokio::process::Child>,
     > {
+        self.reserve_test_workers()?;
+        self.spawn_contained_tokio_ready(flags)
+    }
+
+    /// Async verification path. Waiting for the machine-wide test budget happens on Tokio's
+    /// blocking pool so parallel agent turns and UI events keep progressing.
+    pub(crate) async fn spawn_contained_tokio_async(
+        &mut self,
+    ) -> Result<
+        (tokio::process::Child, crate::core::proctree::Containment),
+        crate::core::proctree::ContainedSpawnError<tokio::process::Child>,
+    > {
+        if let Some(request) = self.worker_request.take() {
+            match tokio::task::spawn_blocking(move || request.reserve()).await {
+                Ok(Ok((lease, env))) => {
+                    self.command.envs(env);
+                    self.worker_lease = Some(lease);
+                }
+                Ok(Err(error)) => {
+                    self.finish(Outcome::SpawnFailed);
+                    return Err(worker_spawn_error(format!(
+                        "test worker admission failed: {error:?}"
+                    )));
+                }
+                Err(error) => {
+                    self.finish(Outcome::SpawnFailed);
+                    return Err(worker_spawn_error(format!(
+                        "test worker admission could not complete: {error}"
+                    )));
+                }
+            }
+        }
+        self.spawn_contained_tokio_ready(0)
+    }
+
+    pub(crate) async fn reserve_test_workers_until(
+        &mut self,
+        timeout: std::time::Duration,
+        cancel: Option<crate::core::cancel::TurnCancel>,
+    ) -> Result<(), super::test_jobs::WorkWaitError> {
+        let Some(request) = self.worker_request.take() else {
+            return Ok(());
+        };
+        match tokio::task::spawn_blocking(move || request.reserve_until(timeout, cancel)).await {
+            Ok(Ok((lease, env))) => {
+                self.command.envs(env);
+                self.worker_lease = Some(lease);
+                Ok(())
+            }
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(super::test_jobs::WorkWaitError::Unavailable),
+        }
+    }
+
+    fn reserve_test_workers(
+        &mut self,
+    ) -> Result<(), crate::core::proctree::ContainedSpawnError<tokio::process::Child>> {
+        if let Some(request) = self.worker_request.take() {
+            match request.reserve() {
+                Ok((lease, env)) => {
+                    self.command.envs(env);
+                    self.worker_lease = Some(lease);
+                }
+                Err(error) => {
+                    self.finish(Outcome::SpawnFailed);
+                    return Err(worker_spawn_error(format!(
+                        "test worker admission failed: {error:?}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn spawn_contained_tokio_ready(
+        &mut self,
+        flags: u32,
+    ) -> Result<
+        (tokio::process::Child, crate::core::proctree::Containment),
+        crate::core::proctree::ContainedSpawnError<tokio::process::Child>,
+    > {
         self.check_protected_spawn::<tokio::process::Child>()?;
         let result = crate::core::proctree::spawn_contained_tokio(
             &mut self.command,
@@ -457,6 +564,7 @@ impl Sandboxed<tokio::process::Command> {
 /// spawn line was already recorded if the caller chose `Outcome::Spawned`).
 pub struct SpawnGuard {
     state: AuditState,
+    _worker_lease: Option<super::test_jobs::TestWorkLease>,
 }
 
 impl SpawnGuard {
@@ -925,6 +1033,11 @@ macro_rules! build_prepared {
                     command.env(k, v);
                 }
             }
+            let worker_request = if req.restricted_policy().is_none() {
+                super::test_jobs::request(&req)
+            } else {
+                None
+            };
 
             #[cfg(target_os = "linux")]
             {
@@ -981,6 +1094,8 @@ macro_rules! build_prepared {
                 },
                 bounded_root: req.workspace_root.clone(),
                 bounded_scope: req.scope.clone(),
+                worker_request,
+                worker_lease: None,
                 #[cfg(windows)]
                 job_limits,
                 degraded,

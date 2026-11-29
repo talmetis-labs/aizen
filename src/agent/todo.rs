@@ -2,6 +2,7 @@
 //! Durable state lives in an owned TaskContext; UI and reminders are projections, not authorities.
 
 mod state;
+pub(crate) use state::same_check_root;
 pub use state::{
     CheckResult, CompletionBasis, EvidenceToken, PlanAttachment, Requirement, TaskContext,
     TaskState, TurnEnd,
@@ -305,7 +306,7 @@ pub fn render_block(items: &[Todo]) -> String {
 /// re-echoing the whole thing into context).
 fn model_ack(items: &[Todo]) -> String {
     if items.is_empty() {
-        return "todo list cleared; removed unfinished work remains an abandoned obligation, not completion".to_string();
+        return "checklist is empty; any previously unfinished obligations remain open".to_string();
     }
     let done = items.iter().filter(|t| t.status == Status::Done).count();
     let doing = items
@@ -319,7 +320,7 @@ fn model_ack(items: &[Todo]) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "todo list updated: {} item(s), {done} done, {doing} in progress; IDs (row=id): {ids}. Repeat IDs when renaming/reordering. Done is a completion request: rows lacking matching runtime evidence stay pending. Propose observe/check/report requirements; unspecified remains unverified. This acknowledgement is in-memory, not a disk-save receipt.",
+        "todo list updated: {} item(s), {done} done, {doing} in progress; IDs (row=id): {ids}. Repeat IDs when renaming/reordering. Done is a completion request: rows lacking matching runtime evidence stay pending. For pending done requests, use the same ID and choose a matching requirement: observe one exact file, check a project command, or report in your final answer. Read observe targets after setting them. Core runs requested checks on the next final answer; return it once work is ready. An unspecified row has no evidence.",
         items.len()
     )
 }
@@ -356,25 +357,45 @@ struct TodoInput {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum ProposedRequirement {
+#[serde(rename_all = "snake_case")]
+enum RequirementKind {
     Unspecified,
-    Observe { target: String },
-    Check { command: String, root: String },
+    Observe,
+    Check,
     Report,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProposedRequirement {
+    kind: RequirementKind,
+    target: Option<String>,
+    command: Option<String>,
+    root: Option<String>,
+}
+
 impl ProposedRequirement {
-    fn into_runtime(self) -> Requirement {
-        match self {
-            Self::Unspecified => Requirement::Unspecified,
-            Self::Observe { target } => Requirement::Observe { target },
-            Self::Check { command, root } => Requirement::Check {
-                command,
-                root,
-                source_identity: None,
-            },
-            Self::Report => Requirement::Report,
+    fn into_runtime(self) -> Result<Requirement> {
+        let nonblank = |value: Option<String>| value.filter(|s| !s.trim().is_empty());
+        let target = nonblank(self.target);
+        let command = nonblank(self.command);
+        let root = nonblank(self.root);
+        match (self.kind, target, command, root) {
+            (RequirementKind::Unspecified, None, None, None) => Ok(Requirement::Unspecified),
+            (RequirementKind::Report, None, None, None) => Ok(Requirement::Report),
+            (RequirementKind::Observe, Some(target), None, None) => Ok(Requirement::Observe { target }),
+            (RequirementKind::Check, None, Some(command), Some(root)) => {
+                let workspace = crate::core::exec_ctx::current()
+                    .and_then(|ctx| ctx.placement().map(|p| p.workspace_root().to_path_buf()));
+                let root = match workspace {
+                    Some(workspace) if root == "." || same_check_root(&root, &workspace.to_string_lossy()) =>
+                        workspace.to_string_lossy().into_owned(),
+                    None if root == "." => anyhow::bail!("check root '.' needs a bound workspace"),
+                    _ => root,
+                };
+                Ok(Requirement::Check { command, root, source_identity: None })
+            }
+            _ => anyhow::bail!("observe takes one exact target; check takes command and root; report and unspecified take no values. Leave unused fields empty."),
         }
     }
 }
@@ -423,6 +444,7 @@ fn parse_todos(args: &serde_json::Value) -> Result<TodoProposal> {
         .map_err(|e| anyhow::anyhow!("invalid `todos`: {e}"))?;
     let plan = envelope
         .get("plan")
+        .filter(|v| !v.is_null() && !v.as_str().is_some_and(|p| p.trim().is_empty() || p == "."))
         .map(|value| {
             let path = value
                 .as_str()
@@ -440,7 +462,7 @@ fn parse_todos(args: &serde_json::Value) -> Result<TodoProposal> {
         } else {
             input.id.clone()
         };
-        if let Some(phase) = input.phase {
+        if let Some(phase) = input.phase.filter(|s| !s.trim().is_empty()) {
             anyhow::ensure!(
                 crate::agent::plan_document::valid_phase_id(&phase),
                 "invalid phase ID"
@@ -448,7 +470,7 @@ fn parse_todos(args: &serde_json::Value) -> Result<TodoProposal> {
             phases.push((key.clone(), phase));
         }
         if let Some(requirement) = input.requirement {
-            requirements.push((key, requirement.into_runtime()));
+            requirements.push((key, requirement.into_runtime()?));
         }
         items.push(Todo {
             id: input.id,
@@ -471,20 +493,20 @@ fn todos_schema() -> serde_json::Value {
     serde_json::json!({
         "type":"object", "additionalProperties":false,
         "properties":{
-            "plan":{"type":"string","description":"Attach existing docs/plans/*.md contract."},
+            "plan":{"type":"string","description":"Optional existing docs/plans/*.md contract. Omit or leave empty for an ordinary checklist."},
             "todos":{"type":"array","maxItems":64,"items":{
                 "type":"object","additionalProperties":false,
                 "properties":{
-                    "id":{"type":"string"},
+                    "id":{"type":"string","description":"Reuse the returned ID. New rows may omit it, use an empty string or a unique short ASCII slug."},
                     "content":{"type":"string"},
                     "status":{"enum":["pending","in_progress","done"]},
                     "confidence":{"type":"integer"},
                     "hill_climbable":{"type":"integer"},
-                    "phase":{"type":"string"},
+                    "phase":{"type":"string","description":"Optional existing phase ID in the attached plan. Otherwise leave empty."},
                     "requirement":{
                         "type":"object","additionalProperties":false,
                         "properties":{
-                            "kind":{"enum":["unspecified","observe","check","report"]},
+                            "kind":{"enum":["unspecified","observe","check","report"],"description":"observe: one exact file path in target. check: trusted command and workspace root (or .). report: final answer delivery. Leave unused fields empty."},
                             "target":{"type":"string"},
                             "command":{"type":"string"},
                             "root":{"type":"string"}
@@ -624,6 +646,65 @@ mod tests {
         current_context().record_report().unwrap();
         assert!(incomplete_summary(600).is_none());
         clear();
+    }
+
+    #[test]
+    fn strict_provider_full_rows_keep_their_ids_and_still_require_native_proof() {
+        use serde_json::json;
+        let context = TaskContext::private();
+        let mut args = json!({"plan":"", "todos":[
+            {"id":"verify-checkout","content":"Run tests","phase":"","status":"done",
+             "requirement":{"kind":"check","command":"npm test","root":"project","target":""}},
+            {"id":"observe-source","content":"Read file","phase":"","status":"pending",
+             "requirement":{"kind":"observe","target":"a.cjs","command":"","root":""}},
+            {"id":"summary","content":"Report results","phase":"","status":"done",
+             "requirement":{"kind":"report","command":"","root":"","target":""}}
+        ]});
+        let rows = parse_todos(&args).unwrap().apply(&context).unwrap();
+        assert_eq!(rows[0].id, "verify-checkout");
+        assert_eq!(rows[0].status, Status::Pending);
+        let token = context.evidence_capture().unwrap();
+        context
+            .record_check(token, "npm test", "project", "digest", CheckResult::Pass)
+            .unwrap();
+        assert_eq!(context.snapshot().items[0].status, Status::Done);
+        args["plan"] = json!(".");
+        args["todos"].as_array_mut().unwrap().swap(0, 1);
+        parse_todos(&args).unwrap().apply(&context).unwrap();
+        assert_eq!(context.snapshot().items[1].status, Status::Done);
+        let before = context.snapshot();
+        for bad in [
+            json!({"kind":"report","target":"ignored.txt"}),
+            json!({"kind":"check","command":"npm test","root":"project","receipt":"fake"}),
+            json!({"kind":"observe","target":"","command":"","root":""}),
+        ] {
+            args["todos"][0]["requirement"] = bad;
+            assert!(parse_todos(&args).is_err());
+            assert_eq!(context.snapshot(), before);
+        }
+    }
+
+    #[test]
+    fn empty_checklist_only_abandons_unfinished_rows() {
+        use serde_json::json;
+        let context = TaskContext::private();
+        let set = |rows| {
+            parse_todos(&json!({"plan":null,"todos":rows}))
+                .unwrap()
+                .apply(&context)
+        };
+        set(json!([])).unwrap();
+        assert!(context.is_complete());
+        set(json!([{"id":"summary","content":"Answer","status":"done","requirement":{"kind":"report"}}])).unwrap();
+        context.record_report().unwrap();
+        set(json!([])).unwrap();
+        assert!(context.is_complete());
+        assert!(set(json!([{"id":"summary","content":"Reused retired ID"}])).is_err());
+        assert!(set(json!([{"id":"item-999","content":"Unallocated ID"}])).is_err());
+        set(json!([{"id":"tests","content":"Verify","status":"pending"}])).unwrap();
+        set(json!([])).unwrap();
+        set(json!([])).unwrap();
+        assert!(context.completion_pending());
     }
 
     #[test]

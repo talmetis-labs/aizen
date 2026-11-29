@@ -424,6 +424,9 @@ pub(crate) fn build_spec(args: &Value) -> Result<(WorkflowSpec, bool)> {
                     model: None,
                     prompt: Some(p.to_string()),
                 });
+            // The Ultimate lead is already integrating these reports. A second model pass
+            // is useful when explicitly requested, but adds latency and tokens by default.
+            let synthesize = synthesis.is_some() || !crate::core::cli_config::ultimate_enabled();
             let spec = WorkflowSpec {
                 name: "fanout".into(),
                 tasks,
@@ -444,7 +447,7 @@ pub(crate) fn build_spec(args: &Value) -> Result<(WorkflowSpec, bool)> {
             {
                 enforce_singular_writer(&spec)?;
             }
-            Ok((spec, true))
+            Ok((spec, synthesize))
         }
         "implement" => {
             let prompt = args

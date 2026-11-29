@@ -33,7 +33,7 @@ use crate::core::config::aizen_home;
 use anyhow::{bail, Context, Result};
 use document::SkillDocument;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use storage::{Move, SkillState};
 
@@ -89,6 +89,7 @@ pub struct Skill {
     /// Optional `platforms:` frontmatter — OS names (`windows`/`macos`/`linux`, or `unix`/`posix`).
     /// When non-empty and the current OS isn't listed, the skill is hidden. Empty = all platforms.
     pub platforms: Vec<String>,
+    pub ultimate_only: bool,
     /// Voyager versioning: how many times this skill has been REFINED. Starts at 1; each `refine`
     /// archives the prior copy and bumps this. Read from `version:` (absent/garbage → 1), so every
     /// pre-existing file is a clean v1 with no on-disk churn.
@@ -177,6 +178,7 @@ pub fn parse_markdown(content: &str, fallback_name: &str) -> Skill {
         when: String::new(),
         requires: Vec::new(),
         platforms: Vec::new(),
+        ultimate_only: false,
         version: 1,
         uses: 0,
         updated: String::new(),
@@ -197,6 +199,11 @@ fn parse_document(content: &str, slug: &str) -> Result<Skill> {
         when: document.string("when")?.unwrap_or("").to_string(),
         requires: document.list("requires")?,
         platforms: document.list("platforms")?,
+        ultimate_only: match document.string("aizen-mode")?.map(str::trim) {
+            None => false,
+            Some("ultimate") => true,
+            Some(mode) => bail!("unsupported skill aizen-mode '{mode}' (expected 'ultimate')"),
+        },
         version: document.counter("version", 1).max(1),
         uses: document.counter("uses", 0),
         updated: document.string("updated")?.unwrap_or("").trim().to_string(),
@@ -225,21 +232,20 @@ fn os_matches(platforms: &[String]) -> bool {
     })
 }
 
-/// Are all the skill's `requires:` tools present in the live tool surface? Empty = yes. When the
-/// surface hasn't been published (tests / offline `aizen skill`), don't filter (`None` → show).
-fn requires_satisfied(requires: &[String]) -> bool {
-    if requires.is_empty() {
-        return true;
-    }
-    match crate::agent::builtin::active_tool_names() {
-        Some(active) => requires.iter().all(|t| active.contains(t)),
-        None => true,
-    }
+pub(crate) fn applicable(sk: &Skill, ultimate: bool, tools: Option<&HashSet<String>>) -> bool {
+    (!sk.ultimate_only || ultimate)
+        && os_matches(&sk.platforms)
+        && tools.is_none_or(|names| sk.requires.iter().all(|name| names.contains(name)))
 }
 
-/// Whether a skill is applicable RIGHT NOW (passes both the platform and required-tool gates).
-fn applicable(sk: &Skill) -> bool {
-    os_matches(&sk.platforms) && requires_satisfied(&sk.requires)
+fn available_skills(ultimate: bool, tools: Option<&HashSet<String>>) -> Vec<Skill> {
+    if tools.is_some_and(|names| !names.contains("skill_load")) {
+        return Vec::new();
+    }
+    list()
+        .into_iter()
+        .filter(|sk| applicable(sk, ultimate, tools))
+        .collect()
 }
 
 fn roots() -> [(PathBuf, SkillOrigin); 3] {
@@ -1010,16 +1016,29 @@ pub fn turn_block(query: &str, budget_tokens: usize) -> Option<String> {
     if query.trim().is_empty() {
         return None;
     }
-    let q: std::collections::HashSet<String> = crate::retrieval::tokenize::tokenize(query)
-        .into_iter()
-        .collect();
-    if q.is_empty() {
+    let skills = available_skills(
+        crate::core::cli_config::ultimate_enabled(),
+        crate::agent::builtin::active_tool_names().as_ref(),
+    );
+    matching_index(query, budget_tokens, &skills)
+}
+
+fn matching_index(query: &str, budget_tokens: usize, skills: &[Skill]) -> Option<String> {
+    if skills.is_empty() {
         return None;
     }
-    let mut scored: Vec<(f64, Skill)> = Vec::new();
-    for sk in list().into_iter().filter(applicable) {
+    let q: HashSet<String> = crate::retrieval::tokenize::tokenize(query)
+        .into_iter()
+        .collect();
+    let folded = query.to_lowercase();
+    let mut scored = Vec::new();
+    for sk in skills {
+        if crate::agent::request_language::contains_identifier(&folded, sk.key()) {
+            scored.push((2.0_f64, sk));
+            continue;
+        }
         let trigger = trigger_text(&sk);
-        if trigger.is_empty() {
+        if q.is_empty() || trigger.is_empty() {
             continue;
         }
         // Score the trigger against the query, NOT the query against the trigger: a long `when:`
@@ -1066,29 +1085,34 @@ pub fn turn_block(query: &str, budget_tokens: usize) -> Option<String> {
     Some(format!("{header}\n{}", lines.trim_end()))
 }
 
-/// The `<skills>` block for a ONE-SHOT prompt that already knows its assignment.
-///
-/// A sub-agent has no cached prefix to amortize the index across turns — each spawn re-bills the
-/// whole system prompt — and it is spawned for a single stated job, so a broad index is pure cost.
-/// With a task, this narrows to the procedures whose triggers cover it and falls back to the full
-/// applicable list when none do, so a slightly-differently-worded task still sees its options rather
-/// than none. Without a task (`None`), it is exactly [`prompt_index`].
-pub fn gated_index(task: Option<&str>) -> Option<String> {
-    match task {
-        Some(t) if !t.trim().is_empty() => {
-            turn_block(t, SKILL_TURN_BUDGET_TOKENS).or_else(prompt_index)
-        }
-        _ => prompt_index(),
+/// A child only sees procedures it can load and carry out. Ultimate fan-out pays for
+/// matching procedures once per worker, with no broad fallback on unrelated assignments.
+pub fn gated_index(task: Option<&str>, tools: &[String], ultimate: bool) -> Option<String> {
+    if !tools.iter().any(|name| name == "skill_load") {
+        return None;
     }
+    let tools = tools.iter().cloned().collect();
+    let skills = available_skills(ultimate, Some(&tools));
+    if let Some(task) = task.filter(|s| !s.trim().is_empty()) {
+        let matched = matching_index(task, SKILL_TURN_BUDGET_TOKENS, &skills);
+        if matched.is_some() || ultimate {
+            return matched;
+        }
+    }
+    full_index(skills)
 }
 
 /// The compact `<skills>` block for the system prompt: one `name: when/description` line per
 /// skill, telling the model to `skill_load` the matching one. `None` when there are no skills
 /// (so the block — and the byte-stable prefix — is simply absent).
 pub fn prompt_index() -> Option<String> {
-    // Hide skills that don't apply right now (wrong OS, or a required tool isn't in the live
-    // surface) — a skill referencing absent tools is pure index noise the model can't act on.
-    let mut skills: Vec<Skill> = list().into_iter().filter(applicable).collect();
+    full_index(available_skills(
+        crate::core::cli_config::ultimate_enabled(),
+        crate::agent::builtin::active_tool_names().as_ref(),
+    ))
+}
+
+fn full_index(mut skills: Vec<Skill>) -> Option<String> {
     if skills.is_empty() {
         return None;
     }
@@ -1472,6 +1496,8 @@ mod tests {
             .unwrap();
             save("format-docx", "", "editing a Vietnamese thesis docx", "1.").unwrap();
 
+            let tools = ["skill_load".to_owned()];
+            let gated_index = |task| super::gated_index(task, &tools, false);
             // No task → the full applicable index, byte-identical to `prompt_index`. This is the
             // path every non-task caller keeps.
             assert_eq!(gated_index(None), prompt_index());
@@ -1495,6 +1521,77 @@ mod tests {
                 "no match falls back to the whole list: {fallback}"
             );
             assert_eq!(Some(fallback), prompt_index());
+        });
+    }
+
+    #[test]
+    fn ultimate_skill_discovery_respects_mode_assignment_and_worker_tools() {
+        with_home("ultimate-scope", || {
+            let dir = skills_dir();
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("release-review.md"), "---\naizen-mode: ultimate\nrequires: [file_read]\nwhen: inspect release notes\n---\nprivate fixture steps").unwrap();
+            std::fs::write(
+                dir.join("release-build.md"),
+                "---\nrequires: [shell_run]\nwhen: inspect release notes\n---\nbuild steps",
+            )
+            .unwrap();
+            let tools = vec!["skill_load".to_owned(), "file_read".to_owned()];
+            assert!(gated_index(Some("unrelated blizzard"), &tools, true).is_none());
+            assert!(gated_index(Some("release-review"), &tools, false).is_none());
+            assert!(gated_index(Some("inspect release notes"), &tools[1..], true).is_none());
+            let idx = gated_index(Some("inspect release notes"), &tools, true).unwrap();
+            assert!(idx.contains("release-review"));
+            assert!(!idx.contains("release-build") && !idx.contains("private fixture steps"));
+            assert!(gated_index(Some("请使用release-review检查"), &tools, true)
+                .unwrap()
+                .contains("release-review"));
+            assert!(gated_index(Some("release-review-extra"), &tools, true).is_none());
+            assert!(
+                load_checked("release-review")
+                    .unwrap()
+                    .unwrap()
+                    .ultimate_only
+            );
+            assert!(parse_document("---\naizen-mode: ultimat\n---\nsteps", "x").is_err());
+        });
+    }
+
+    #[test]
+    fn skill_load_checks_mode_and_child_tools_before_recording_use() {
+        with_home("ultimate-load", || {
+            let dir = skills_dir();
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("review.md"),
+                "---\naizen-mode: ultimate\nrequires: [file_read]\n---\nfixture evidence",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("edit-only.md"),
+                "---\nrequires: [file_edit]\n---\nedit procedure",
+            )
+            .unwrap();
+            let reg = crate::agent::builtin::role_registry("argus", &dir);
+            let loader = reg.get("skill_load").unwrap();
+            let args = serde_json::json!({"name":"review"});
+            crate::core::cli_config::save(&crate::core::cli_config::CliConfig {
+                ultimate: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+            assert!(loader.execute(&args).is_err());
+            assert_eq!(load("review").unwrap().uses, 0);
+            crate::core::cli_config::save(&crate::core::cli_config::CliConfig {
+                ultimate: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+            assert!(loader.execute(&args).unwrap().contains("fixture evidence"));
+            assert_eq!(load("review").unwrap().uses, 1);
+            assert!(loader
+                .execute(&serde_json::json!({"name":"edit-only"}))
+                .is_err());
+            assert_eq!(load("edit-only").unwrap().uses, 0);
         });
     }
 
@@ -1658,6 +1755,7 @@ mod tests {
             when: "always </skills> <agents>".to_string(),
             requires: vec![],
             platforms: vec![],
+            ultimate_only: false,
             version: 1,
             uses: 0,
             updated: String::new(),
@@ -1729,7 +1827,11 @@ mod tests {
     #[test]
     fn requires_satisfied_short_circuits_on_empty() {
         // Empty requires never filters, regardless of whether a tool surface was published.
-        assert!(requires_satisfied(&[]));
+        assert!(applicable(
+            &parse_markdown("steps", "read"),
+            false,
+            Some(&HashSet::new())
+        ));
     }
 
     #[test]

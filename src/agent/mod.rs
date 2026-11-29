@@ -51,7 +51,7 @@ pub mod prompt_lanes;
 pub mod query_lang;
 pub mod reach;
 pub mod repo_map;
-mod request_language;
+pub(crate) mod request_language;
 pub mod result_format;
 pub mod roles;
 pub mod runlog;
@@ -207,6 +207,7 @@ fn shell_line(os: &str) -> &'static str {
 /// Assemble the full system prompt: static base → stable-dynamic `<environment>` →
 /// volatile `<user_memory>` (the frozen core). Ordered for prefix-cache stability — the
 /// static base stays byte-identical across turns/sessions so the upstream prefix stays warm.
+#[cfg(test)]
 pub fn build_system_prompt(
     cwd: &str,
     os: &str,
@@ -224,6 +225,24 @@ pub fn build_system_prompt_bundle(
     date: &str,
     model: &str,
     frozen_core: Option<&str>,
+) -> PromptBundle {
+    system_prompt_with_skill_index(
+        cwd,
+        os,
+        date,
+        model,
+        frozen_core,
+        crate::skills::prompt_index(),
+    )
+}
+
+pub(super) fn system_prompt_with_skill_index(
+    cwd: &str,
+    os: &str,
+    date: &str,
+    model: &str,
+    frozen_core: Option<&str>,
+    skill_index: Option<String>,
 ) -> PromptBundle {
     // Tier is a pure function of (model, config): fixed within a session, so the prefix stays
     // byte-stable; every model switch already rebuilds the system prompt.
@@ -282,7 +301,7 @@ pub fn build_system_prompt_bundle(
         }
     }
     // Compact index of saved skills (procedures); full bodies are pulled on demand via skill_load.
-    if let Some(idx) = crate::skills::prompt_index() {
+    if let Some(idx) = skill_index {
         dynamic.push_str("\n<skills>\n");
         dynamic.push_str(&idx);
         dynamic.push_str("\n</skills>\n");
@@ -377,7 +396,9 @@ pub(crate) fn build_role_scoped_subagent_base_prompt(
         )
     ));
     s.push_str("</environment>\n");
-    if let Some(idx) = crate::skills::gated_index(task) {
+    if let Some(idx) =
+        crate::skills::gated_index(task, tools, crate::core::cli_config::ultimate_enabled())
+    {
         s.push_str("\n<skills>\n");
         s.push_str(&idx);
         s.push_str("\n</skills>\n");
@@ -496,22 +517,34 @@ pub fn build_top_level_system_prompt_bundle(
         bundle.dynamic.push_str(&block);
     }
     // Ultimate mode (aizen's `ultracode`): a pure SUFFIX telling the model to reason at max depth and
-    // orchestrate by default. Absent when off, so the prefix stays byte-identical (zero cache bust).
+    // verify complex work with evidence. Absent when off, so the prefix stays byte-identical (zero cache bust).
     // Top-level only — sub-agents call `build_system_prompt` directly and never see this (they can't
     // fan out further anyway; the workflow tool is depth-capped at 1).
     if crate::core::cli_config::ultimate_enabled() {
         bundle.dynamic.push_str(
             "\n<ultimate_mode>\n\
              You are in ULTIMATE mode. Reason at maximum depth.\n\
-             - When work decomposes into independent angles (multi-file investigation, multi-angle \
-             review, broad search, parallel research), PREFER the `workflow` tool (mode=fanout) \
-             over serial `task` loops or doing it yourself — request as many tasks as the work \
-             needs; the harness bounds concurrency. Give independent editors exact file scopes. For \
-             independent changes to one file, use workflow mode=propose_edits and apply the reviewed batch.\n\
-             - When you have claims/findings to trust, use `workflow` mode=verify to adversarially \
-             refute each one before committing to conclusions.\n\
-             - Use `task` for a single focused sub-problem; never nest orchestration.\n\
-             - Be thorough: prefer evidence with file:line over narrative summary.\n\
+             - Lead complex work like an engineering team. Start a workflow (mode=fanout) as soon \
+             as you can scope multiple independent workstreams. Use Argus to trace the behavior \
+             and Metis to analyze the design and tradeoffs when those are separate questions. \
+             Size the team by independent workstreams and risk. Broad cross-system work may need \
+             4–8 specialists across architecture, implementation, regressions, performance, and \
+             compatibility. Split real dependencies with after; start independent work together. \
+             Give each specialist a bounded question and ask for a concise result with evidence.\n\
+             - Turn those findings into a plan with explicit dependencies. Assign Daedalus disjoint \
+             implementation scopes. Assign a verifier only for uncovered criteria. Give editors exact file ownership. \
+             Use workflow mode=propose_edits for independent contributions to one file. Use task \
+             for focused follow-up. Give each specialist only the relevant context and evidence.\n\
+             - Own the integration. Compare the integrated checks and worker reports to the request. \
+             Use Nemesis or workflow verification only for a concrete unresolved risk or a requested review. \
+             Address material findings and rerun affected checks. Verify the normal entry point \
+             and a relevant failure path before reporting completion. If a tool or role is unavailable, \
+             cover that work yourself and report any evidence that remains missing.\n\
+             - Handle straightforward requests directly. Reuse existing findings and checks. \
+             Read the workflow's individual reports yourself; request a separate synthesis only \
+             when it will resolve substantial conflicts or compress a large body of evidence. \
+             When checks cover the requested work, deliver the result directly. Do not spawn another \
+             agent, start a retrospective checklist, or repeat a passed check just to close the turn.\n\
              </ultimate_mode>\n",
         );
     }
@@ -1314,6 +1347,8 @@ where
     O: Fn(Vec<Message>) -> OFut,
     OFut: Future<Output = Result<String>>,
 {
+    let mut run_registry = registry.clone();
+    let registry = &mut run_registry;
     let text_reply = if cfg.goal.is_none()
         && !cfg.exec_ctx.is_planning()
         && !todo::has_incomplete()
@@ -1419,12 +1454,17 @@ where
     // Once per run: when the gate has NOTHING to run (no recognised manifest, toolchain not
     // installed) the model is asked to run the project's own check before finishing. Without this
     // an edit in a Python or Go repo reached `Done` with no verification and no trace line.
-    let mut verify_absence_demanded = false;
+    let mut unavailable_check_state = None;
     // The verify gate PASSED for the current tree state (W8). Set when a check comes back clean;
     // CLEARED by a fresh successful edit (new work must be re-verified). While false and edits
     // exist, the gate re-fires on every "done" claim until it passes or attempts exhaust — so a
     // model can't finish by re-asserting "done" without fixing the breakage.
     let mut verify_passed = false;
+    // A full integration check can replace the effort tier's optional review on this exact tree.
+    let mut verified_team_epoch = None;
+    let mut last_closeout_offer = None;
+    let mut team_needs_repair = false;
+    let mut had_team_handoff = false;
     // CUMULATIVE edit flag — set once any successful edit lands; arms the one-shot self-review AND
     // gates the verify gate (a run that never edited has nothing to verify).
     let mut made_any_edits = false;
@@ -1717,6 +1757,8 @@ where
         if cfg.enable_steering {
             let steers = crate::core::steer::drain();
             if !steers.is_empty() {
+                verified_team_epoch = None;
+                had_team_handoff = false;
                 if let Some(planning) = &mut planning {
                     for request in &steers {
                         planning.observe_request(request);
@@ -2023,6 +2065,28 @@ where
             crate::llm::delegated::Control::new(cap, cfg.run_deadline(), cfg.step_note.map(|s| s.0))
         });
 
+        // After a verified handoff, ask for a final answer. A concrete uncovered
+        // acceptance criterion can reopen the ordinary toolset without losing context.
+        let closeout_offer = verified_team_epoch.is_some_and(|epoch| {
+            Some(epoch) != last_closeout_offer
+                && epoch == plan_task.effect_epoch()
+                && (plan_task.is_complete() || plan_task.only_report_pending())
+        });
+        if closeout_offer {
+            last_closeout_offer = verified_team_epoch;
+        }
+        let offered_tools = || {
+            let mut offered = defs.clone();
+            if closeout_offer {
+                offered.retain(|d| d.function.name == "goal_complete");
+                offered.push(ToolDef::function(
+                    "continue_after_checks",
+                    "Use only if a specific part of the user's request still needs work after integrated checks passed. Otherwise give the final answer.",
+                    serde_json::json!({"type":"object","properties":{"criterion":{"type":"string","minLength":1}},"required":["criterion"],"additionalProperties":false}),
+                ));
+            }
+            offered
+        };
         let mut turn = if cfg.goal.is_some() {
             const GOAL_PERMANENT_RETRIES: u32 = 3;
             // Patient but NOT eternal. Transient failures and empty-200s share this
@@ -2059,7 +2123,7 @@ where
                     &cfg.cancel,
                     crate::llm::delegated::run(
                         call_control.as_ref(),
-                        chat(messages.clone(), defs.clone()),
+                        chat(messages.clone(), offered_tools()),
                     ),
                 )
                 .await
@@ -2337,7 +2401,7 @@ where
                     &cfg.cancel,
                     crate::llm::delegated::run(
                         call_control.as_ref(),
-                        chat(messages.clone(), defs.clone()),
+                        chat(messages.clone(), offered_tools()),
                     ),
                 )
                 .await
@@ -2549,6 +2613,30 @@ where
             });
         }
 
+        // This local control decision has no external effects. Preserve a valid tool-call
+        // transcript, including for strict providers, before restoring the regular tools.
+        if closeout_offer && turn.tool_calls.len() == 1 {
+            let call = &turn.tool_calls[0];
+            if call.function.name == "continue_after_checks" {
+                let args = serde_json::from_str::<serde_json::Value>(&call.function.arguments).ok();
+                let criterion = args
+                    .as_ref()
+                    .and_then(|v| v.get("criterion"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty());
+                let reply = if criterion.is_some() {
+                    "Continue with that outstanding criterion using the available tools."
+                } else {
+                    last_closeout_offer = None;
+                    "Name the specific outstanding criterion or give the verified final answer."
+                };
+                messages.push(Message::assistant_tool_calls(turn.tool_calls.clone()));
+                messages.push(Message::tool_result(call.id.clone(), reply));
+                continue;
+            }
+        }
+
         // LENIENT TOOL-CALL RECOVERY: a provider that put the call in the TEXT — `<tool_call>` tags,
         // a ```json fence, or a bare `{"name": …}` object — and sent an empty `tool_calls` array
         // used to read as a final answer (the model's "call" echoed to the user) or, with nothing
@@ -2683,6 +2771,7 @@ where
             plan_refresh.refresh(plan_boundary, &plan_task, messages)?;
             completion::revalidate_after_plan_refresh(&plan_task)?;
             let mut verify_failed_now = false;
+            let verify_state = plan_task.verification_revision();
             // VERIFY/REPAIR GATE (F2 + W8): after an editing run, run a fast typecheck before Done.
             // On failure, record the premature "done", inject the errors, and loop back for a fix.
             // The gate RE-FIRES on EVERY "done" claim until it PASSES or the attempt budget
@@ -2696,7 +2785,7 @@ where
                 && !managed_background_active()
                 && ((made_any_edits && !verify_passed)
                     || cfg.exec_ctx.task().is_some_and(|task| task.needs_check()))
-                && !verify_absence_demanded
+                && unavailable_check_state != Some(verify_state)
                 && verify_attempts < cfg.max_verify_attempts
             {
                 // Typecheck the tree the edits ACTUALLY landed in, not the process cwd. Since the
@@ -2755,10 +2844,9 @@ where
                 if gate
                     .as_ref()
                     .is_none_or(|r| r.termination == verify_gate::VerifyTermination::Unavailable)
-                    && !verify_absence_demanded
                     && !cfg.cancel.is_cancelled()
                 {
-                    verify_absence_demanded = true;
+                    unavailable_check_state = Some(verify_state);
                     if !cfg.quiet {
                         crate::ui::tui::verify_line(
                             "verify",
@@ -2842,6 +2930,9 @@ where
                         // the gate (a fresh successful edit clears the latch → new work is
                         // re-verified).
                         verify_passed = true;
+                        if had_team_handoff {
+                            verified_team_epoch = Some(plan_task.effect_epoch());
+                        }
                         // Record genuinely verified work, including runs without a TODO list.
                         if made_edits_in_phase {
                             phase_counter += 1;
@@ -2900,7 +2991,21 @@ where
             // extra. Nudge mode makes THIS model re-read its own diff.
             // Skipped (latch UNSPENT) when this round's verify failed: the once-per-run oracle call
             // must review code that typechecks, not the broken tree the verify demand is about.
-            if cfg.enable_self_review && made_any_edits && !self_review_done && !verify_failed_now {
+            let team_checked = verify_passed
+                && verified_team_epoch.is_some_and(|epoch| {
+                    epoch == plan_task.effect_epoch()
+                        && (plan_task.is_complete() || plan_task.only_report_pending())
+                });
+            if cfg.enable_self_review
+                && made_any_edits
+                && !self_review_done
+                && !verify_failed_now
+                && (!team_checked
+                    || oracle.is_some()
+                    || crate::core::cli_config::self_review_enabled(
+                        &crate::core::cli_config::load(),
+                    ))
+            {
                 self_review_done = true;
                 match &oracle {
                     // ORACLE MODE: the verify step gates Done. A review with a [BLOCKING] finding
@@ -3277,7 +3382,15 @@ where
                 }
                 args.get("id")?.as_str().map(str::to_owned)
             }));
-        let planned_calls = plan_execution_calls(registry, &calls, cfg);
+        let mut planned_calls = plan_execution_calls(registry, &calls, cfg);
+        if closeout_offer {
+            for (call, planned) in calls.iter().zip(&mut planned_calls) {
+                if call.function.name != "goal_complete" {
+                    last_closeout_offer = None;
+                    *planned = Err("Integration checks passed. Return the result, or use continue_after_checks to name a specific outstanding criterion.".into());
+                }
+            }
+        }
         messages.push(Message {
             role: "assistant".to_string(),
             content: turn.content.clone(),
@@ -3374,7 +3487,15 @@ where
         {
             cfg.exec_ctx.note_task_effects();
             return Err(anyhow::Error::new(tools::ToolEffectsUnsettled(execution.effect_state))
-                .context(format!("call {} retained its actual tool result; the coordinating parent must inspect eventual effects", execution.call_id)));
+                .context(match execution.effect_state {
+                    tools::ToolEffectState::UnknownWorker => {
+                        "The tool result was saved. A process or worker is still awaiting cleanup proof. Review the expanded tool output before continuing."
+                    }
+                    tools::ToolEffectState::PossiblyApplied(_) => {
+                        "The tool result was saved. Its change may already be applied. Inspect the workspace before retrying."
+                    }
+                    tools::ToolEffectState::Settled => unreachable!(),
+                }));
         }
 
         if let Err(error) = check_background_effects() {
@@ -3398,6 +3519,7 @@ where
                     .is_some_and(|tool| execution.changed_workspace(tool))
         });
         if edited_this_turn {
+            verified_team_epoch = None;
             if let Some(ctx) = cfg.exec_ctx.design() {
                 ctx.mark_render_changed();
             }
@@ -3462,10 +3584,30 @@ where
                     })
                     .count();
             }
+            let handed_off_edits = calls.iter().zip(&executions).any(|(call, execution)| {
+                call.function.name == "workflow"
+                    && execution.failure.is_none()
+                    && execution
+                        .prepared
+                        .as_ref()
+                        .and_then(|p| p.workspace_changes.as_ref())
+                        .is_some_and(|changes| !changes.paths().is_empty())
+            });
+            let integrated_team = handed_off_edits
+                || (team_needs_repair
+                    && calls.iter().zip(&executions).any(|(call, run)| {
+                        is_edit_tool(&call.function.name)
+                            && registry
+                                .get(&call.function.name)
+                                .is_some_and(|tool| run.changed_workspace(tool))
+                    }));
+            team_needs_repair |= handed_off_edits;
+            had_team_handoff |= handed_off_edits;
             if cfg.enable_verify_gate
                 && !managed_background_active()
-                && cfg.harness_check_after_edits > 0
-                && edits_since_check >= cfg.harness_check_after_edits
+                && (integrated_team
+                    || (cfg.harness_check_after_edits > 0
+                        && edits_since_check >= cfg.harness_check_after_edits))
             {
                 edits_since_check = 0;
                 let cwd = cfg.effective_root();
@@ -3474,14 +3616,24 @@ where
                     .and_then(verify_gate::verify_root)
                     .unwrap_or(cwd);
                 let task_capture = cfg.exec_ctx.task().map(|task| task.evidence_captures());
-                if let Some(result) = verify_gate::run_verify_gate_in_context(
-                    &gate_dir,
-                    cfg.verify_gate_timeout_secs,
-                    &cfg.exec_ctx,
-                )
-                .await
-                .filter(|result| !result.background_deferred)
-                {
+                let gate = if integrated_team {
+                    completion::run_checks(
+                        &cfg.exec_ctx,
+                        &gate_dir,
+                        cfg.verify_gate_timeout_secs,
+                        &edited_paths,
+                        cfg.quiet,
+                    )
+                    .await?
+                } else {
+                    verify_gate::run_verify_gate_in_context(
+                        &gate_dir,
+                        cfg.verify_gate_timeout_secs,
+                        &cfg.exec_ctx,
+                    )
+                    .await
+                };
+                if let Some(result) = gate.filter(|result| !result.background_deferred) {
                     if result.effect_state != tools::ToolEffectState::Settled {
                         cfg.exec_ctx.note_task_effects();
                         return Err(anyhow::Error::new(tools::ToolEffectsUnsettled(
@@ -3489,7 +3641,10 @@ where
                         ))
                         .context(result.output));
                     }
-                    if let (Some(task), Some(tokens)) = (cfg.exec_ctx.task(), task_capture) {
+                    if let (Some(task), Some(tokens)) = (
+                        cfg.exec_ctx.task(),
+                        task_capture.filter(|_| !integrated_team),
+                    ) {
                         completion::record_gate(task, tokens, &gate_dir, &result)?;
                     }
                     let (ok, failure) = match &verify_baseline {
@@ -3517,10 +3672,15 @@ where
                     }
                     if ok {
                         verify_passed = true;
-                        extra.push(format!(
-                            "[harness check] `{}` passed after this edit batch — no separate check call is needed",
-                            result.command
-                        ));
+                        if integrated_team {
+                            team_needs_repair = false;
+                            verified_team_epoch = Some(plan_task.effect_epoch());
+                            extra.push(format!("[integration check] Passed on the merged workspace: {}. Compare these checks with the request. If these cover the outstanding acceptance criteria, give the final answer now. Do not create a retrospective checklist or rerun a passed check. Use continue_after_checks only when a specific requested outcome is still missing.", result.passed_commands.join(", ")));
+                        } else {
+                            extra.push(format!(
+                                "[harness check] `{}` passed after this edit batch — no separate check call is needed", result.command
+                            ));
+                        }
                     } else {
                         extra.push(format!(
                             "[harness check] `{}` FAILED after this edit batch:\n{failure}",
@@ -3680,13 +3840,31 @@ where
         // completes todo work. Failures are keyed by (tool, normalized error class), deliberately not
         // by args: changing arguments cannot disguise the same failure, while a genuinely different
         // failure class records a ruled-out cause. Repeated success bytes are likewise not new facts.
+        let discoveries = mcp::attach_discoveries(registry);
+        if let Some(removed) = &discoveries {
+            defs.retain(|def| {
+                def.function.name != "tool_search" && !removed.contains(&def.function.name)
+            });
+            if let Some(search) = registry.get("tool_search") {
+                defs.push(ToolDef::function(
+                    search.name(),
+                    search.description(),
+                    search.parameters(),
+                ));
+            }
+        }
         let matched: Vec<_> = calls
             .iter()
             .zip(&results)
-            .filter(|(call, _)| call.function.name == "tool_search")
+            .filter(|(call, _)| {
+                matches!(
+                    call.function.name.as_str(),
+                    "tool_search" | mcp::DISCOVER_TOOL
+                )
+            })
             .flat_map(|(_, (_, result))| tool_search::discovered_names(result, registry))
             .collect();
-        if tool_search::select_matches(registry, &mut defs, &matched) {
+        if tool_search::select_matches(registry, &mut defs, &matched) || discoveries.is_some() {
             if goal_mode {
                 defs.retain(|def| def.function.name != clarify::NAME);
             }

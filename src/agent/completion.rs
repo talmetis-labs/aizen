@@ -149,7 +149,7 @@ pub(super) async fn run_checks(
                     root: expected,
                     command,
                     ..
-                } if expected == &root => Some(command.clone()),
+                } if todo::same_check_root(expected, &root) => Some(command.clone()),
                 _ => None,
             })
             .collect();
