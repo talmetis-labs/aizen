@@ -11028,29 +11028,35 @@ mod tests {
                 Some(self.mode == 1)
             }
         }
-        for mode in 0..3 {
-            let outcome = run_prepared_tool_body(
-                std::sync::Arc::new(Probe { mode }),
-                &tools::PreparedToolCall::new(serde_json::json!({})),
-                true,
-                cfg().result_budgets(),
-                None,
-            );
-            let record = tools::ToolExecution {
-                call_id: "identity-not-body".into(),
-                prepared: None,
-                outcome,
-            };
-            let (result, error) = record.log_result();
-            if mode == 0 {
-                assert_eq!(result.as_deref(), Some(""));
-                assert_eq!(error, None);
-            } else {
-                assert_eq!(result, None);
-                assert!(error.is_some());
-                assert_ne!(error.as_deref(), Some("identity-not-body"));
+        let (_workspace, config) = placement_executor_fixture();
+        // This probe takes real leases even though its tool is a stub. Scope those leases and the
+        // workspace to the fixture so unrelated parallel tests cannot affect the result.
+        crate::core::exec_ctx::with_current(config.exec_ctx.clone(), || {
+            for (mode, expected) in [
+                (0, (Some(""), None)),
+                (1, (None, Some("upstream rejected"))),
+                (2, (None, Some("error: actual execution failure"))),
+            ] {
+                let outcome = run_prepared_tool_body(
+                    std::sync::Arc::new(Probe { mode }),
+                    &tools::PreparedToolCall::new(serde_json::json!({})),
+                    true,
+                    config.result_budgets(),
+                    None,
+                );
+                let record = tools::ToolExecution {
+                    call_id: "identity-not-body".into(),
+                    prepared: None,
+                    outcome,
+                };
+                let (result, error) = record.log_result();
+                assert_eq!(
+                    (result.as_deref(), error.as_deref()),
+                    expected,
+                    "mode {mode}"
+                );
             }
-        }
+        });
     }
 
     #[tokio::test]
