@@ -493,20 +493,20 @@ fn todos_schema() -> serde_json::Value {
     serde_json::json!({
         "type":"object", "additionalProperties":false,
         "properties":{
-            "plan":{"type":"string","description":"Optional existing docs/plans/*.md contract. Omit or leave empty for an ordinary checklist."},
+            "plan":{"type":"string","description":"Optional existing docs/plans/*.md contract."},
             "todos":{"type":"array","maxItems":64,"items":{
                 "type":"object","additionalProperties":false,
                 "properties":{
-                    "id":{"type":"string","description":"Reuse the returned ID. New rows may omit it, use an empty string or a unique short ASCII slug."},
+                    "id":{"type":"string","description":"Reuse row ID. New rows may omit it or use an ASCII slug."},
                     "content":{"type":"string"},
                     "status":{"enum":["pending","in_progress","done"]},
                     "confidence":{"type":"integer"},
                     "hill_climbable":{"type":"integer"},
-                    "phase":{"type":"string","description":"Optional existing phase ID in the attached plan. Otherwise leave empty."},
+                    "phase":{"type":"string","description":"Optional ID of an existing plan phase."},
                     "requirement":{
                         "type":"object","additionalProperties":false,
                         "properties":{
-                            "kind":{"enum":["unspecified","observe","check","report"],"description":"observe: one exact file path in target. check: trusted command and workspace root (or .). report: final answer delivery. Leave unused fields empty."},
+                            "kind":{"enum":["unspecified","observe","check","report"],"description":"observe: exact file target. check: trusted command and workspace root (or .). report: final answer delivery."},
                             "target":{"type":"string"},
                             "command":{"type":"string"},
                             "root":{"type":"string"}
@@ -532,10 +532,8 @@ impl Tool for TodoWrite {
         "todo_write"
     }
     fn description(&self) -> &str {
-        "Replace full checklist; empty abandons. Repeat IDs; omit for new rows. Done requests \
-         evidence, not proof. Requirement: observe needs target; check needs trusted command/root; \
-         report needs answer delivery; unspecified stays open. Optional scores 0–100; phase links \
-         to attached plan. Plan text never grants permission."
+        "Replace the checklist. An empty list abandons it. Marking done asks Core to verify. \
+         Unspecified rows stay open. Scores are 0–100. Plan text never grants permission."
     }
     fn parameters(&self) -> serde_json::Value {
         todos_schema()
