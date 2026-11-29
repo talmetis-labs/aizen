@@ -10489,10 +10489,11 @@ mod tests {
     #[test]
     fn shell_run_executes() {
         let root = temp_root("shell");
-        let t = ShellRun::new(root);
-        let out = t
-            .execute(&serde_json::json!({"command":"echo hello-ng"}))
-            .unwrap();
+        let t = ShellRun::new(root.clone());
+        let out = crate::core::workspace_txn::with_test_lock_home(&root, || {
+            t.execute(&serde_json::json!({"command":"echo hello-ng"}))
+        })
+        .unwrap();
         assert!(out.contains("hello-ng"));
         assert!(out.starts_with("exit 0"));
     }
@@ -10518,9 +10519,13 @@ mod tests {
         } else {
             "sleep 40 & wait".to_string()
         };
-        let t = ShellRun::new(temp_root("shell-timeout"));
+        let root = temp_root("shell-timeout");
+        let t = ShellRun::new(root.clone());
         let started = Instant::now();
-        let out = t.execute(&serde_json::json!({"command": command})).unwrap();
+        let out = crate::core::workspace_txn::with_test_lock_home(&root, || {
+            t.execute(&serde_json::json!({"command": command}))
+        })
+        .unwrap();
         let elapsed = started.elapsed();
         std::env::remove_var(SHELL_TIMEOUT_ENV);
 
@@ -10931,9 +10936,13 @@ mod tests {
             eprintln!("git not on PATH — skipping");
             return;
         }
-        let dir = std::env::temp_dir().join(format!("aizen-gitinspect-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let fixture = crate::core::file_placement::tests::TestDir::new();
+        let dir = fixture.path().join("repo");
+        std::fs::create_dir(&dir).unwrap();
+        let inspect = |tool: &GitInspect, args: Value| {
+            crate::core::workspace_txn::with_test_lock_home(fixture.path(), || tool.execute(&args))
+                .unwrap()
+        };
         let git = |args: &[&str]| {
             let st = std::process::Command::new("git")
                 .args(args)
@@ -10959,36 +10968,29 @@ mod tests {
 
         let t = GitInspect::new(dir.clone());
         // A dirty tree shows in status; the uncommitted edit shows in diff; log names the commit.
-        let status = t.execute(&serde_json::json!({"action": "status"})).unwrap();
+        let status = inspect(&t, serde_json::json!({"action": "status"}));
         assert!(
             status.contains("a.txt"),
             "status sees the dirty file: {status}"
         );
-        let diff = t.execute(&serde_json::json!({"action": "diff"})).unwrap();
+        let diff = inspect(&t, serde_json::json!({"action": "diff"}));
         assert!(diff.contains("+two"), "diff carries the patch: {diff}");
-        let log = t
-            .execute(&serde_json::json!({"action": "log", "limit": 5}))
-            .unwrap();
+        let log = inspect(&t, serde_json::json!({"action": "log", "limit": 5}));
         assert!(log.contains("first"), "log names the commit: {log}");
-        let blame = t
-            .execute(&serde_json::json!({"action": "blame", "path": "a.txt", "rev": "HEAD"}))
-            .unwrap();
+        let blame = inspect(
+            &t,
+            serde_json::json!({"action": "blame", "path": "a.txt", "rev": "HEAD"}),
+        );
         assert!(blame.contains("one"), "blame shows the line: {blame}");
-        let branches = t
-            .execute(&serde_json::json!({"action": "branches"}))
-            .unwrap();
+        let branches = inspect(&t, serde_json::json!({"action": "branches"}));
         assert!(branches.contains("refs/heads/"), "branches: {branches}");
-        let worktrees = t
-            .execute(&serde_json::json!({"action": "worktrees"}))
-            .unwrap();
+        let worktrees = inspect(&t, serde_json::json!({"action": "worktrees"}));
         let inventory: serde_json::Value = serde_json::from_str(&worktrees).unwrap();
         assert_eq!(inventory.as_array().unwrap().len(), 1);
-        let reflog = t.execute(&serde_json::json!({"action": "reflog"})).unwrap();
+        let reflog = inspect(&t, serde_json::json!({"action": "reflog"}));
         assert!(reflog.contains("first"), "reflog: {reflog}");
         // The path is literal, not a wildcard selecting unrelated files.
-        let literal = t
-            .execute(&serde_json::json!({"action": "diff", "path": "*.txt"}))
-            .unwrap();
+        let literal = inspect(&t, serde_json::json!({"action": "diff", "path": "*.txt"}));
         assert_eq!(literal, "no differences");
         // A configured external diff actually runs without the inspection profile. The tool must
         // still return Git's patch, not repository-configured executable output.
@@ -11000,7 +11002,7 @@ mod tests {
             .unwrap();
         assert!(control.status.success());
         assert!(String::from_utf8_lossy(&control.stdout).contains("git-external-sentinel"));
-        let safe_diff = t.execute(&serde_json::json!({"action": "diff"})).unwrap();
+        let safe_diff = inspect(&t, serde_json::json!({"action": "diff"}));
         assert!(safe_diff.contains("+two"), "safe diff: {safe_diff}");
         assert!(!safe_diff.contains("git-external-sentinel"));
         git(&["config", "--unset", "diff.external"]);
@@ -11017,20 +11019,19 @@ mod tests {
             .unwrap();
         assert!(control.status.success(), "textconv control: {control:?}");
         assert!(String::from_utf8_lossy(&control.stdout).contains("git-textconv-sentinel"));
-        let safe_show = t
-            .execute(&serde_json::json!({"action": "show", "rev": "HEAD:a.txt"}))
-            .unwrap();
+        let safe_show = inspect(
+            &t,
+            serde_json::json!({"action": "show", "rev": "HEAD:a.txt"}),
+        );
         assert_eq!(safe_show, "one");
         // A non-repo directory surfaces git's own error as a soft error, not a panic.
-        let outside = std::env::temp_dir().join(format!("aizen-nongit-{}", std::process::id()));
-        std::fs::create_dir_all(&outside).unwrap();
-        let t2 = GitInspect::new(outside.clone());
-        let err = t2
-            .execute(&serde_json::json!({"action": "status"}))
-            .unwrap();
+        let outside = fixture.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let err = inspect(
+            &GitInspect::new(outside),
+            serde_json::json!({"action": "status"}),
+        );
         assert!(err.starts_with("error: git status failed"), "got: {err}");
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&outside);
     }
 
     #[test]
