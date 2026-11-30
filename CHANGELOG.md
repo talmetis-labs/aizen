@@ -7,6 +7,10 @@ development log lives in that monorepo's history.
 
 ## [Unreleased]
 
+### Fixed
+
+- Recognize standalone PowerShell and cmd browser launches as external actions on Windows. Opening a literal HTTP(S) URL no longer starts the project's verification commands for these forms.
+
 ## [0.7.7] — 2026-11-30
 
 ### Fixed
