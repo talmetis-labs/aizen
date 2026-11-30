@@ -48,7 +48,31 @@ fn mode(md: &fs::Metadata) -> u32 {
     }
 }
 
-fn excluded(relative: &Path) -> bool {
+fn is_nested_cargo_target(path: &Path) -> bool {
+    const TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let tag = path.join("CACHEDIR.TAG");
+    let regular = |path: &Path| {
+        fs::symlink_metadata(path).is_ok_and(|md| md.is_file() && !is_link_or_reparse(&md))
+    };
+    if !regular(&parent.join("Cargo.toml"))
+        || !fs::symlink_metadata(path).is_ok_and(|md| md.is_dir() && !is_link_or_reparse(&md))
+        || !regular(&tag)
+    {
+        return false;
+    }
+    let mut header = Vec::new();
+    fs::File::open(tag)
+        .and_then(|file| file.take((TAG.len() + 2) as u64).read_to_end(&mut header))
+        .is_ok()
+        && header
+            .strip_prefix(TAG)
+            .is_some_and(|tail| tail.starts_with(b"\n") || tail.starts_with(b"\r\n"))
+}
+
+fn excluded(relative: &Path, path: &Path) -> bool {
     let first = relative
         .components()
         .next()
@@ -71,9 +95,9 @@ fn excluded(relative: &Path) -> bool {
             Some("locks" | "sessions" | "cli-memory" | "device.json")
         );
     }
-    relative
-        .file_name()
-        .is_some_and(|name| name == "__pycache__")
+    relative.file_name().is_some_and(|name| {
+        name == "__pycache__" || name == "target" && is_nested_cargo_target(path)
+    })
 }
 
 fn relative_name(relative: &Path) -> Option<String> {
@@ -126,7 +150,7 @@ fn collect(root: &Path, limits: Limits, deadline: Instant) -> Option<Vec<Entry>>
         if directory {
             for child in fs::read_dir(&path).ok()? {
                 let path = child.ok()?.path();
-                if !excluded(path.strip_prefix(root).ok()?) {
+                if !excluded(path.strip_prefix(root).ok()?, &path) {
                     // Bound the queue too: a wide directory cannot allocate before the entry cap.
                     if entries.len().checked_add(pending.len())? >= limits.entries {
                         return None;
@@ -298,6 +322,35 @@ mod tests {
         assert_eq!(capture(root), Some(baseline));
         fs::write(root.join(".aizen/custom-input"), "input").unwrap();
         assert_ne!(capture(root), Some(baseline));
+    }
+
+    #[test]
+    fn local_identity_skips_nested_cargo_cache_and_keeps_source_inputs() {
+        let temp = TestDir::new();
+        let root = temp.path();
+        let nested = root.join("src-tauri");
+        let output = nested.join("target");
+        fs::create_dir_all(&output).unwrap();
+        fs::write(nested.join("Cargo.toml"), "[package]\nname='nested'\n").unwrap();
+        fs::write(
+            output.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        let baseline = capture(root).unwrap();
+        fs::File::create(output.join("build.bin"))
+            .unwrap()
+            .set_len(LIMITS.file_bytes + 1)
+            .unwrap();
+        assert_eq!(capture(root), Some(baseline));
+        fs::write(nested.join("build.rs"), "fn main() {}\n").unwrap();
+        let with_build_script = capture(root).unwrap();
+        assert_ne!(with_build_script, baseline);
+
+        let ordinary = root.join("docs/target");
+        fs::create_dir_all(&ordinary).unwrap();
+        fs::write(ordinary.join("fixture"), "ordinary input").unwrap();
+        assert_ne!(capture(root), Some(with_build_script));
     }
 
     #[test]
