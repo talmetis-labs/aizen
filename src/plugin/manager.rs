@@ -10,13 +10,15 @@ use std::time::Duration;
 pub(crate) fn host_target() -> Result<&'static str> {
     #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
     return Ok("x86_64-pc-windows-msvc");
-    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "musl"))]
+    // The Linux provider is a standalone, statically linked musl executable.
+    // GNU and musl builds of Core launch the same provider over stdio.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     return Ok("x86_64-unknown-linux-musl");
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     return Ok("aarch64-apple-darwin");
     #[cfg(not(any(
         all(windows, target_arch = "x86_64", target_env = "msvc"),
-        all(target_os = "linux", target_arch = "x86_64", target_env = "musl"),
+        all(target_os = "linux", target_arch = "x86_64"),
         all(target_os = "macos", target_arch = "aarch64")
     )))]
     anyhow::bail!("native Memory packages are not supported for this Core target")
@@ -548,6 +550,12 @@ pub(crate) fn selected_at(generation: u64) -> Result<(String, super::settings::P
 pub(super) mod tests {
     use super::super::install::{FilePin, InstallPins};
     use super::*;
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn linux_core_selects_the_standalone_mnemos_package() {
+        assert_eq!(host_target().unwrap(), "x86_64-unknown-linux-musl");
+    }
 
     fn selected_fixture() -> MemoryPlugins {
         let pins = InstallPins {

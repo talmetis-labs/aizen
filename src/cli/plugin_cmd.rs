@@ -339,7 +339,7 @@ pub(crate) async fn update_mnemos(
 fn emit_release_status(status: &releases::ReleaseStatus) {
     crate::tui::emit_line(&format!(
         "Mnemos public channel: {} · target {}",
-        releases::REPOSITORY,
+        releases::CHANNEL,
         status.target
     ));
     crate::tui::emit_line(&format!(
@@ -379,7 +379,7 @@ fn validate_release_confirmation(
 }
 
 fn print_release_status(status: &releases::ReleaseStatus) {
-    println!("Mnemos public channel: {}", releases::REPOSITORY);
+    println!("Mnemos public channel: {}", releases::CHANNEL);
     println!("Target: {}", status.target);
     match &status.installed {
         Some(installed) if installed.verified => println!(

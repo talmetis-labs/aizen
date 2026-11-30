@@ -1792,6 +1792,11 @@ mod tests {
 
     #[test]
     fn bounded_cleanup_guard_reopens_only_after_tree_and_workers_settle() {
+        let locks = crate::core::workspace_txn::TestLockNamespace::owned();
+        crate::core::workspace_txn::with_test_lock_home(locks.root(), assert_cleanup_guard);
+    }
+
+    fn assert_cleanup_guard() {
         use std::sync::Arc;
         let lifetime = Arc::new(crate::agent::process::SettlementLifetime::new((), |_| {
             panic!("the fixture's owners must be released by proof");
@@ -2021,6 +2026,12 @@ mod tests {
     /// U+FFFD. Pin the bounded runner's byte-preservation contract independently of text decoding.
     #[test]
     fn bounded_bytes_preserves_invalid_utf8() {
+        // Unrelated timeout tests can leave an owned process settling in their lock domain.
+        let locks = crate::core::workspace_txn::TestLockNamespace::owned();
+        crate::core::workspace_txn::with_test_lock_home(locks.root(), assert_binary_output);
+    }
+
+    fn assert_binary_output() {
         // 0xFF is never valid UTF-8. Getting a child to emit one, portably, is fiddlier than it
         // looks, and two earlier fixtures failed for reasons worth recording so nobody re-tries them:
         // a PowerShell `[Console]::OpenStandardOutput().Write(…)` one-liner is refused outright by
