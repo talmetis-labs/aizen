@@ -370,43 +370,49 @@ async fn reviewed_release_is_bound_to_ids_version_target_size_and_checksum() {
     );
 }
 #[test]
-fn anonymous_transport_has_no_default_authorization_and_refuses_unsafe_redirects() {
+fn anonymous_transport_accepts_only_the_first_party_catalog_and_versioned_assets() {
     let client = Http::new(30).unwrap();
-    let request = client.client.get("https://api.github.com").build().unwrap();
+    let feed = format!("{CHANNEL}/releases.json");
+    let request = client.client.get(&feed).build().unwrap();
     assert!(!request
         .headers()
         .contains_key(reqwest::header::AUTHORIZATION));
+    assert!(validate_url(&Url::parse(&feed).unwrap(), false).is_ok());
+    let file = asset_url("0.1.1", &archive_name("0.1.1", TARGETS[1]));
+    assert!(validate_url(&Url::parse(&file).unwrap(), true).is_ok());
+    assert!(validate_url(
+        &Url::parse(&asset_url("0.1.1", "SHA256SUMS")).unwrap(),
+        true
+    )
+    .is_ok());
     for bad in [
-        "http://release-assets.githubusercontent.com/x",
-        "https://user:pass@release-assets.githubusercontent.com/x",
-        "https://release-assets.githubusercontent.com:444/x",
-        "https://release-assets.githubusercontent.com/x#secret",
-        "https://release-assets.githubusercontent.com.evil.example/x",
-        "https://github.com/another/repo/x",
-        "https://127.0.0.1/x",
-        "https://objects.githubusercontent.com@evil.example/x",
+        file.replace("https://", "http://"),
+        file.replace("aizen.talmetis.com", "aizen.talmetis.com.example"),
+        file.replace("aizen.talmetis.com", "user@aizen.talmetis.com"),
+        format!("{file}?token=1"),
+        format!("{file}#fragment"),
+        asset_url("0.1.1", "extra.zip"),
+        asset_url("00.1.1", "SHA256SUMS"),
+        feed.clone(),
     ] {
         assert!(
-            validate_url(&Url::parse(bad).unwrap(), true, true).is_err(),
+            validate_url(&Url::parse(&bad).unwrap(), true).is_err(),
             "{bad}"
         );
     }
-    for good in ["https://release-assets.githubusercontent.com/github-production-release-asset/x?sig=private", "https://objects.githubusercontent.com/x"] {
-        assert!(validate_url(&Url::parse(good).unwrap(), true, true).is_ok());
+    assert!(validate_url(&Url::parse(&file).unwrap(), false).is_err());
+}
+#[test]
+fn catalog_rejects_ambiguous_release_identities() {
+    let item = serde_json::json!({"id":1,"tag_name":"v0.1.1","draft":false,"prerelease":false,"assets":[]});
+    for (key, value) in [
+        ("id", serde_json::json!(2)),
+        ("tag_name", serde_json::json!("v0.1.2")),
+    ] {
+        let mut other = item.clone();
+        other[key] = value;
+        assert!(parse_catalog(&serde_json::to_vec(&[item.clone(), other]).unwrap()).is_err());
     }
-    assert!(validate_url(
-        &Url::parse("https://api.github.com/repos/another/repo/releases").unwrap(),
-        false,
-        false
-    )
-    .is_err());
-    assert!(validate_url(
-        &Url::parse("https://api.github.com/repos/talmetis-labs/aizen-mnemos-releases/releases")
-            .unwrap(),
-        false,
-        false
-    )
-    .is_ok());
 }
 #[test]
 fn errors_do_not_retain_untrusted_transport_urls() {

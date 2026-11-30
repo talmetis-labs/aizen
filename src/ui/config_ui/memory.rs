@@ -360,10 +360,7 @@ fn catalog_view(
     ));
     rows.push((CatalogAction::Back, "Back".into()));
     (
-        format!(
-            "Mnemos public versions · {}\n{summary}",
-            releases::REPOSITORY
-        ),
+        format!("Mnemos public versions · {}\n{summary}", releases::CHANNEL),
         rows,
     )
 }
@@ -483,7 +480,7 @@ impl ReleaseReview {
         // line breaks and truncate the consent disclosures while dialoguer owns the screen.
         format!(
             "{operation}\nSource: {}\nTarget: {}\nArchive: {}\nSize: {} bytes\nSHA256: {}\nHashes verify integrity, not publisher trust.\n{consequences}\nNo provider execution, data transfer or migration.",
-            releases::REPOSITORY, safe(&c.target), safe(&c.filename), c.bytes, safe(&c.sha256),
+            releases::CHANNEL, safe(&c.target), safe(&c.filename), c.bytes, safe(&c.sha256),
         )
     }
 }
@@ -1559,7 +1556,7 @@ mod tests {
             complete: true,
         };
         let (prompt, rows) = catalog_view(Ok(&catalog));
-        assert!(prompt.contains(releases::REPOSITORY));
+        assert!(prompt.contains(releases::CHANNEL));
         assert!(prompt.contains("2 stable version(s) · complete"));
         assert_eq!(
             rows[0],

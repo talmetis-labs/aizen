@@ -11,6 +11,7 @@ development log lives in that monorepo's history.
 
 ### Fixed
 
+- Core and Desktop now discover and download Mnemos updates from the Aizen website. Existing installations keep their memory storage and review the exact package before updating.
 - Recognize standalone PowerShell and cmd browser launches as external actions on Windows. Opening a literal HTTP(S) URL no longer starts the project's verification commands for these forms.
 
 ## [0.7.7] — 2026-11-30
