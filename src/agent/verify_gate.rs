@@ -1769,7 +1769,7 @@ fn validate_source_result(result: &mut VerifyGateResult, root: &Path, baseline: 
         }
         result.source_identity = None;
         result.passed_commands.clear();
-        result.output = "verification result ignored: local source identity changed or could not be captured completely within its limits. No success was reported; retry after the other writer finishes".to_string();
+        result.output = "The local source changed during the check or could not be captured completely. Verification remains unconfirmed.".to_string();
     }
 }
 
@@ -1789,7 +1789,7 @@ fn validate_final_result(
 pub fn format_gate_failure(r: &VerifyGateResult) -> String {
     if !r.stable {
         return format!(
-            "[aizen verify] `{}` was discarded because the source workspace changed while it ran. {}",
+            "[aizen verify] `{}` produced no stable verification evidence. {}",
             r.command, r.output
         );
     }

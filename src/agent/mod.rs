@@ -1455,6 +1455,7 @@ where
     // installed) the model is asked to run the project's own check before finishing. Without this
     // an edit in a Python or Go repo reached `Done` with no verification and no trace line.
     let mut unavailable_check_state = None;
+    let mut unstable_check_state = None;
     // The verify gate PASSED for the current tree state (W8). Set when a check comes back clean;
     // CLEARED by a fresh successful edit (new work must be re-verified). While false and edits
     // exist, the gate re-fires on every "done" claim until it passes or attempts exhaust — so a
@@ -2802,14 +2803,19 @@ where
                     .unwrap_or(cwd);
                 // The Done ladder: the typecheck, then the narrowest test the edited files name,
                 // then — on a multi-file change that fits the budget — the suite.
-                let gate = completion::run_checks(
-                    &cfg.exec_ctx,
-                    &gate_dir,
-                    cfg.verify_gate_timeout_secs,
-                    &edited_paths,
-                    cfg.quiet,
-                )
-                .await?;
+                let already_unstable = unstable_check_state == Some(verify_state);
+                let gate = if already_unstable {
+                    None
+                } else {
+                    completion::run_checks(
+                        &cfg.exec_ctx,
+                        &gate_dir,
+                        cfg.verify_gate_timeout_secs,
+                        &edited_paths,
+                        cfg.quiet,
+                    )
+                    .await?
+                };
                 plan_boundary = plan_boundary.wrapping_add(1);
                 plan_refresh.refresh(plan_boundary, &plan_task, messages)?;
                 if let Some(result) = gate
@@ -2839,6 +2845,25 @@ where
                         } else {
                             StopReason::Deadline
                         },
+                    });
+                }
+                if already_unstable
+                    || gate.as_ref().is_some_and(|result| {
+                        result.termination == verify_gate::VerifyTermination::Unstable
+                    })
+                {
+                    let note = "Verification could not confirm a stable source tree. The reported work is unverified.";
+                    let text = match turn.content.as_deref().map(str::trim_end) {
+                        Some(answer) if !answer.is_empty() => format!("{answer}\n\n{note}"),
+                        _ => note.to_string(),
+                    };
+                    messages.push(Message::assistant(text.clone()));
+                    return Ok(AgentOutcome {
+                        speech_final_verified: false,
+                        final_text: Some(text),
+                        iters: iter + 1,
+                        verification: design_verification(cfg, false, made_any_edits),
+                        stop: StopReason::VerificationFailed,
                     });
                 }
                 if gate
@@ -3647,6 +3672,10 @@ where
                     ) {
                         completion::record_gate(task, tokens, &gate_dir, &result)?;
                     }
+                    let unstable = result.termination == verify_gate::VerifyTermination::Unstable;
+                    if unstable {
+                        unstable_check_state = Some(plan_task.verification_revision());
+                    }
                     let (ok, failure) = match &verify_baseline {
                         Some(b) => {
                             let d = verify_gate::compare_to_baseline(b, &result);
@@ -3665,6 +3694,8 @@ where
                             &result.command,
                             if ok {
                                 "harness check passed after the edit batch"
+                            } else if unstable {
+                                "harness check could not confirm stable source"
                             } else {
                                 "harness check FAILED after the edit batch"
                             },
@@ -3681,6 +3712,11 @@ where
                                 "[harness check] `{}` passed after this edit batch — no separate check call is needed", result.command
                             ));
                         }
+                    } else if unstable {
+                        extra.push(format!(
+                            "[harness check] {} Report the current work as unverified. Retry only after the relevant source or check requirements change.",
+                            result.output
+                        ));
                     } else {
                         extra.push(format!(
                             "[harness check] `{}` FAILED after this edit batch:\n{failure}",
@@ -4639,9 +4675,10 @@ async fn execute_execution_calls_with_policy(
                         approved.push((k, tool, prepared));
                     }
                 }
-                let first_writer = approved
-                    .iter()
-                    .position(|(_, tool, prepared)| tool.is_destructive_prepared(prepared));
+                let first_writer = approved.iter().position(|(_, tool, prepared)| {
+                    tool.name() != "native_owner_undo"
+                        && tool.workspace_effect_prepared(prepared).mutates_workspace()
+                });
                 if let Some(writer) =
                     first_writer.filter(|_| cfg.enable_verify_gate && verify_baseline.is_none())
                 {
@@ -15984,6 +16021,69 @@ mod tests {
         .unwrap();
         assert_eq!(out.stop, StopReason::Done);
         assert_eq!(out.final_text.as_deref(), Some("done"));
+    }
+
+    #[tokio::test]
+    #[expect(clippy::await_holding_lock, reason = "Pin isolated verifier fixtures")]
+    async fn external_action_skips_verification_and_unstable_source_ends_without_retry() {
+        let _home_lock = crate::core::config::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (fixture, mut config) = placement_executor_fixture();
+        let root = config.effective_root();
+        let home = fixture.path().join("home");
+        let _env = crate::core::config::EnvGuard::set([
+            ("AIZEN_HOME", home.as_os_str()),
+            ("AIZEN_PROJECT_ROOT", root.as_os_str()),
+        ]);
+        std::fs::create_dir(root.join(".aizen")).unwrap();
+        // A trusted fixture command writes source on every invocation, so its
+        // output can never prove that a stable snapshot was checked.
+        std::fs::write(
+            root.join(".aizen/verify.json"),
+            serde_json::json!({"commands": ["echo verified>>input.txt"]}).to_string(),
+        )
+        .unwrap();
+        crate::agent::mcp::trust_project().unwrap();
+        config.enable_verify_gate = true;
+        config.verify_gate_timeout_secs = 10;
+
+        let external = run_agent(
+            scripted(vec![
+                tool_turn("external_write", "{}"),
+                final_turn("opened"),
+            ]),
+            &config,
+            &registry(),
+            "sys",
+            "open the link",
+        )
+        .await
+        .unwrap();
+        assert_eq!(external.stop, StopReason::Done);
+        assert!(!root.join("input.txt").exists());
+
+        let workspace = builtin::file_registry_for_test(&root);
+        let mut messages = vec![Message::system("sys"), Message::user("edit the file")];
+        let changed = run_agent_loop(
+            scripted(vec![
+                tool_turn(
+                    "file_write",
+                    r#"{"path":"owned.txt","content":"changed","purpose":"project"}"#,
+                ),
+                final_turn("work finished"),
+                final_turn("unexpected retry"),
+            ]),
+            &config,
+            &workspace,
+            &mut messages,
+        )
+        .await
+        .unwrap();
+        assert_eq!(changed.stop, StopReason::VerificationFailed);
+        assert_eq!(changed.iters, 2);
+        assert!(changed.final_text.unwrap().contains("work is unverified"));
+        assert_eq!(messages.iter().filter(|m| m.role == "user").count(), 1);
     }
 
     #[tokio::test]

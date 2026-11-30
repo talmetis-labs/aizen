@@ -5157,6 +5157,132 @@ impl Drop for ShellSettlement {
 pub(super) struct ShellRun {
     root: PathBuf,
 }
+
+/// Recognize only an entire, quoted browser-open action. An accepted URL is
+/// passed as a single argument to the OS launcher, never interpreted by a shell.
+fn browser_open_url(command: &str, os: &str) -> Option<url::Url> {
+    let command = command.trim();
+    let (launcher, value) = command.split_once([' ', '\t'])?;
+    let value = value.trim_start_matches([' ', '\t']);
+    let quoted = match os {
+        "windows" if launcher.eq_ignore_ascii_case("start") => value
+            .strip_prefix("\"\"")?
+            .strip_prefix([' ', '\t'])?
+            .trim_start_matches([' ', '\t']),
+        "macos" if launcher == "open" => value,
+        "linux" if launcher == "xdg-open" => value,
+        _ => return None,
+    };
+    let quote = quoted.chars().next()?;
+    if quote != '"' && (quote != '\'' || os == "windows") {
+        return None;
+    }
+    let value = quoted.strip_prefix(quote)?.strip_suffix(quote)?;
+    if value.len() > 8192
+        || value.contains(['\'', '"', '\\'])
+        || value.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let url = url::Url::parse(value).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then_some(url)
+}
+
+fn browser_open_request(
+    url: url::Url,
+    dir: PathBuf,
+    root: PathBuf,
+) -> Result<crate::sandbox::request::SandboxRequest> {
+    #[cfg(windows)]
+    let (program, arguments) = (
+        crate::sandbox::request::NativePluginPlatformEnv::for_host()?
+            .system_root()
+            .join("System32/rundll32.exe"),
+        vec!["url.dll,FileProtocolHandler".to_owned(), url.into()],
+    );
+    #[cfg(not(windows))]
+    let (program, arguments) = (
+        PathBuf::from(if cfg!(target_os = "macos") {
+            "/usr/bin/open"
+        } else {
+            "/usr/bin/xdg-open"
+        }),
+        vec![url.into()],
+    );
+    Ok(crate::sandbox::request::SandboxRequest::exec(
+        crate::sandbox::CommandOrigin::ShellRun,
+        program,
+        arguments,
+        dir,
+        root,
+    )
+    .background(false))
+}
+
+#[cfg(test)]
+mod browser_open_tests {
+    use super::*;
+
+    #[test]
+    fn shell_browser_open_recognizes_one_quoted_http_url() {
+        let url = "https://example.test/watch?v=abc&t=10%20s";
+        for (os, command) in [
+            ("windows", format!("start \"\" \"{url}\"")),
+            ("macos", format!("open '{url}'")),
+            ("linux", format!("xdg-open \"{url}\"")),
+        ] {
+            assert_eq!(browser_open_url(&command, os).unwrap().as_str(), url);
+        }
+        for command in [
+            "start \"title\" \"https://example.test\"",
+            "start \"\" \"https://example.test\" & echo extra",
+            "start \"\" \"https://example.test\"\necho extra",
+            "start \"\" \"file:///demo.txt\"",
+            "start \"\" \"https://user@example.test\"",
+            "cargo test",
+        ] {
+            assert!(browser_open_url(command, "windows").is_none(), "{command}");
+        }
+    }
+
+    #[test]
+    fn shell_browser_open_keeps_approval_and_uses_a_single_url_argument() {
+        let root = std::env::current_dir().unwrap();
+        let url = "https://example.test/watch?v=abc&t=10%20s";
+        let command = match std::env::consts::OS {
+            "windows" => format!("start \"\" \"{url}\""),
+            "macos" => format!("open \"{url}\""),
+            "linux" => format!("xdg-open \"{url}\""),
+            _ => return,
+        };
+        let args = serde_json::json!({"command": command});
+        let shell = ShellRun::new(root.clone());
+        assert!(shell.is_destructive());
+        assert_eq!(shell.workspace_effect(&args), WorkspaceEffect::External);
+        assert_eq!(
+            shell.workspace_effect(&serde_json::json!({"command": "cargo test"})),
+            WorkspaceEffect::OpaqueWorkspace
+        );
+        let req = browser_open_request(url::Url::parse(url).unwrap(), root.clone(), root).unwrap();
+        match req.spec {
+            crate::sandbox::request::CommandSpec::Exec {
+                program,
+                args,
+                use_cmd_shim,
+            } => {
+                assert!(program.is_absolute());
+                assert_eq!(args.last().map(String::as_str), Some(url));
+                assert!(!use_cmd_shim);
+            }
+            _ => panic!("browser open must be a direct executable request"),
+        }
+    }
+}
+
 impl ShellRun {
     pub(super) fn new(root: PathBuf) -> Self {
         Self { root }
@@ -5193,7 +5319,9 @@ impl Tool for ShellRun {
     }
     fn description(&self) -> &str {
         "Run shell in working dir for build/test/tools/file management; returns stdout/stderr + exit \
-         code. Content search -> search_files, not grep. Timeout 120s (AIZEN_SHELL_TIMEOUT_SECS, \
+         code. Open a known HTTP(S) URL with `start \"\" \"URL\"` on Windows, `open \"URL\"` on macOS, \
+         or `xdg-open \"URL\"` on Linux. Use dedicated tools for read-only inspection. \
+         Content search -> search_files. Timeout 120s (AIZEN_SHELL_TIMEOUT_SECS, \
          10..3600) kills whole process tree. Long builds/servers/watchers -> process (uncapped). \
          Destructive; user confirms."
     }
@@ -5216,8 +5344,16 @@ impl Tool for ShellRun {
     fn is_concurrency_safe(&self) -> bool {
         false
     }
-    fn workspace_effect(&self, _args: &Value) -> WorkspaceEffect {
-        WorkspaceEffect::OpaqueWorkspace
+    fn workspace_effect(&self, args: &Value) -> WorkspaceEffect {
+        if args["command"]
+            .as_str()
+            .and_then(|line| browser_open_url(line, std::env::consts::OS))
+            .is_some()
+        {
+            WorkspaceEffect::External
+        } else {
+            WorkspaceEffect::OpaqueWorkspace
+        }
     }
     fn command_to_guard(&self, args: &Value) -> Option<String> {
         args.get("command")
@@ -5226,6 +5362,8 @@ impl Tool for ShellRun {
     }
     fn execute(&self, args: &Value) -> Result<String> {
         let command = str_arg(args, "command")?;
+        let browser_url = browser_open_url(command, std::env::consts::OS);
+        let workspace_effect = browser_url.is_none();
         let ctx = crate::core::exec_ctx::current();
         if ctx.as_ref().is_some_and(|ctx| ctx.native_scope().is_some()) {
             bail!("shell_run is unavailable in a native-scoped execution context");
@@ -5258,16 +5396,17 @@ impl Tool for ShellRun {
         // shell (same `cmd /C chcp 65001>nul` / `sh -c` shape as always), scrubs the environment,
         // arms the platform backend, and refuses outright where policy says so (strict without
         // kernel backing, unattended without opt-in).
-        let mut sbx = crate::sandbox::runner::prepare_std(
-            crate::sandbox::request::SandboxRequest::shell(
+        let request = match browser_url {
+            Some(url) => browser_open_request(url, dir.clone(), self.root.clone())?,
+            None => crate::sandbox::request::SandboxRequest::shell(
                 crate::sandbox::CommandOrigin::ShellRun,
                 command,
                 dir.clone(),
                 self.root.clone(),
-            )
-            .network(network)
-            .wall_timeout(timeout),
-        )?;
+            ),
+        };
+        let mut sbx =
+            crate::sandbox::runner::prepare_std(request.network(network).wall_timeout(timeout))?;
         // stdin = null (not inherited): on Windows a shared console-input handle lets `cmd.exe`
         // (and the CRT) call SetConsoleMode on OUR input buffer and reset it on exit — clearing
         // ENABLE_MOUSE_INPUT and re-enabling QuickEdit. That silently kills the retained TUI's mouse
@@ -5315,7 +5454,7 @@ impl Tool for ShellRun {
         // orphaned — still running, and still holding the write end of the pipes below.
         // Opaque command admission invalidates proof even if it later fails or detaches.
         // This is after all typed refusal/cancellation paths, never derived from exit text.
-        if let Some(ctx) = &ctx {
+        if let Some(ctx) = ctx.as_ref().filter(|_| workspace_effect) {
             ctx.note_task_effects_at(Some(&dir));
         }
         let (mut child, containment) = match sbx.spawn_contained() {

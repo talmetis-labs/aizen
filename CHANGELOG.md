@@ -7,6 +7,13 @@ development log lives in that monorepo's history.
 
 ## [Unreleased]
 
+## [0.7.7] — 2026-11-30
+
+### Fixed
+
+- Open a browser URL through the operating system without starting a project build or test.
+- Exclude nested Cargo build caches from source verification and report an unconfirmed check once when the source is unstable.
+
 ## [0.7.6]
 
 ### Added
