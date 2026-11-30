@@ -995,12 +995,23 @@ fn print_config(cfg: &cli_config::CliConfig) {
     // only true when NEITHER is present: Jina alone is a working (if secondary) search backend, so
     // warning next to a set Jina key would be wrong.
     section("Web search");
+    let keenable_key = cfg.reach.as_ref().and_then(|r| r.resolved_keenable_key());
     let tavily_key = cfg.reach.as_ref().and_then(|r| r.resolved_tavily_key());
     let jina_key = cfg.reach.as_ref().and_then(|r| r.resolved_jina_key());
+    row(
+        "keenable key",
+        match &keenable_key {
+            Some(k) => format!("{}  {}", cli_config::mask(k), theme::ok("✓")),
+            None => format!("{}  {}", unset(), theme::faint("· default backend")),
+        },
+    );
     row(
         "tavily key",
         match &tavily_key {
             Some(k) => format!("{}  {}", cli_config::mask(k), theme::ok("✓")),
+            None if keenable_key.is_some() => {
+                format!("{}  {}", unset(), theme::faint("· optional fallback"))
+            }
             None if jina_key.is_some() => format!("{}  {}", unset(), theme::faint("· using jina")),
             None => format!(
                 "{}  {}",
@@ -2023,15 +2034,13 @@ enum ConfigSection {
 
 fn config_rows(cfg: &cli_config::CliConfig) -> Vec<(ConfigSection, String)> {
     let model_h = cfg.model.clone().unwrap_or_else(|| "not set".into());
-    let tavily_h = if cfg
-        .reach
-        .as_ref()
-        .and_then(|r| r.resolved_tavily_key())
-        .is_some()
-    {
-        "set"
+    let reach = cfg.reach.clone().unwrap_or_default();
+    let search_h = if reach.resolved_keenable_key().is_some() {
+        "keenable"
+    } else if reach.resolved_tavily_key().is_some() {
+        "tavily"
     } else {
-        "none"
+        "no key"
     };
     let compact_h = match cfg.compact_threshold_pct.unwrap_or(80) {
         0 => "off".to_string(),
@@ -2073,7 +2082,7 @@ fn config_rows(cfg: &cli_config::CliConfig) -> Vec<(ConfigSection, String)> {
             S::Subagents,
             format!("Sub-agents      · {}", subagent_hint(cfg)),
         ),
-        (S::WebSearch, format!("Web search      · tavily {tavily_h}")),
+        (S::WebSearch, format!("Web search      · {search_h}")),
         (S::Memory, format!("Memory          · {}", memory_hint(cfg))),
         (S::Codebase, "Codebase        · local embedding".into()),
         (S::Session, format!("Session         · compact {compact_h}")),
@@ -3806,11 +3815,47 @@ where
     }
 }
 
-/// Ask for the Tavily key and store the answer; returns whether one is configured afterwards.
+/// Ask for the Keenable key (the default search backend) and store the answer; returns whether one
+/// is configured afterwards.
 ///
 /// `web_search` is keyed-only, so this single prompt is the difference between the agent being able
 /// to search and not — which is why first-run setup asks it too rather than leaving it to a section
 /// the user may never open.
+async fn prompt_keenable_key(
+    theme: &ColorfulTheme,
+    cfg: &mut cli_config::CliConfig,
+) -> Result<bool> {
+    let current = cfg.reach.as_ref().and_then(|r| r.keenable_api_key.clone());
+    let edit = prompt_validated_reach_key(
+        theme,
+        "Keenable",
+        "https://keenable.ai (100,000 free requests/month)",
+        current.as_deref(),
+        |k| async move { crate::agent::reach::search::check_keenable_key(&k).await },
+    )
+    .await?;
+    match edit {
+        ReachKeyEdit::Set(k) => {
+            cfg.reach
+                .get_or_insert_with(Default::default)
+                .keenable_api_key = Some(k)
+        }
+        ReachKeyEdit::Cleared => {
+            cfg.reach
+                .get_or_insert_with(Default::default)
+                .keenable_api_key = None
+        }
+        ReachKeyEdit::Unchanged => {}
+    }
+    Ok(cfg
+        .reach
+        .as_ref()
+        .and_then(|r| r.keenable_api_key.as_deref())
+        .is_some_and(|k| !k.trim().is_empty()))
+}
+
+/// Ask for the Tavily key and store the answer; returns whether one is configured afterwards.
+/// Tavily is the second search backend: used when no Keenable key is set, or if Keenable fails.
 async fn prompt_tavily_key(theme: &ColorfulTheme, cfg: &mut cli_config::CliConfig) -> Result<bool> {
     let current = cfg.reach.as_ref().and_then(|r| r.tavily_api_key.clone());
     let edit = prompt_validated_reach_key(
@@ -3841,7 +3886,7 @@ async fn prompt_tavily_key(theme: &ColorfulTheme, cfg: &mut cli_config::CliConfi
         .is_some_and(|k| !k.trim().is_empty()))
 }
 
-/// Section editor: the web-search keys (Tavily, and Jina as a fallback), each verified live.
+/// Section editor: the web-search keys (Keenable, then Tavily and Jina as fallbacks), each verified live.
 ///
 /// Both are optional, but `web_search` is KEYED-ONLY: with neither key the tool returns an
 /// "add a key" error rather than degrading, so the section says that up front instead of letting the
@@ -3855,6 +3900,8 @@ async fn config_edit_websearch(cfg: &mut cli_config::CliConfig) -> Result<()> {
     ));
     // Say when the environment is in charge — otherwise editing this and seeing no change is baffling.
     for (var, what) in [
+        ("AIZEN_KEENABLE_API_KEY", "Keenable"),
+        ("KEENABLE_API_KEY", "Keenable"),
         ("AIZEN_TAVILY_API_KEY", "Tavily"),
         ("TAVILY_API_KEY", "Tavily"),
         ("AIZEN_JINA_API_KEY", "Jina"),
@@ -3867,17 +3914,31 @@ async fn config_edit_websearch(cfg: &mut cli_config::CliConfig) -> Result<()> {
         }
     }
 
-    let has_tavily = prompt_tavily_key(&theme, cfg).await?;
+    let has_keenable = prompt_keenable_key(&theme, cfg).await?;
+
+    // Tavily is offered as the second backend: always when one is already saved (so it can be
+    // changed or cleared), otherwise only on request — and by default only when Keenable is absent.
+    let cur_tavily = cfg.reach.as_ref().and_then(|r| r.tavily_api_key.clone());
+    let has_tavily = if cur_tavily.is_some()
+        || yn(
+            &theme,
+            "Add a Tavily key too? (a second search backend)",
+            !has_keenable,
+        )? {
+        prompt_tavily_key(&theme, cfg).await?
+    } else {
+        false
+    };
 
     let cur_jina = cfg.reach.as_ref().and_then(|r| r.jina_api_key.clone());
-    // Only worth offering when there's a reason to: as a fallback next to Tavily, or as the only
-    // backend when Tavily is absent. Keyed off the state AFTER the Tavily step — someone who just
-    // pasted a Tavily key is not the person who needs a fallback pushed at them.
+    // Only worth offering when there's a reason to: as a fallback next to Keenable/Tavily, or as the
+    // only backend when both are absent. Keyed off the state AFTER the earlier steps — someone who
+    // just pasted a search key is not the person who needs a fallback pushed at them.
     if cur_jina.is_some()
         || yn(
             &theme,
             "Add a Jina key too? (a search fallback + a better page reader)",
-            !has_tavily,
+            !has_keenable && !has_tavily,
         )?
     {
         let edit = prompt_validated_reach_key(
@@ -4360,7 +4421,7 @@ async fn config_setup_full(cfg: &mut cli_config::CliConfig) -> Result<()> {
     // Limits are resolved by core on the actual execution route; setup never requires a manual cap.
     line_ok("context is detected automatically; an optional override is available in /config");
 
-    // Web search key (Tavily) — web_search is KEYED-ONLY, so without a key it can't search at all.
+    // Web search key (Keenable, the default backend) — web_search is KEYED-ONLY, so without a key it can't search at all.
     // Optional here (Enter skips): a fresh install should be usable before the user has gone and
     // signed up for anything. When a key IS given it gets verified with a real search — literally the
     // same step the section editor runs.
@@ -4370,7 +4431,7 @@ async fn config_setup_full(cfg: &mut cli_config::CliConfig) -> Result<()> {
         style("Optional. web_search is keyed-only — skip now and add one later with `/config`.")
             .dim()
     ));
-    prompt_tavily_key(&theme, cfg).await?;
+    prompt_keenable_key(&theme, cfg).await?;
 
     step("Behavior");
     // 5) auto-compact threshold — % of the window at which older turns get summarized (`off` = 0).

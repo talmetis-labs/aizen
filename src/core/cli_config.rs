@@ -842,9 +842,13 @@ pub fn role_configured(role: &str) -> bool {
 /// requests/h instead of 60. Env always wins (see `resolved_*`).
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ReachConfig {
+    /// Keenable search key — the default web-search backend (100,000 free requests/month at
+    /// keenable.ai). When unset, a Tavily key (below) is used instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keenable_api_key: Option<String>,
     /// Tavily search key. Web search is now KEYED-ONLY (DuckDuckGo scraping was dropped — it sat
-    /// behind an anomaly wall too often to be a reliable floor). Tavily is the primary web-search
-    /// backend; without it (and without a Jina key) `web_search` returns an actionable "add a key"
+    /// behind an anomaly wall too often to be a reliable floor). Tavily is the second web-search
+    /// backend after Keenable; without either (and without a Jina key) `web_search` returns an actionable "add a key"
     /// error rather than silently degrading. Get one free at tavily.com.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tavily_api_key: Option<String>,
@@ -855,6 +859,12 @@ pub struct ReachConfig {
 }
 
 impl ReachConfig {
+    /// Effective Keenable key: `AIZEN_KEENABLE_API_KEY` > `KEENABLE_API_KEY` > config file.
+    pub fn resolved_keenable_key(&self) -> Option<String> {
+        branded_env("KEENABLE_API_KEY")
+            .or_else(|| env_nonempty("KEENABLE_API_KEY"))
+            .or_else(|| self.keenable_api_key.clone())
+    }
     /// Effective Tavily key: `AIZEN_TAVILY_API_KEY` > `TAVILY_API_KEY` > config file.
     pub fn resolved_tavily_key(&self) -> Option<String> {
         branded_env("TAVILY_API_KEY")
@@ -2732,6 +2742,38 @@ mod tests {
         assert_eq!(branded_env("BRANDED_UT"), None);
         for v in [brand, legacy] {
             std::env::remove_var(v);
+        }
+    }
+
+    #[test]
+    fn keenable_key_resolves_branded_env_then_env_then_config() {
+        let _g = crate::core::config::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let vars = ["AIZEN_KEENABLE_API_KEY", "KEENABLE_API_KEY"];
+        let prior: Vec<Option<String>> = vars.iter().map(|v| std::env::var(v).ok()).collect();
+        for v in vars {
+            std::env::remove_var(v);
+        }
+        let r = ReachConfig {
+            keenable_api_key: Some("cfg-key".into()),
+            ..Default::default()
+        };
+        assert_eq!(r.resolved_keenable_key().as_deref(), Some("cfg-key"));
+        std::env::set_var("KEENABLE_API_KEY", "env-key");
+        assert_eq!(r.resolved_keenable_key().as_deref(), Some("env-key"));
+        std::env::set_var("AIZEN_KEENABLE_API_KEY", "brand-key");
+        assert_eq!(r.resolved_keenable_key().as_deref(), Some("brand-key"));
+        // Env wins even with nothing in the config file.
+        assert_eq!(
+            ReachConfig::default().resolved_keenable_key().as_deref(),
+            Some("brand-key")
+        );
+        for (v, p) in vars.iter().zip(prior) {
+            match p {
+                Some(val) => std::env::set_var(v, val),
+                None => std::env::remove_var(v),
+            }
         }
     }
 }

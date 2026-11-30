@@ -56,14 +56,15 @@ pub const CHANNELS: &[ChannelSpec] = &[
         backends: &["direct", "jina"],
     },
     // KEYED-ONLY (tier 1): DuckDuckGo scraping + the Marginalia floor were dropped — DDG's anomaly
-    // wall (HTTP 202) blocked keyless scraping too often to be a dependable primary. Tavily is the
-    // real backend; jina-search is a secondary keyed fallback. With NO key, `web_search` returns an
-    // actionable "add a Tavily key" error instead of degrading to an unreliable scrape.
+    // wall (HTTP 202) blocked keyless scraping too often to be a dependable primary. Keenable is the
+    // default backend, Tavily next (so a Tavily-only setup is unchanged), jina-search a secondary
+    // keyed fallback. With NO key, `web_search` returns an actionable "add a key" error instead of
+    // degrading to an unreliable scrape.
     ChannelSpec {
         name: "search",
         label: "web search (needs a key)",
         tier: 1,
-        backends: &["tavily", "jina-search"],
+        backends: &["keenable", "tavily", "jina-search"],
     },
     ChannelSpec {
         name: "github",
@@ -262,6 +263,13 @@ pub(crate) fn cache_clear() {
 
 // ── optional keys (everything works without them) ────────────────────────────
 
+pub(crate) fn keenable_key() -> Option<String> {
+    crate::core::cli_config::load()
+        .reach
+        .unwrap_or_default()
+        .resolved_keenable_key()
+}
+
 pub(crate) fn tavily_key() -> Option<String> {
     crate::core::cli_config::load()
         .reach
@@ -399,6 +407,7 @@ pub async fn doctor() -> Vec<ChannelReport> {
                         Probe::Ok("direct fetch — always-available floor (not probed)".into())
                     }
                     ("web", "jina") => run(web::probe_jina()).await,
+                    ("search", "keenable") => run(search::probe_keenable()).await,
                     ("search", "tavily") => run(search::probe_tavily()).await,
                     ("search", "jina-search") => run(search::probe_jina_search()).await,
                     ("github", "api") => run(github::probe_api()).await,
@@ -667,12 +676,17 @@ mod tests {
     }
 
     #[test]
-    fn search_channel_is_keyed_only_tavily_then_jina() {
+    fn search_channel_is_keyed_only_keenable_then_tavily_then_jina() {
         // DuckDuckGo scraping + the Marginalia floor were dropped: the chain is now keyed-only,
-        // Tavily first (the real backend), jina-search as the secondary keyed fallback. No keyless
-        // scrape remains — with no key `web_search` returns an actionable error, it doesn't degrade.
+        // Keenable first (the default backend), Tavily next, jina-search as the secondary keyed
+        // fallback. No keyless scrape remains — with no key `web_search` returns an actionable
+        // error, it doesn't degrade.
         let order = ordered_backends("search");
-        assert_eq!(order, vec!["tavily", "jina-search"], "keyed-only chain");
+        assert_eq!(
+            order,
+            vec!["keenable", "tavily", "jina-search"],
+            "keyed-only chain"
+        );
         assert!(
             !order.contains(&"ddg-html") && !order.contains(&"ddg-lite"),
             "DDG dropped"

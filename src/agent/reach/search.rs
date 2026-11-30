@@ -1,12 +1,13 @@
 //! The `search` channel — keyed web search with an automatic backend chain, plus per-platform
 //! search for the sites that expose real APIs (GitHub / Hacker News / Stack Overflow / Wikipedia).
 //!
-//! Web chain: `tavily` (POST https://api.tavily.com/search — a keyed JSON search API built for
-//! agents; the primary backend) → `jina-search` (s.jina.ai — also keyed; a secondary fallback).
-//! BOTH backends need a key. DuckDuckGo scraping (html + lite) and the keyless Marginalia floor
+//! Web chain: `keenable` (POST https://api.keenable.ai/v1/search — a keyed JSON search API built
+//! for agents; the default backend) → `tavily` (POST https://api.tavily.com/search — keyed; used
+//! when only a Tavily key is set, or if Keenable fails) → `jina-search` (s.jina.ai — also keyed; a
+//! secondary fallback). ALL backends need a key. DuckDuckGo scraping (html + lite) and the keyless Marginalia floor
 //! were REMOVED: DDG's anomaly wall (HTTP 202, empty page) blocked keyless scraping too often to be
 //! a dependable primary, and Marginalia's volunteer index was too slow/flaky (60s+ timeouts) to
-//! stand alone. With NO key configured, `web_search` returns an actionable "add a Tavily key" error
+//! stand alone. With NO key configured, `web_search` returns an actionable "add a key" error
 //! rather than silently degrading to an unreliable scrape.
 
 use super::http;
@@ -56,6 +57,13 @@ pub(crate) async fn web_results(query: &str, limit: usize) -> Result<Vec<SearchR
 
     for backend in super::ordered_backends("search") {
         let outcome = match backend {
+            "keenable" => match super::keenable_key() {
+                Some(k) => {
+                    any_attempted = true;
+                    keenable(&c, query, limit, &k).await
+                }
+                None => continue, // keyed backend — silently absent when no key (chain-level error covers it)
+            },
             "tavily" => match super::tavily_key() {
                 Some(k) => {
                     any_attempted = true;
@@ -95,10 +103,10 @@ pub(crate) async fn web_results(query: &str, limit: usize) -> Result<Vec<SearchR
         // No key was configured for ANY search backend, so nothing was even tried. Tell the user how
         // to make search work rather than emitting a misleading "all backends failed".
         bail!(
-            "web search needs an API key — none is configured. Set a Tavily key (get one free at \
-             https://app.tavily.com) via `AIZEN_TAVILY_API_KEY=<key>`, the `TAVILY_API_KEY` env var, \
-             or `reach.tavily_api_key` in the config. (A Jina key via `JINA_API_KEY` also works as a \
-             fallback search backend.)"
+            "web search needs an API key — none is configured. Set a Keenable key (get one free at \
+             https://keenable.ai) via `AIZEN_KEENABLE_API_KEY=<key>`, the `KEENABLE_API_KEY` env var, \
+             or `reach.keenable_api_key` in the config. (A Tavily key via `TAVILY_API_KEY` or a Jina \
+             key via `JINA_API_KEY` also work as search backends.)"
         );
     }
     bail!("all search backends failed — {}", failures.join("; "))
@@ -252,11 +260,77 @@ fn host_of(url: &str) -> String {
         .unwrap_or_default()
 }
 
-// ── Tavily (keyed JSON — the primary search backend) ──────────────────────────
+// ── Keenable (keyed JSON — the default search backend) ────────────────────────
+
+const KEENABLE_SEARCH_URL: &str = "https://api.keenable.ai/v1/search";
+
+/// Keenable's search API — a keyed JSON search endpoint built for agents (100,000 free requests a
+/// month at https://keenable.ai). POST JSON to `https://api.keenable.ai/v1/search` with the
+/// `X-API-Key` header; `mode: "realtime"` is its low-latency mode. Response shape:
+/// `{ "results": [ { "title", "url", "snippet", "published_at"? }, … ] }`.
+async fn keenable(
+    c: &reqwest::Client,
+    query: &str,
+    limit: usize,
+    key: &str,
+) -> Result<Vec<SearchResult>> {
+    let body = serde_json::json!({
+        "query": query,
+        "max_results": limit,
+        "mode": "realtime",
+    });
+    let headers = [("X-API-Key", key.to_string())];
+    let f = http::post_json(c, KEENABLE_SEARCH_URL, &headers, &body).await?;
+    if f.status == 401 || f.status == 403 {
+        bail!(
+            "Keenable rejected the key (HTTP {}) — check AIZEN_KEENABLE_API_KEY / KEENABLE_API_KEY",
+            f.status
+        );
+    }
+    if f.status == 429 {
+        bail!("Keenable rate limit (HTTP 429) — slow down or check the account's balance");
+    }
+    if !f.is_success() {
+        bail!(
+            "Keenable returned HTTP {}: {}",
+            f.status,
+            http::snippet(&f.text())
+        );
+    }
+    let v: serde_json::Value =
+        serde_json::from_slice(&f.body).context("parsing Keenable JSON response")?;
+    Ok(parse_keenable_results(&v, limit))
+}
+
+/// Keenable `results[]` → [`SearchResult`]s; entries without a URL are dropped.
+fn parse_keenable_results(v: &serde_json::Value, limit: usize) -> Vec<SearchResult> {
+    v["results"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|it| {
+                    let url = it["url"].as_str().unwrap_or("").to_string();
+                    if url.is_empty() {
+                        return None;
+                    }
+                    Some(SearchResult {
+                        title: it["title"].as_str().unwrap_or("(untitled)").to_string(),
+                        url,
+                        snippet: it["snippet"].as_str().unwrap_or("").to_string(),
+                    })
+                })
+                .take(limit)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+// ── Tavily (keyed JSON — used when only a Tavily key is set) ──────────────────
 
 /// Tavily's search API — a keyed JSON search endpoint built for agents (get a free key at
-/// https://app.tavily.com). This is the primary backend: DuckDuckGo scraping was dropped because its
-/// anomaly wall (HTTP 202) blocked keyless requests too often to depend on. POST JSON to
+/// https://app.tavily.com). Second in the chain, after Keenable: a setup with only a Tavily key keeps
+/// searching exactly as before. POST JSON to
 /// `https://api.tavily.com/search` with a bearer key; response shape:
 /// `{ "results": [ { "title", "url", "content", "score" }, … ] }`.
 async fn tavily(
@@ -356,6 +430,52 @@ pub(crate) async fn check_tavily_key(key: &str) -> KeyCheck {
             KeyCheck::Ok(n)
         }
         s => KeyCheck::Unreachable(format!("HTTP {s}: {}", http::snippet(&f.text()))),
+    }
+}
+
+/// Validate a candidate Keenable key. Same classification rules as [`check_tavily_key`].
+pub(crate) async fn check_keenable_key(key: &str) -> KeyCheck {
+    let c = match http::client() {
+        Ok(c) => c,
+        Err(e) => return KeyCheck::Unreachable(e.to_string()),
+    };
+    let body =
+        serde_json::json!({ "query": "aizen key check", "max_results": 1, "mode": "realtime" });
+    let headers = [("X-API-Key", key.to_string())];
+    let f = match http::post_json(&c, KEENABLE_SEARCH_URL, &headers, &body).await {
+        Ok(f) => f,
+        Err(e) => return KeyCheck::Unreachable(http::snippet(&e.to_string())),
+    };
+    match f.status {
+        401 | 403 => KeyCheck::Rejected(format!("Keenable rejected the key (HTTP {})", f.status)),
+        429 => KeyCheck::Rejected(
+            "Keenable rate limit (HTTP 429) — the key is valid but is being throttled".into(),
+        ),
+        s if (200..300).contains(&s) => {
+            let n = serde_json::from_slice::<serde_json::Value>(&f.body)
+                .ok()
+                .and_then(|v| v["results"].as_array().map(|a| a.len()))
+                .unwrap_or(0);
+            KeyCheck::Ok(n)
+        }
+        s => KeyCheck::Unreachable(format!("HTTP {s}: {}", http::snippet(&f.text()))),
+    }
+}
+
+pub(crate) async fn probe_keenable() -> super::Probe {
+    let Some(key) = super::keenable_key() else {
+        return super::Probe::Off(
+            "needs a (free) Keenable key — set AIZEN_KEENABLE_API_KEY or KEENABLE_API_KEY".into(),
+        );
+    };
+    let c = match http::client() {
+        Ok(c) => c,
+        Err(e) => return super::Probe::Fail(e.to_string()),
+    };
+    match keenable(&c, "rust", 1, &key).await {
+        Ok(r) if !r.is_empty() => super::Probe::Ok("keyed search OK".into()),
+        Ok(_) => super::Probe::Warn("responded but returned 0 results".into()),
+        Err(e) => super::Probe::Fail(http::snippet(&e.to_string())),
     }
 }
 
@@ -646,6 +766,30 @@ mod tests {
         assert_eq!(parsed.len(), 1, "the empty-url entry must be dropped");
         assert_eq!(parsed[0].url, "https://tokio.rs/");
         assert_eq!(parsed[0].snippet, "An async runtime");
+    }
+
+    #[test]
+    fn keenable_json_shape_parses() {
+        // The default backend's response shape: results[].{title,url,snippet}. Entries with an
+        // empty url are dropped, a missing title falls back, and `limit` caps the kept entries.
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"query":"tokio","mode":"realtime","results":[
+                {"title":"Tokio","url":"https://tokio.rs/","description":"","snippet":"An async runtime"},
+                {"title":"dropped (empty url)","url":"","snippet":"x"},
+                {"url":"https://docs.rs/tokio","snippet":"API docs"},
+                {"title":"over the limit","url":"https://example.com/","snippet":"y"}]}"#,
+        )
+        .unwrap();
+        let parsed = parse_keenable_results(&v, 2);
+        assert_eq!(
+            parsed.len(),
+            2,
+            "empty-url entry dropped, then capped at limit"
+        );
+        assert_eq!(parsed[0].url, "https://tokio.rs/");
+        assert_eq!(parsed[0].snippet, "An async runtime");
+        assert_eq!(parsed[1].title, "(untitled)");
+        assert!(parse_keenable_results(&serde_json::json!({}), 5).is_empty());
     }
 
     #[test]

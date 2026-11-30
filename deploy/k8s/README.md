@@ -63,7 +63,7 @@ kubectl apply -f namespace.yaml
 kubectl -n aizen create secret generic aizen-secrets \
   --from-literal=AIZEN_API_KEY='sk-...' \
   --from-literal=AIZEN_TELEGRAM_TOKEN='123456:ABC-...' \
-  --from-literal=AIZEN_TAVILY_API_KEY='tvly-...'
+  --from-literal=AIZEN_KEENABLE_API_KEY='...'   # or AIZEN_TAVILY_API_KEY='tvly-...'
 
 # 3. Review the endpoint + model, then apply the rest
 $EDITOR configmap.yaml

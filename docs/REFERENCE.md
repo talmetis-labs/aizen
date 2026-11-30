@@ -1450,7 +1450,7 @@ Behavior worth knowing:
   turn. Unanswered questions keep the panel open. Esc or typing dismisses it; the questions and
   options remain in the transcript for a typed reply. For low-stakes choices it assumes and states
   rather than stalling.
-- **Web research** — `web_search` (needs a free Tavily key — set `TAVILY_API_KEY`) finds pages; `web_fetch` GETs a URL and
+- **Web research** — `web_search` (needs a free Keenable key — set `KEENABLE_API_KEY`; a Tavily key via `TAVILY_API_KEY` also works) finds pages; `web_fetch` GETs a URL and
   returns it as readable text (HTML reduced to prose, capped); `web_crawl` spiders a site from a
   seed URL (see `aizen crawl` below). Read-only; available to every role except `argus`, whose
   whole job is inside the repository.

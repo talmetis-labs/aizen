@@ -338,7 +338,7 @@ Trong bot Telegram/Discord có menu `/` đầy đủ: `/sh` `/cd` `/yolo` `/effo
 /reach status       # xem cái gì đã phục vụ phiên này
 ```
 
-Các tool `web_fetch` / `web_search` đi qua các kênh này. Tìm kiếm web cần API key (Tavily → Jina); chưa có key sẽ báo yêu cầu thêm key.
+Các tool `web_fetch` / `web_search` đi qua các kênh này. Tìm kiếm web cần API key (Keenable → Tavily → Jina); chưa có key sẽ báo yêu cầu thêm key.
 
 Ở terminal có `aizen crawl <url>` để crawl một website (BFS qua HTTP, rút link từ HTML + endpoint từ JS).
 
