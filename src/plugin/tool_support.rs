@@ -349,6 +349,14 @@ pub(crate) fn execute(call: &FrozenCall) -> Result<String> {
         if let Some(sample) =
             title_sample_params(&call.params, &result, call.context.budgets.max_records)
         {
+            if let Some(scope) = sample
+                .get("scope")
+                .and_then(Value::as_str)
+                .filter(|scope| *scope != "current")
+            {
+                result["searched_scope"] = json!(scope);
+                result["scope_note"] = json!("This empty result covers only the named storage scope. If the user did not explicitly restrict the storage scope, retry in current before concluding the fact is unknown. Preserve any explicit restriction.");
+            }
             let limit = sample["limit"].as_u64().unwrap_or(0) as usize;
             let list = runtime::request_blocking(call.context.clone(), api::Method::List, sample)?;
             let titles = topic_titles(&list, limit);

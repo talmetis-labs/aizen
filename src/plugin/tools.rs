@@ -30,7 +30,7 @@ impl Tool for MemoryTool {
                 json!({"query":{"type":"string","minLength":1,"maxLength":16384},
                     "limit":{"type":"integer","minimum":1,"maximum":100},
                     "scope":{"type":"string","enum":["current","project","user","global","device"],
-                        "description":"Use current for ordinary questions, including personal preferences. It searches all records visible here. Narrow only if the user explicitly requests a particular scope."}})
+                        "default":"current","description":"Use current even for my, usual, or personal. User/global means only records stored globally, excluding preferences saved in this project. Narrow only when the human explicitly requests that storage scope."}})
             }
             "memory_list" => {
                 json!({"limit":{"type":"integer","minimum":1,"maximum":100},
