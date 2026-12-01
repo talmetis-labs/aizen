@@ -184,8 +184,9 @@ impl Group {
     fn hint(self) -> &'static str {
         match self {
             Group::Memory => {
-                "recall before you rediscover: the user's stored preferences, decisions and gotchas. \
-                 Ask memory instead of re-asking the user. Write only durable, reusable facts."
+                "For a personal default, prior promise, or project decision missing from this conversation, \
+                 search saved facts by subject before answering or saying you don't know. The user needn't mention memory. \
+                 Use the latest explicit correction. Skip lookup for self-contained requests and respect memory opt-outs."
             }
             Group::Structure => {
                 "first move in an unfamiliar repo: get the shape before opening files. Code \

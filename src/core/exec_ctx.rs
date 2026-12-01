@@ -1100,7 +1100,15 @@ impl ExecutionContext {
             workspace_paths.push(path.clone());
             let root = std::path::absolute(path).ok().and_then(|path| {
                 let parent = path.parent()?;
-                let root = crate::agent::verify_gate::verify_root(parent)
+                let workspace = self
+                    .placement()
+                    .map(|p| p.workspace_root().to_path_buf())
+                    .or_else(|| std::env::current_dir().ok());
+                let root = workspace
+                    .as_deref()
+                    .and_then(|workspace| {
+                        crate::agent::verify_gate::verify_root_in(parent, workspace)
+                    })
                     .unwrap_or_else(|| parent.to_path_buf());
                 Some(root.canonicalize().unwrap_or(root))
             });

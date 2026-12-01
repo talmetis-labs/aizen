@@ -70,7 +70,7 @@ fn bounded_text(value: &str) -> bool {
 }
 fn validate(cache: &Cache, target: &str, time: u64) -> Result<()> {
     ensure!(
-        cache.schema_version == 1
+        cache.schema_version == 2
             && cache.repository == releases::REPOSITORY
             && cache.target == target,
         "Mnemos update cache identity mismatch"
@@ -222,7 +222,7 @@ where
     let completed = now();
     let next = match result {
         Ok(release) => Cache {
-            schema_version: 1, repository: releases::REPOSITORY.into(), target: target.into(),
+            schema_version: 2, repository: releases::REPOSITORY.into(), target: target.into(),
             checked_unix: Some(completed), attempted_unix: completed,
             highest_seen_version: release.highest_seen_version, candidate: release.candidate,
             error: (release.discovery != "complete").then(|| "Mnemos release discovery is incomplete; no authoritative latest version is available".into()),
@@ -230,7 +230,7 @@ where
         },
         Err(error) => {
             let mut failed = cached.unwrap_or(Cache {
-                schema_version: 1, repository: releases::REPOSITORY.into(), target: target.into(),
+                schema_version: 2, repository: releases::REPOSITORY.into(), target: target.into(),
                 checked_unix: None, attempted_unix: completed, highest_seen_version: None, candidate: None,
                 discovery: "incomplete".into(), unavailable_reason: None, error: None,
             });
@@ -467,7 +467,7 @@ mod tests {
     }
     fn empty(time: u64) -> Cache {
         Cache {
-            schema_version: 1,
+            schema_version: 2,
             repository: releases::REPOSITORY.into(),
             target: "x86_64-pc-windows-msvc".into(),
             checked_unix: Some(time),

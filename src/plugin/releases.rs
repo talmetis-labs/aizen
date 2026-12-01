@@ -15,7 +15,9 @@ use std::{
 use tokio::time::Instant;
 use url::Url;
 
+// Stable IPC channel identifier used by installed Desktop clients.
 pub(crate) const REPOSITORY: &str = "talmetis-labs/aizen-mnemos-releases";
+pub(crate) const CHANNEL: &str = "https://aizen.talmetis.com/downloads/mnemos";
 const TARGETS: [&str; 3] = [
     "aarch64-apple-darwin",
     "x86_64-pc-windows-msvc",
@@ -253,9 +255,9 @@ impl Release {
             if let Some(digest) = &asset.digest {
                 let digest = digest
                     .strip_prefix("sha256:")
-                    .ok_or_else(|| fail("integrity_error", "Unsupported GitHub release digest"))?;
+                    .ok_or_else(|| fail("integrity_error", "Unsupported release digest"))?;
                 manifest::validate_digest(digest)
-                    .map_err(|_| fail("integrity_error", "Invalid GitHub release digest"))?;
+                    .map_err(|_| fail("integrity_error", "Invalid release digest"))?;
             }
             require(
                 assets.insert(asset.name.clone(), asset.clone()).is_none(),
@@ -301,13 +303,13 @@ fn checksums(bytes: &[u8], value: &str) -> Result<BTreeMap<String, String>> {
     Ok(result)
 }
 fn asset_url(value: &str, name: &str) -> String {
-    format!("https://github.com/{REPOSITORY}/releases/download/v{value}/{name}")
+    format!("{CHANNEL}/{value}/{name}")
 }
 fn asset_digest(asset: &Asset, actual: &str) -> Result<()> {
     if let Some(digest) = &asset.digest {
         require(
             digest == &format!("sha256:{actual}"),
-            "Downloaded Mnemos asset differs from its GitHub digest",
+            "Downloaded Mnemos asset differs from its published digest",
         )?;
     }
     Ok(())
@@ -353,59 +355,36 @@ impl Http {
         })
     }
     async fn response(&self, initial: &str, asset: bool) -> Result<reqwest::Response> {
-        let mut url = Url::parse(initial)
+        let url = Url::parse(initial)
             .map_err(|_| fail("integrity_error", "Invalid Mnemos release endpoint"))?;
-        validate_url(&url, asset, false)?;
-        for hop in 0..=3 {
-            let remaining = self
-                .deadline
-                .checked_duration_since(Instant::now())
-                .ok_or_else(|| fail("network_error", "Mnemos release request timed out"))?;
-            let response = self
-                .client
-                .get(url.clone())
-                .timeout(remaining)
-                .send()
-                .await
-                .map_err(|_| {
-                    fail(
-                        "network_error",
-                        "Mnemos release request failed or timed out",
-                    )
-                })?;
-            if response.status().is_redirection() {
-                require(
-                    asset && hop < 3,
-                    "Unexpected or excessive Mnemos release redirects",
-                )?;
-                let location = response
-                    .headers()
-                    .get(reqwest::header::LOCATION)
-                    .and_then(|h| h.to_str().ok())
-                    .filter(|s| s.len() <= 8192)
-                    .ok_or_else(|| fail("integrity_error", "Invalid Mnemos asset redirect"))?;
-                let next = url
-                    .join(location)
-                    .map_err(|_| fail("integrity_error", "Invalid Mnemos asset redirect"))?;
-                validate_url(&next, true, true)?;
-                url = next;
-                continue;
-            }
-            if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
-                || (response.status() == reqwest::StatusCode::FORBIDDEN
-                    && response
-                        .headers()
-                        .get("x-ratelimit-remaining")
-                        .is_some_and(|v| v == "0"))
-            {
-                return Err(fail(
-                    "rate_limited",
-                    "GitHub public release rate limit reached; try again later",
-                ));
-            }
-            return Ok(response);
+        validate_url(&url, asset)?;
+        let remaining = self
+            .deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(|| fail("network_error", "Mnemos release request timed out"))?;
+        let response = self
+            .client
+            .get(url)
+            .timeout(remaining)
+            .send()
+            .await
+            .map_err(|_| {
+                fail(
+                    "network_error",
+                    "Mnemos release request failed or timed out",
+                )
+            })?;
+        require(
+            !response.status().is_redirection(),
+            "Unexpected Mnemos release redirect",
+        )?;
+        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(fail(
+                "rate_limited",
+                "Mnemos release rate limit reached; try again later",
+            ));
         }
-        Err(fail("integrity_error", "Excessive Mnemos asset redirects"))
+        Ok(response)
     }
     async fn bounded(
         &self,
@@ -440,105 +419,79 @@ impl Http {
         )?;
         Ok(bytes)
     }
-    async fn metadata(&self, suffix: &str) -> Result<Option<(Vec<u8>, bool)>> {
+    async fn releases(&self) -> Result<Vec<Release>> {
         let response = self
-            .response(
-                &format!("https://api.github.com/repos/{REPOSITORY}/{suffix}"),
-                false,
-            )
+            .response(&format!("{CHANNEL}/releases.json"), false)
             .await?;
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
         if !response.status().is_success() {
             return Err(fail(
                 "network_error",
-                "GitHub public release metadata is unavailable",
+                "The Aizen Mnemos catalog is unavailable",
             ));
         }
-        let next = response
-            .headers()
-            .get_all(reqwest::header::LINK)
-            .iter()
-            .filter_map(|h| h.to_str().ok())
-            .any(|h| h.split(',').any(|link| link.contains("rel=\"next\"")));
-        Ok(Some((self.bounded(response, MAX_JSON, None).await?, next)))
+        parse_catalog(&self.bounded(response, MAX_JSON, None).await?)
     }
 }
-fn validate_url(url: &Url, asset: bool, redirect: bool) -> Result<()> {
+
+fn parse_catalog(bytes: &[u8]) -> Result<Vec<Release>> {
+    let releases: Vec<Release> = serde_json::from_slice(bytes)
+        .map_err(|_| fail("integrity_error", "Invalid Mnemos release catalog"))?;
     require(
-        url.scheme() == "https"
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.port_or_known_default() == Some(443)
-            && url.fragment().is_none(),
-        "Unsafe Mnemos release URL",
+        releases.len() <= 300,
+        "Mnemos release catalog exceeded its item bound",
     )?;
-    let permitted = if !asset {
-        !redirect
-            && url.host_str() == Some("api.github.com")
-            && url
-                .path()
-                .starts_with(&format!("/repos/{REPOSITORY}/releases"))
-    } else if redirect {
-        matches!(
-            url.host_str(),
-            Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com")
-        )
+    let mut ids = BTreeSet::new();
+    let mut tags = BTreeSet::new();
+    for release in &releases {
+        require(
+            ids.insert(release.id) && tags.insert(&release.tag_name),
+            "Duplicate Mnemos release identity",
+        )?;
+    }
+    Ok(releases)
+}
+
+fn validate_url(url: &Url, asset: bool) -> Result<()> {
+    let base = format!("{CHANNEL}/");
+    let permitted = if asset {
+        url.as_str()
+            .strip_prefix(&base)
+            .and_then(|rest| rest.split_once('/'))
+            .is_some_and(|(v, name)| {
+                version(v).is_ok() && (name == "SHA256SUMS" || filenames(v).contains(name))
+            })
     } else {
-        url.host_str() == Some("github.com")
-            && url.query().is_none()
-            && url
-                .path()
-                .starts_with(&format!("/{REPOSITORY}/releases/download/v"))
+        url.as_str() == format!("{CHANNEL}/releases.json")
     };
     require(
         permitted,
-        "Mnemos download left the fixed public release channel",
+        "Mnemos download left the fixed Aizen release channel",
     )
 }
 impl Source for Http {
     async fn list(&self, page: usize) -> Result<(Vec<Release>, bool)> {
-        let (bytes, next) = self
-            .metadata(&format!("releases?per_page=100&page={page}"))
-            .await?
-            .ok_or_else(|| {
-                fail(
-                    "release_unavailable",
-                    "The public Mnemos release channel is unavailable",
-                )
-            })?;
-        let releases: Vec<Release> = serde_json::from_slice(&bytes)
-            .map_err(|_| fail("integrity_error", "Invalid GitHub release metadata"))?;
-        require(
-            releases.len() <= 100,
-            "Mnemos release page exceeded its item bound",
-        )?;
-        let count = releases.len();
-        Ok((releases, next || count == 100))
+        require(page == 1, "Unexpected Mnemos catalog page")?;
+        Ok((self.releases().await?, false))
     }
     async fn by_tag(&self, value: &str) -> Result<Option<Release>> {
         version(value)?;
-        self.metadata(&format!("releases/tags/v{value}"))
+        Ok(self
+            .releases()
             .await?
-            .map(|(bytes, _)| {
-                serde_json::from_slice(&bytes)
-                    .map_err(|_| fail("integrity_error", "Invalid GitHub release metadata"))
-            })
-            .transpose()
+            .into_iter()
+            .find(|r| r.stable_version() == Some(value)))
     }
     async fn by_id(&self, id: u64) -> Result<Release> {
-        let (bytes, _) = self
-            .metadata(&format!("releases/{id}"))
+        self.releases()
             .await?
+            .into_iter()
+            .find(|r| r.id == id)
             .ok_or_else(|| {
                 fail(
                     "release_changed",
                     "The reviewed Mnemos release is no longer available",
                 )
-            })?;
-        serde_json::from_slice(&bytes)
-            .map_err(|_| fail("integrity_error", "Invalid GitHub release metadata"))
+            })
     }
     async fn checksum_bytes(&self, asset: &Asset) -> Result<Vec<u8>> {
         let response = self.response(&asset.browser_download_url, true).await?;

@@ -5158,26 +5158,102 @@ pub(super) struct ShellRun {
     root: PathBuf,
 }
 
-/// Recognize only an entire, quoted browser-open action. An accepted URL is
+/// Recognize only an entire, literal browser-open action. An accepted URL is
 /// passed as a single argument to the OS launcher, never interpreted by a shell.
 fn browser_open_url(command: &str, os: &str) -> Option<url::Url> {
-    let command = command.trim();
-    let (launcher, value) = command.split_once([' ', '\t'])?;
-    let value = value.trim_start_matches([' ', '\t']);
-    let quoted = match os {
-        "windows" if launcher.eq_ignore_ascii_case("start") => value
-            .strip_prefix("\"\"")?
-            .strip_prefix([' ', '\t'])?
-            .trim_start_matches([' ', '\t']),
+    fn word(line: &str) -> Option<(&str, &str)> {
+        let (word, tail) = line.split_once([' ', '\t'])?;
+        Some((word, tail.trim_start_matches([' ', '\t'])))
+    }
+    let (mut launcher, mut value) = word(command.trim())?;
+    let is_windows = os == "windows";
+    let ps_wrapper = is_windows
+        && ["powershell", "powershell.exe", "pwsh", "pwsh.exe"]
+            .iter()
+            .any(|shell| launcher.eq_ignore_ascii_case(shell));
+    if ps_wrapper {
+        let (mut flag, mut rest) = word(value)?;
+        if flag.eq_ignore_ascii_case("-NoProfile") {
+            (flag, rest) = word(rest)?;
+        }
+        if !flag.eq_ignore_ascii_case("-Command") {
+            return None;
+        }
+        let inner = rest.strip_prefix('"')?.strip_suffix('"')?;
+        if inner.contains(['"', '`', '$', '\r', '\n']) {
+            return None;
+        }
+        (launcher, value) = word(inner)?;
+    } else if is_windows
+        && ["cmd", "cmd.exe"]
+            .iter()
+            .any(|s| launcher.eq_ignore_ascii_case(s))
+    {
+        let (flag, rest) = word(value)?;
+        if !flag.eq_ignore_ascii_case("/c") {
+            return None;
+        }
+        (launcher, value) = word(rest)?;
+        if !launcher.eq_ignore_ascii_case("start") {
+            return None;
+        }
+    }
+    let ps_open = is_windows && launcher.eq_ignore_ascii_case("Start-Process");
+    let argument = match os {
+        "windows" if ps_open => {
+            if let Some((flag, rest)) = word(value) {
+                if !flag.eq_ignore_ascii_case("-FilePath") {
+                    return None;
+                }
+                rest
+            } else {
+                value
+            }
+        }
+        "windows"
+            if !ps_wrapper
+                && launcher.eq_ignore_ascii_case("start")
+                && value.starts_with("\"\"") =>
+        {
+            value
+                .strip_prefix("\"\"")?
+                .strip_prefix([' ', '\t'])?
+                .trim_start_matches([' ', '\t'])
+        }
+        "windows"
+            if !ps_wrapper
+                && launcher.eq_ignore_ascii_case("start")
+                && !value.starts_with(['"', '\'']) =>
+        {
+            value
+        }
         "macos" if launcher == "open" => value,
         "linux" if launcher == "xdg-open" => value,
         _ => return None,
     };
-    let quote = quoted.chars().next()?;
-    if quote != '"' && (quote != '\'' || os == "windows") {
-        return None;
-    }
-    let value = quoted.strip_prefix(quote)?.strip_suffix(quote)?;
+    let value = match argument.chars().next()? {
+        quote @ ('"' | '\'') => {
+            if quote == '\'' && is_windows && !ps_open {
+                return None;
+            }
+            let literal = argument.strip_prefix(quote)?.strip_suffix(quote)?;
+            if quote == '"' && (ps_open || !is_windows) && literal.contains(['$', '`']) {
+                return None;
+            }
+            literal
+        }
+        _ => {
+            // Compound commands, expansions, globbing and redirections stay on
+            // the ordinary shell path with its normal effect tracking.
+            if !argument
+                .bytes()
+                .all(|ch| ch.is_ascii_alphanumeric() || b":/._-~=#".contains(&ch))
+            {
+                return None;
+            }
+            argument
+        }
+    };
     if value.len() > 8192
         || value.contains(['\'', '"', '\\'])
         || value.chars().any(|c| c.is_control() || c.is_whitespace())
@@ -5238,11 +5314,32 @@ mod browser_open_tests {
             assert_eq!(browser_open_url(&command, os).unwrap().as_str(), url);
         }
         for command in [
+            "Start-Process 'https://www.youtube.com'",
+            "start-process -FilePath \"https://www.youtube.com\"",
+            "powershell.exe -NoProfile -Command \"Start-Process 'https://www.youtube.com'\"",
+            "pwsh -Command \"Start-Process -FilePath 'https://www.youtube.com'\"",
+            "cmd.exe /C start \"\" \"https://www.youtube.com\"",
+            "start https://www.youtube.com",
+        ] {
+            assert_eq!(
+                browser_open_url(command, "windows").unwrap().as_str(),
+                "https://www.youtube.com/",
+                "{command}"
+            );
+        }
+        for command in [
             "start \"title\" \"https://example.test\"",
             "start \"\" \"https://example.test\" & echo extra",
             "start \"\" \"https://example.test\"\necho extra",
             "start \"\" \"file:///demo.txt\"",
             "start \"\" \"https://user@example.test\"",
+            "Start-Process 'https://example.test' -Wait",
+            "Start-Process https://example.test&whoami",
+            "Start-Process \"https://example.test/$(whoami)\"",
+            "powershell.exe -Command \"Start-Process 'https://example.test'; echo extra\"",
+            "pwsh -Command \"Start-Process 'https://example.test/$env:USER'\"",
+            "cmd /c echo https://example.test",
+            "start \"https://example.test\"",
             "cargo test",
         ] {
             assert!(browser_open_url(command, "windows").is_none(), "{command}");
@@ -6478,8 +6575,16 @@ mod tests {
         const TOTAL_CEILING: usize = 31_000; // measured core surface after trimming file_glob
         const PER_TOOL_CEILING: usize = 1_400; // no single tool should dwarf the rest
 
+        let _lock = crate::core::config::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let home = crate::core::file_placement::tests::TestDir::new();
         let root = temp_root("schema-budget");
-        let defs = default_registry_for_browser(&root, false).defs();
+        let _env = crate::core::config::EnvGuard::set([
+            ("AIZEN_HOME", home.path().as_os_str()),
+            ("AIZEN_PROJECT_ROOT", root.as_os_str()),
+        ]);
+        let defs = registry_for_browser(&root, false, false).defs();
         let mut rows: Vec<(String, usize)> = defs
             .iter()
             .map(|d| {

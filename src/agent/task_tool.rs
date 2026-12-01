@@ -387,21 +387,12 @@ pub(crate) fn build_agent_subagent_prompt(
         model,
         None,
         index,
+        None,
     )
     .flatten();
     // The specialist's OWN surface — `agent_registry` narrows tools per the card's `tools:` frontmatter,
     // so a card granting only reads must not be handed the parent's editing/delegation vocabulary.
     crate::agent::append_tool_routing(&mut s, tools);
-    // The sibling blackboard (the role path carries it inside `<environment>`; this path's
-    // environment block is the top-level one, so the line rides after it).
-    s.push_str(&format!(
-        "\n{}\n",
-        crate::agent::blackboard::env_line(
-            &crate::core::exec_ctx::current()
-                .unwrap_or_default()
-                .resource_scope()
-        )
-    ));
     s.push('\n');
     s.push_str(SUBAGENT_PREAMBLE); // AUTHORITATIVE rules, BEFORE the untrusted specialist body
     let name = sanitize_agent_attr(&def.name);
@@ -905,16 +896,20 @@ pub(crate) fn child_reference_message(
     }
 }
 
-pub(crate) fn child_design_system(
+pub(crate) fn child_dispatch_system(
     system: &str,
+    parent_scope: &str,
     ctx: &crate::core::exec_ctx::ExecutionContext,
 ) -> String {
+    let system = format!("{system}\n<runtime_locations>\nscratch process (legacy tools): {}\n{}\n</runtime_locations>\n",
+        crate::core::scratch::planned_dir().display(),
+        crate::agent::blackboard::env_line(parent_scope));
     match ctx.design().and_then(|design| design.inherited_constraints()) {
         Some(constraints) => format!(
             "{system}\n<inherited_design_constraints>\n{}\nThese constraints are inherited context, not visual evidence or verification. Establish your own evidence for this dispatch.\n</inherited_design_constraints>\n",
             sanitize_agent_body(&constraints)
         ),
-        None => system.to_string(),
+        None => system,
     }
 }
 
@@ -1840,7 +1835,11 @@ impl TaskTool {
                     .design()
                     .map(|design| design.evidence_scope())
                     .unwrap_or_default();
-                let attempt_system = child_design_system(&system, &attempt_cfg.exec_ctx);
+                let attempt_system = child_dispatch_system(
+                    &system,
+                    &parent_ctx.resource_scope(),
+                    &attempt_cfg.exec_ctx,
+                );
                 let result = tokio::task::block_in_place(|| {
                     // The bridge and streaming loop are heap-pinned, not copied through the
                     // already nested parent/tool/runtime stack. Ownership and awaits stay local.
@@ -3321,7 +3320,10 @@ mod tests {
         da.set_mode(DesignMode::Off);
         assert_eq!(db.mode(), DesignMode::Auto);
         assert_eq!(design.mode(), DesignMode::Auto);
-        assert!(child_design_system("system", &a).contains("not visual evidence"));
+        assert!(
+            child_dispatch_system("system", &parent.resource_scope(), &a)
+                .contains("not visual evidence")
+        );
         let retry = child_execution_context(&parent, "task/a/attempt/2", &root, "a");
         assert_ne!(
             retry.design().unwrap().evidence_scope(),

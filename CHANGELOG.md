@@ -7,6 +7,30 @@ development log lives in that monorepo's history.
 
 ## [Unreleased]
 
+## [0.7.10] — 2026-12-01
+
+### Fixed
+
+- On Windows, a background job stays visible and stoppable after its launcher exits. Source searches can continue while a tracked child is running, and waiting for the job returns its final output. Core rechecks pending cleanup against the original process tree before releasing the workspace. Reading an owned job’s output or status no longer opens another mutation approval prompt. Cancelling a wait returns control without stopping the job.
+- Running a shell command or starting a managed process no longer triggers a pre-launch build. Core compares small workspace inputs before requiring project verification for an otherwise read-only command. Verification discovery stops at the selected workspace or nested Git checkout, so an unrelated parent manifest cannot trigger a build. Explicit checks and earlier edits keep their verification requirements.
+- After a failed project check, Core reports the failure without repeating it on identical source when the repair turn made no changes.
+- A workflow can resume in another CLI process with a fresh scratch directory. Agent routing, workspace scope and policy are still matched against its journal before dispatch.
+
+## [0.7.9] — 2026-12-01
+
+### Changed
+
+- Aizen now looks up saved preferences and prior decisions on demand. Short questions can use the selected memory provider directly, and new configurations omit automatic context and recall injection. Existing explicit injection budgets retain their values.
+- Scoped memory search accepts topic words without requiring the model to supply provider-specific classifications. If search returns no hits, up to four topic titles in the same scope can help the model retry using the language of stored records.
+
+## [0.7.8] — 2026-11-30
+
+### Fixed
+
+- Core and Desktop now discover and download Mnemos updates from the Aizen website. Existing installations keep their memory storage and review the exact package before updating.
+- The official Linux x86_64 Core build can now install and update the standalone musl Mnemos package.
+- Recognize standalone PowerShell and cmd browser launches as external actions on Windows. Opening a literal HTTP(S) URL no longer starts the project's verification commands for these forms.
+
 ## [0.7.7] — 2026-11-30
 
 ### Fixed

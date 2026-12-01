@@ -3001,7 +3001,11 @@ async fn run_one_task_owned(
         .design()
         .map(|design| design.evidence_scope())
         .unwrap_or_default();
-    let system = crate::agent::task_tool::child_design_system(&system, &child_ctx);
+    let system = crate::agent::task_tool::child_dispatch_system(
+        &system,
+        &parent_ctx.resource_scope(),
+        &child_ctx,
+    );
     let context_window = if context_window == 0 {
         0 // preserve an explicit disabled guard
     } else {
