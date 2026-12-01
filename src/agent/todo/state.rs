@@ -1033,6 +1033,14 @@ pub struct TaskContext {
     workflow_continuation: Arc<Mutex<Option<(String, crate::agent::plan_nudge::AdviceContext)>>>,
     visible: bool,
 }
+/// In-memory observation for a single launch in an otherwise unedited workspace.
+pub(crate) struct CommandInputObservation {
+    root: std::path::PathBuf,
+    inputs: [u8; 32],
+    generation: u64,
+    expected_epoch: u64,
+}
+
 impl Default for TaskContext {
     fn default() -> Self {
         Self {
@@ -1582,6 +1590,56 @@ impl TaskContext {
         state.revise();
         drop(state);
         self.publish();
+    }
+
+    pub(crate) fn observe_command_inputs(&self, root: &Path) -> Option<CommandInputObservation> {
+        let (generation, expected_epoch) = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.obligations.is_empty() || state.effect_overflow {
+                return None;
+            }
+            (
+                self.generation.load(Ordering::Relaxed),
+                state.effect_epoch.checked_add(1)?,
+            )
+        };
+        Some(CommandInputObservation {
+            root: root.into(),
+            inputs: crate::agent::verify_gate::command_inputs(root)?,
+            generation,
+            expected_epoch,
+        })
+    }
+
+    pub(crate) fn retire_unchanged_command(&self, launch: CommandInputObservation) -> bool {
+        if crate::agent::verify_gate::command_inputs(&launch.root) != Some(launch.inputs) {
+            return false;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let [obligation] = state.obligations.as_slice() else {
+            return false;
+        };
+        if self.generation.load(Ordering::Relaxed) != launch.generation
+            || state.effect_epoch != launch.expected_epoch
+            || state.effect_overflow
+            || obligation.requirement_revision != launch.expected_epoch
+            || !obligation.item_id.is_empty()
+            || obligation.abandoned
+            || obligation.resolved
+            || !obligation
+                .root
+                .as_deref()
+                .is_some_and(|root| same_check_root(root, &launch.root.to_string_lossy()))
+        {
+            return false;
+        }
+        // The process start still invalidated every earlier receipt. We did not run or pass
+        // a check. Explicit criteria live in the checklist and still require their own evidence.
+        state.obligations.pop();
+        state.revise();
+        drop(state);
+        self.publish();
+        true
     }
 
     pub fn invalidate_effects(&self) {

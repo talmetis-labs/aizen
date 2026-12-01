@@ -168,6 +168,19 @@ pub(super) fn capture(root: &Path) -> Option<[u8; 32]> {
     capture_with_limits(root, LIMITS)
 }
 
+// Background launches get a small drift check, never an unbounded scan on the interactive path.
+pub(super) fn command_inputs(root: &Path) -> Option<[u8; 32]> {
+    capture_with_limits(
+        root,
+        Limits {
+            entries: 1024,
+            total_bytes: 8 * 1024 * 1024,
+            duration: Duration::from_millis(250),
+            ..LIMITS
+        },
+    )
+}
+
 fn capture_with_limits(root: &Path, limits: Limits) -> Option<[u8; 32]> {
     let deadline = Instant::now().checked_add(limits.duration)?;
     let entries = collect(root, limits, deadline)?;

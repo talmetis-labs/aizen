@@ -42,9 +42,7 @@ const MAX_PROCESSES: usize = 16;
 /// Rolling merged stdout+stderr buffer per process (bytes); older output is dropped from the front.
 const OUTPUT_CAP: usize = 200 * 1024;
 
-/// How long a monitor waits for a contained tree to become provably empty after the wrapper exits.
-/// A killed tree empties immediately; a descendant that deliberately left the containment boundary
-/// never does, and that must leave the ownership charged rather than spin a thread for the session.
+/// Fast observation window after wrapper exit, and the bounded cleanup window after a stop.
 const TREE_SETTLE_WINDOW: Duration = Duration::from_secs(30);
 
 /// A bounded byte buffer: appends keep only the most-recent `cap` bytes (a coarse ring).
@@ -509,6 +507,10 @@ static BACKGROUND_UNSETTLED: Lazy<Arc<UnsettledOwnership>> =
     Lazy::new(|| Arc::new(UnsettledOwnership::new()));
 
 pub(crate) fn check_background_effects() -> Result<()> {
+    if !BACKGROUND_UNSETTLED.is_unsettled() {
+        return Ok(());
+    }
+    recheck_exited_jobs();
     // A recently stopped child can finish draining just after its registry row changes.
     if !BACKGROUND_UNSETTLED.wait_for_recent_settlement(Duration::from_millis(180)) {
         return Err(anyhow::Error::new(crate::agent::tools::ToolEffectsUnsettled(
@@ -516,6 +518,36 @@ pub(crate) fn check_background_effects() -> Result<()> {
         )).context("background process settlement is unknown; inspect/stop owned processes before continuing"));
     }
     Ok(())
+}
+
+/// A descendant may exit after the bounded monitor has stopped polling. The registry still
+/// owns the original containment handle. Only fresh proof from that handle can settle its
+/// lifetime, and the lifetime still waits for both output drains before releasing ownership.
+fn recheck_exited_jobs() {
+    let candidates: Vec<_> = REGISTRY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter(|e| {
+            e.done.load(Ordering::Acquire) && !e._lifetime.tree_settled.load(Ordering::Acquire)
+        })
+        .map(|e| {
+            (
+                Arc::clone(&e.child),
+                Arc::clone(&e.containment),
+                Arc::clone(&e._lifetime),
+            )
+        })
+        .collect();
+    for (child, containment, lifetime) in candidates {
+        let exited = matches!(
+            child.lock().unwrap_or_else(|e| e.into_inner()).try_wait(),
+            Ok(Some(_))
+        );
+        if exited && matches!(containment.known_quiescent(), Ok(Some(true))) {
+            lifetime.prove_tree_settled();
+        }
+    }
 }
 
 type ProcessLifetime = SettlementLifetime<ProcessOwnership>;
@@ -569,6 +601,9 @@ impl ProcEntry {
 
     fn status_label(&self) -> String {
         if self.done.load(Ordering::Acquire) {
+            if !self._lifetime.released.load(Ordering::Acquire) {
+                return "cleanup pending".into();
+            }
             match *self.exit.lock().unwrap_or_else(|e| e.into_inner()) {
                 Some(code) => format!("exited({code})"),
                 None => "exited(?)".to_string(),
@@ -817,8 +852,16 @@ fn start(
 
     let exit_wait =
         crate::core::proctree::ChildExitWait::new(&child.lock().unwrap_or_else(|e| e.into_inner()));
-    // Monitor: reap the child when it exits, recording the code + done flag, then wake
-    // any `wait`. `done` is stored BEFORE the notify so a woken waiter always observes the exit.
+    // A normal wait covers descendants and their last output, even when the launcher exits first.
+    {
+        let done = Arc::clone(&done);
+        let finished_at = Arc::clone(&finished_at);
+        let notify = Arc::clone(&notify);
+        lifetime.on_release(move || {
+            mark_finished(&finished_at, &done, Instant::now());
+            signal_done(&notify);
+        });
+    }
     {
         let child = Arc::clone(&child);
         let exit = Arc::clone(&exit);
@@ -843,12 +886,10 @@ fn start(
                         Ok(Some(status)) => {
                             *exit.lock().unwrap_or_else(|e| e.into_inner()) =
                                 Some(status.code().unwrap_or(-1));
-                            mark_finished(&finished_at, &done, Instant::now());
                             sandbox
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .finish(crate::sandbox::runner::Outcome::Exit(status.code()));
-                            signal_done(&notify);
                             break;
                         }
                         Ok(None) => {
@@ -879,13 +920,20 @@ fn start(
                         Ok(Some(false)) if strict_unknown && Instant::now() < settle_deadline => {
                             std::thread::sleep(Duration::from_millis(60))
                         }
-                        // Gate-OFF observers retain legacy lifecycle without a permanent monitor.
-                        // Past the window a still-live descendant is unprovable: stop observing and let
-                        // the final lifetime drop quarantine exclusion instead of claiming settlement.
-                        Ok(Some(false)) => break,
-                        // None/errors cannot prove settlement. The final lifetime drop quarantines
-                        // exclusion instead of silently admitting natives.
-                        Ok(None) | Err(_) => break,
+                        #[cfg(windows)]
+                        Ok(Some(false)) if strict_unknown && !done.load(Ordering::Acquire) => {
+                            // The original protected Windows job still contains live descendants.
+                            // Keep the same observer. A reusable Unix PGID is not such a handle.
+                            std::thread::sleep(Duration::from_secs(1));
+                        }
+                        _ => {
+                            // An unprovable or unsuccessfully stopped job still owns its gate.
+                            // Wake waiters so its retained handle can be inspected or stopped.
+                            monitor_charge.mark_failed();
+                            mark_finished(&finished_at, &done, Instant::now());
+                            signal_done(&notify);
+                            break;
+                        }
                     }
                 }
             })
@@ -1057,7 +1105,8 @@ pub fn snapshot() -> Vec<JobInfo> {
         .iter()
         .map(|(id, e)| JobInfo {
             id: id.clone(),
-            running: !e.done.load(Ordering::Acquire),
+            running: !e.done.load(Ordering::Acquire)
+                || !e._lifetime.released.load(Ordering::Acquire),
             elapsed: elapsed_label(e.elapsed()),
             command: e.command.clone(),
         })
@@ -1163,6 +1212,12 @@ impl Tool for Process {
     }
     fn is_destructive(&self) -> bool {
         true // action=start runs arbitrary commands; kill/write affect a live process
+    }
+    fn is_destructive_prepared(&self, call: &crate::agent::tools::PreparedToolCall) -> bool {
+        !matches!(
+            call.args["action"].as_str(),
+            Some("list" | "log" | "status" | "wait")
+        )
     }
     fn is_concurrency_safe(&self) -> bool {
         false
@@ -1291,7 +1346,10 @@ impl Tool for Process {
                     let e = lookup(&reg, &id, &scope)?;
                     (Arc::clone(&e.done), Arc::clone(&e.notify))
                 };
-                let deadline = Instant::now() + Duration::from_secs(timeout);
+                let deadline = Instant::now()
+                    .checked_add(Duration::from_secs(timeout))
+                    .context("process wait timeout is too large")?;
+                let cancel = crate::core::cancel::current();
                 {
                     let mut flag = notify.0.lock().unwrap_or_else(|e| e.into_inner());
                     while !*flag {
@@ -1299,9 +1357,18 @@ impl Tool for Process {
                         if now >= deadline {
                             break;
                         }
+                        let remaining = deadline - now;
+                        let interval = if let Some(cancel) = &cancel {
+                            if cancel.is_cancelled() {
+                                bail!("wait cancelled; the job can still be inspected with process status");
+                            }
+                            remaining.min(Duration::from_millis(200))
+                        } else {
+                            remaining
+                        };
                         let (guard, _) = notify
                             .1
-                            .wait_timeout(flag, deadline - now)
+                            .wait_timeout(flag, interval)
                             .unwrap_or_else(|e| e.into_inner());
                         flag = guard;
                     }
@@ -1392,6 +1459,25 @@ impl Tool for Process {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_inspecting_an_owned_job_avoids_a_mutation_prompt() {
+        let tool = Process::new(PathBuf::new());
+        for (action, destructive) in [
+            ("list", false),
+            ("status", false),
+            ("log", false),
+            ("wait", false),
+            ("start", true),
+            ("write", true),
+            ("kill", true),
+            ("unknown", true),
+        ] {
+            let call =
+                crate::agent::tools::PreparedToolCall::new(serde_json::json!({"action": action}));
+            assert_eq!(tool.is_destructive_prepared(&call), destructive, "{action}");
+        }
+    }
 
     /// Lock order is HOME then pool. Keep the owned home/root alive until actual ownership drops,
     /// not merely until the wrapper's `done` flag or a log observation is published.
@@ -1891,6 +1977,83 @@ mod tests {
         });
     }
 
+    #[cfg(windows)]
+    fn start_detached_child(fixture: &Fixture, scope: &str) -> String {
+        let child = fixture.root.join("child.ps1");
+        std::fs::write(&child, r#"
+            [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'ready'), 'ready')
+            $deadline = [DateTime]::UtcNow.AddSeconds(90)
+            while (!(Test-Path (Join-Path $PSScriptRoot 'finish')) -and [DateTime]::UtcNow -lt $deadline) {
+                Start-Sleep -Milliseconds 100
+            }
+            Write-Output 'descendant finished'
+        "#).unwrap();
+        let id = scoped(scope, || start(
+            &fixture.root,
+            r#"start "" /b powershell.exe -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File .\child.ps1"#,
+            None, scope, false,
+        )).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let child = Arc::clone(&REGISTRY.lock().unwrap()[&id].child);
+            if child.lock().unwrap().try_wait().unwrap().is_some()
+                && fixture.root.join("ready").is_file()
+            {
+                return id;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "wrapper should exit and descendant should publish readiness"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn descendant_outliving_wrapper_remains_managed_and_wait_drains_final_output() {
+        use crate::core::workspace_txn::BackgroundProcessBarrier;
+        let fixture = serial();
+        let scope = "late-tree-exit";
+        let id = start_detached_child(&fixture, scope);
+        std::thread::sleep(TREE_SETTLE_WINDOW + Duration::from_millis(300));
+        check_background_effects().expect("known live job still has an observer");
+        assert!(
+            BackgroundProcessBarrier::acquire(None).is_err(),
+            "certified verification must wait"
+        );
+        assert!(snapshot().iter().any(|job| job.id == id && job.running));
+        let tool = Process::new(fixture.root.clone());
+        let wait = |secs| {
+            scoped(scope, || {
+                tool.execute(&serde_json::json!({"action":"wait","id":id,"timeout_secs":secs}))
+            })
+            .unwrap()
+        };
+        assert!(wait(0).contains("still running"));
+        std::fs::write(fixture.root.join("finish"), "").unwrap();
+        let result = wait(5);
+        assert!(
+            result.contains("exited(0)") && result.contains("descendant finished"),
+            "{result}"
+        );
+        assert!(snapshot().iter().any(|job| job.id == id && !job.running));
+        check_background_effects().unwrap();
+        BackgroundProcessBarrier::acquire(None).unwrap();
+        forget(&id);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn jobs_panel_can_stop_a_descendant_after_wrapper_exit() {
+        let fixture = serial();
+        let id = start_detached_child(&fixture, "stop-detached-child");
+        assert!(snapshot().iter().any(|job| job.id == id && job.running));
+        kill_by_id(&id);
+        forget(&id);
+        check_background_effects().unwrap();
+    }
+
     #[test]
     fn start_log_wait_lifecycle() {
         let _s = serial();
@@ -2022,6 +2185,45 @@ mod tests {
         assert!(t.contains("3 earlier line(s) hidden"), "{t}");
         assert!(t.ends_with("l4\nl5"), "{t}");
         assert!(!t.contains("l1"), "the tail must drop the oldest lines");
+    }
+
+    #[test]
+    fn cancelling_or_overflowing_a_wait_leaves_the_owned_job_available() {
+        let fixture = serial();
+        let tool = Process::new(fixture.root.clone());
+        let cmd = if cfg!(windows) {
+            "set /p answer="
+        } else {
+            "read answer"
+        };
+        let start = tool
+            .execute(&serde_json::json!({"action":"start","command":cmd}))
+            .unwrap();
+        let id = start.split_whitespace().next().unwrap();
+        let wait = |seconds| {
+            tool.execute(&serde_json::json!({"action":"wait","id":id,"timeout_secs":seconds}))
+        };
+        let overflow = wait(u64::MAX).unwrap_err();
+        assert!(overflow.to_string().contains("too large"));
+        let token = crate::core::cancel::TurnCancel::new();
+        std::thread::scope(|scope| {
+            let trigger = token.clone();
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                trigger.cancel();
+            });
+            let began = Instant::now();
+            let waited = crate::core::cancel::with_current(token, || wait(30));
+            assert!(waited.unwrap_err().to_string().contains("cancelled"));
+            assert!(began.elapsed() < Duration::from_secs(5));
+        });
+        assert!(tool
+            .execute(&serde_json::json!({"action":"status","id":id}))
+            .unwrap()
+            .contains("running"));
+        tool.execute(&serde_json::json!({"action":"kill","id":id}))
+            .unwrap();
+        forget(id);
     }
 
     #[test]

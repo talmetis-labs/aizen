@@ -7,6 +7,13 @@ use std::path::Path;
 #[path = "completion_tests.rs"]
 mod tests;
 
+pub(super) struct FailedCheck {
+    pub revision: (u64, u64),
+    pub root: std::path::PathBuf,
+    pub identity: [u8; 32],
+    pub command: String,
+}
+
 impl StopReason {
     pub fn task_turn_end(&self) -> todo::TurnEnd {
         match self {

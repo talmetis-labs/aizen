@@ -233,6 +233,7 @@ pub fn build_system_prompt_bundle(
         model,
         frozen_core,
         crate::skills::prompt_index(),
+        Some(crate::core::scratch::planned_dir()),
     )
 }
 
@@ -243,6 +244,7 @@ pub(super) fn system_prompt_with_skill_index(
     model: &str,
     frozen_core: Option<&str>,
     skill_index: Option<String>,
+    scratch_dir: Option<&std::path::Path>,
 ) -> PromptBundle {
     // Tier is a pure function of (model, config): fixed within a session, so the prefix stays
     // byte-stable; every model switch already rebuilds the system prompt.
@@ -260,10 +262,13 @@ pub(super) fn system_prompt_with_skill_index(
         shell_line(os)
     ));
     // Paths stay stable without creating directories merely to build a prompt.
-    stable.push_str(&format!(
-        "scratch process (legacy tools): {}\nnative new files: declare project|artifact|scratch; managed names are relative, use returned paths for later reads.\n",
-        crate::core::scratch::planned_dir().display()
-    ));
+    if let Some(dir) = scratch_dir {
+        stable.push_str(&format!(
+            "scratch process (legacy tools): {}\n",
+            dir.display()
+        ));
+    }
+    stable.push_str("native new files: declare project|artifact|scratch; managed names are relative, use returned paths for later reads.\n");
     stable.push_str("</environment>\n");
 
     let mut dynamic = String::new();
@@ -380,21 +385,8 @@ pub(crate) fn build_role_scoped_subagent_base_prompt(
         "cwd: {cwd}\nos: {os}\nshell: {}\ndate: {date}\nmodel: {model}\n",
         shell_line(os)
     ));
-    // Legacy tools share a process namespace; purpose-managed native outputs isolate child scopes.
-    s.push_str(&format!(
-        "scratch process (legacy tools): {}\nnative new files: declare project|artifact|scratch; managed names are relative, use returned paths for later reads.\n",
-        crate::core::scratch::planned_dir().display()
-    ));
-    // The sibling blackboard of the conversation this child is spawned into. The CURRENT
-    // context here is the parent's: the child's own scope is derived after its prompt is built.
-    s.push_str(&format!(
-        "{}\n",
-        crate::agent::blackboard::env_line(
-            &crate::core::exec_ctx::current()
-                .unwrap_or_default()
-                .resource_scope()
-        )
-    ));
+    // Live scratch and sibling locations are bound at dispatch, after workflow routing is frozen.
+    s.push_str("native new files: declare project|artifact|scratch; managed names are relative, use returned paths for later reads.\n");
     s.push_str("</environment>\n");
     if let Some(idx) =
         crate::skills::gated_index(task, tools, crate::core::cli_config::ultimate_enabled())
@@ -1456,6 +1448,7 @@ where
     // an edit in a Python or Go repo reached `Done` with no verification and no trace line.
     let mut unavailable_check_state = None;
     let mut unstable_check_state = None;
+    let mut failed_check: Option<completion::FailedCheck> = None;
     // The verify gate PASSED for the current tree state (W8). Set when a check comes back clean;
     // CLEARED by a fresh successful edit (new work must be re-verified). While false and edits
     // exist, the gate re-fires on every "done" claim until it passes or attempts exhaust — so a
@@ -1469,6 +1462,7 @@ where
     // CUMULATIVE edit flag — set once any successful edit lands; arms the one-shot self-review AND
     // gates the verify gate (a run that never edited has nothing to verify).
     let mut made_any_edits = false;
+    let mut pending_process_inputs = None;
     let mut proposal_applications = workflow_tool::ProposalApplications::default();
     // Successful edit-tool calls since the last harness check (see `harness_check_after_edits`).
     let mut edits_since_check: usize = 0;
@@ -1583,8 +1577,12 @@ where
             verify_baseline = None;
             crate::features::coop::note_background_coverage_gap();
             cfg.exec_ctx.recovery().defer_background_coverage();
-            if !background_coverage_noted && !cfg.quiet {
-                emit_trace("→ managed background process active: certified verification deferred; shared effects have no automatic restore coverage; ordinary tools may continue");
+            if !background_coverage_noted
+                && !cfg.quiet
+                && pending_process_inputs.is_none()
+                && (made_any_edits || plan_task.needs_check())
+            {
+                emit_trace("→ A background job is still running. Project verification will wait; other tools can continue.");
                 background_coverage_noted = true;
             }
         }
@@ -2770,9 +2768,43 @@ where
             // Set when THIS round's verify ran and failed — self-review must not spend its
             // once-per-run oracle call reviewing code that is known-broken.
             plan_refresh.refresh(plan_boundary, &plan_task, messages)?;
+            if pending_process_inputs
+                .take()
+                .is_some_and(|launch| plan_task.retire_unchanged_command(launch))
+            {
+                made_any_edits = false;
+                made_edits_in_phase = false;
+            }
             completion::revalidate_after_plan_refresh(&plan_task)?;
             let mut verify_failed_now = false;
             let verify_state = plan_task.verification_revision();
+            // Offer a repair turn, but do not rerun the same failing check on identical inputs
+            // merely because the model said it finished again.
+            if let Some(check) = failed_check.take() {
+                if check.revision == verify_state
+                    && verify_gate::source_fingerprint(&check.root) == Some(check.identity)
+                {
+                    let command = check.command;
+                    let note = format!("Verification failed: {command}. Its inputs have not changed since the last attempt.");
+                    let text = match turn
+                        .content
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                    {
+                        Some(report) => format!("{report}\n\n{note}"),
+                        None => note,
+                    };
+                    messages.push(Message::assistant(text.clone()));
+                    return Ok(AgentOutcome {
+                        speech_final_verified: false,
+                        final_text: Some(text),
+                        iters: iter + 1,
+                        verification: design_verification(cfg, false, made_any_edits),
+                        stop: StopReason::VerificationFailed,
+                    });
+                }
+            }
             // VERIFY/REPAIR GATE (F2 + W8): after an editing run, run a fast typecheck before Done.
             // On failure, record the premature "done", inject the errors, and loop back for a fix.
             // The gate RE-FIRES on EVERY "done" claim until it PASSES or the attempt budget
@@ -2799,7 +2831,7 @@ where
                 let cwd = cfg.effective_root();
                 let gate_dir = last_edit_dir
                     .as_deref()
-                    .and_then(verify_gate::verify_root)
+                    .and_then(|target| verify_gate::verify_root_in(target, &cwd))
                     .unwrap_or(cwd);
                 // The Done ladder: the typecheck, then the narrowest test the edited files name,
                 // then — on a multi-file change that fits the budget — the suite.
@@ -2928,6 +2960,24 @@ where
                         (result.accepted(), verify_gate::format_gate_failure(&result))
                     };
                     if !gate_passed {
+                        if result.termination == verify_gate::VerifyTermination::Failed {
+                            if let Some(identity) = result.source_identity {
+                                let roots = plan_task.verification_roots();
+                                let root = match roots.as_slice() {
+                                    [] => Some(gate_dir.clone()),
+                                    [one] => Some(std::path::PathBuf::from(one)),
+                                    _ => None,
+                                };
+                                if let Some(root) = root {
+                                    failed_check = Some(completion::FailedCheck {
+                                        revision: plan_task.verification_revision(),
+                                        root,
+                                        identity,
+                                        command: result.command.clone(),
+                                    });
+                                }
+                            }
+                        }
                         verify_attempts += 1;
                         verify_failed_now = true;
                         // GOAL MODE: a failed verify invalidates any completion claim the model made
@@ -3467,6 +3517,24 @@ where
             let names: Vec<&str> = calls.iter().map(|c| c.function.name.as_str()).collect();
             note(row, iter, &names.join("+"));
         }
+        let mut command_inputs = match (calls.as_slice(), planned_calls.as_slice()) {
+            ([call], [Ok(prepared)])
+                if !made_any_edits
+                    && (call.function.name == "shell_run"
+                        || (call.function.name == "process"
+                            && prepared.args["action"] == "start"))
+                    && matches!(
+                        prepared.args.get("cwd").and_then(serde_json::Value::as_str),
+                        None | Some(".")
+                    )
+                    && registry.get(&call.function.name).is_some_and(|tool| {
+                        tool.workspace_effect_prepared(prepared).mutates_workspace()
+                    }) =>
+            {
+                plan_task.observe_command_inputs(&cfg.effective_root())
+            }
+            _ => None,
+        };
         let executions = execute_execution_calls(
             registry,
             &calls,
@@ -3543,7 +3611,16 @@ where
                     .get(&call.function.name)
                     .is_some_and(|tool| execution.changed_workspace(tool))
         });
+        // A settled command may legitimately exit nonzero (e.g. a search with no matches).
+        // Its failure remains in the tool result; an unchanged tree has no build obligation.
+        let shell_inputs_unchanged = calls.len() == 1
+            && calls[0].function.name == "shell_run"
+            && command_inputs
+                .take()
+                .is_some_and(|launch| plan_task.retire_unchanged_command(launch));
+        let edited_this_turn = edited_this_turn && !shell_inputs_unchanged;
         if edited_this_turn {
+            pending_process_inputs = command_inputs;
             verified_team_epoch = None;
             if let Some(ctx) = cfg.exec_ctx.design() {
                 ctx.mark_render_changed();
@@ -3596,7 +3673,7 @@ where
                 .into_iter()
                 .map(|f| f.text)
                 .collect();
-            if edited_this_turn {
+            if edited_this_turn && pending_process_inputs.is_none() {
                 edits_since_check += calls
                     .iter()
                     .zip(&executions)
@@ -3638,7 +3715,7 @@ where
                 let cwd = cfg.effective_root();
                 let gate_dir = last_edit_dir
                     .as_deref()
-                    .and_then(verify_gate::verify_root)
+                    .and_then(|target| verify_gate::verify_root_in(target, &cwd))
                     .unwrap_or(cwd);
                 let task_capture = cfg.exec_ctx.task().map(|task| task.evidence_captures());
                 let gate = if integrated_team {
@@ -4686,7 +4763,8 @@ async fn execute_execution_calls_with_policy(
                         .1
                         .workspace_target_prepared(&approved[writer].2)
                         .unwrap_or_else(|| cfg.effective_root());
-                    let gate_dir = verify_gate::verify_root(&root).unwrap_or(root);
+                    let gate_dir =
+                        verify_gate::verify_root_in(&root, &cfg.effective_root()).unwrap_or(root);
                     if let Some(result) = verify_gate::run_verify_gate_in_context(
                         &gate_dir,
                         cfg.verify_gate_timeout_secs,
@@ -4998,14 +5076,19 @@ async fn execute_execution_calls_with_policy(
                                 if placement_error.is_none()
                                     && !background_active
                                     && cfg.exec_ctx.native_scope().is_none()
-                                    && tool.name() != "native_owner_undo"
+                                    && !matches!(
+                                        tool.name(),
+                                        "native_owner_undo" | "process" | "shell_run"
+                                    )
                                     && cfg.enable_verify_gate
                                     && verify_baseline.is_none()
                                     && effect.mutates_workspace()
                                 {
                                     let root =
                                         target_dir.clone().unwrap_or_else(|| cfg.effective_root());
-                                    let gate_dir = verify_gate::verify_root(&root).unwrap_or(root);
+                                    let gate_dir =
+                                        verify_gate::verify_root_in(&root, &cfg.effective_root())
+                                            .unwrap_or(root);
                                     if let Some(result) = verify_gate::run_verify_gate_in_context(
                                         &gate_dir,
                                         cfg.verify_gate_timeout_secs,
