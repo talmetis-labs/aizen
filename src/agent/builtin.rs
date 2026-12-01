@@ -6575,8 +6575,16 @@ mod tests {
         const TOTAL_CEILING: usize = 31_000; // measured core surface after trimming file_glob
         const PER_TOOL_CEILING: usize = 1_400; // no single tool should dwarf the rest
 
+        let _lock = crate::core::config::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let home = crate::core::file_placement::tests::TestDir::new();
         let root = temp_root("schema-budget");
-        let defs = default_registry_for_browser(&root, false).defs();
+        let _env = crate::core::config::EnvGuard::set([
+            ("AIZEN_HOME", home.path().as_os_str()),
+            ("AIZEN_PROJECT_ROOT", root.as_os_str()),
+        ]);
+        let defs = registry_for_browser(&root, false, false).defs();
         let mut rows: Vec<(String, usize)> = defs
             .iter()
             .map(|d| {

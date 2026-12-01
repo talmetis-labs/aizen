@@ -220,6 +220,11 @@ def run(binary, diagnostics):
                 results = [event for event in events if event.get("type") == "result"]
                 if phase == "normal":
                     assert code == 0, (code, stderr)
+                    actions = [event["request"]["input"]["action"] for event in events
+                               if event.get("type") == "control_request"
+                               and event["request"].get("tool_name") == "process"]
+                    assert actions == ["start"], actions
+                    assert state["step"] == 3, "start, log and final answer should finish the task"
                     assert len(results) == 1 and results[0]["stop"] == "done", results
                     assert any(event.get("subtype") == "session_saved" for event in events)
                     init = next(event for event in events if event.get("subtype") == "init")

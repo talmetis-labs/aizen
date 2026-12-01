@@ -298,7 +298,33 @@ pub fn looks_like_missing_tool(code: Option<i32>, output: &str) -> bool {
 /// manifest sitting in the SAME directory, so the gate must first climb to the directory that holds
 /// it — otherwise a real edit to `proj/src/x.rs` finds no manifest in `proj/src/` and skips
 /// verification silently, the exact gap this closes.
-pub fn verify_root(start: &Path) -> Option<std::path::PathBuf> {
+pub fn verify_root_in(start: &Path, workspace: &Path) -> Option<std::path::PathBuf> {
+    let start = start.canonicalize().ok()?;
+    let workspace = workspace.canonicalize().ok()?;
+    let start = if start.is_file() {
+        start.parent()?
+    } else {
+        start.as_path()
+    };
+    let boundary = if start.starts_with(&workspace) {
+        workspace.as_path()
+    } else {
+        // A named external edit may belong to a sibling project even without Git.
+        // Stop before their shared ancestor so the selected workspace cannot inherit its manifest.
+        start
+            .ancestors()
+            .find(|dir| dir.parent().is_none_or(|p| workspace.starts_with(p)))
+            .unwrap_or(start)
+    };
+    find_verify_root(start, boundary)
+}
+
+#[cfg(test)]
+fn verify_root(start: &Path) -> Option<std::path::PathBuf> {
+    find_verify_root(start, start.ancestors().last()?)
+}
+
+fn find_verify_root(start: &Path, boundary: &Path) -> Option<std::path::PathBuf> {
     // If `start` names a file, begin at its directory; a directory begins at itself.
     let mut dir: &Path = if start.is_file() {
         start.parent()?
@@ -326,6 +352,9 @@ pub fn verify_root(start: &Path) -> Option<std::path::PathBuf> {
             || dir.join(".aizen").join("verify.json").is_file();
         if has_manifest {
             return Some(dir.to_path_buf());
+        }
+        if dir == boundary || dir.join(".git").exists() {
+            return None;
         }
         dir = dir.parent()?;
     }
@@ -1746,6 +1775,10 @@ async fn run_one_verify_owned(
 #[path = "verify_identity.rs"]
 mod local_identity;
 
+pub(crate) fn command_inputs(root: &Path) -> Option<[u8; 32]> {
+    local_identity::command_inputs(root)
+}
+
 pub(crate) fn source_fingerprint(cwd: &Path) -> Option<[u8; 32]> {
     local_identity::capture(cwd)
 }
@@ -2383,6 +2416,22 @@ mod tests {
         let d = temp_dir("none");
         std::fs::write(d.join("readme.txt"), "hi").unwrap();
         assert_eq!(detect_verify_command(&d), None);
+    }
+
+    #[test]
+    fn verification_never_walks_above_the_selected_workspace_or_nested_checkout() {
+        let d = temp_dir("verify-fence");
+        let selected = d.join("selected");
+        let nested = selected.join("nested");
+        std::fs::create_dir_all(nested.join(".git")).unwrap();
+        std::fs::write(d.join("Cargo.toml"), "").unwrap();
+        assert!(verify_root_in(&selected, &selected).is_none());
+        std::fs::write(selected.join("package.json"), "{}").unwrap();
+        assert!(verify_root_in(&nested, &selected).is_none());
+        assert_eq!(
+            verify_root_in(&selected, &selected),
+            selected.canonicalize().ok()
+        );
     }
 
     #[test]

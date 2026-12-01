@@ -327,3 +327,32 @@ fn human_reset_does_not_retain_model_abandonment() {
     assert_eq!(task.snapshot(), TaskState::default());
     assert!(task.is_complete());
 }
+
+#[test]
+fn unchanged_process_launch_never_discharges_a_requested_check_or_a_later_edit() {
+    let d = TestDir::new();
+    let root = d.path();
+    let task = requested(check());
+    let launch = task.observe_command_inputs(root).unwrap();
+    task.invalidate_effects_at(Some(root));
+    assert!(task.retire_unchanged_command(launch));
+    assert!(task.needs_check(), "explicit check still needs a receipt");
+
+    let launch = task.observe_command_inputs(root).unwrap();
+    task.invalidate_effects_at(Some(root));
+    std::fs::write(root.join("source.txt"), "edit").unwrap();
+    assert!(!task.retire_unchanged_command(launch));
+    assert!(
+        task.observe_command_inputs(root).is_none(),
+        "earlier edit remains pending"
+    );
+
+    let task = TaskContext::private();
+    let launch = task.observe_command_inputs(root).unwrap();
+    task.invalidate_effects_at(Some(root));
+    task.invalidate_effects_at(Some(root));
+    assert!(
+        !task.retire_unchanged_command(launch),
+        "a second writer invalidates the comparison"
+    );
+}
