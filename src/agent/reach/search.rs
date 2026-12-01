@@ -278,6 +278,10 @@ async fn keenable(
         "query": query,
         "max_results": limit,
         "mode": "realtime",
+        "snippet_max_length": keenable_snippet_max_length(limit),
+        // Card results live at cards.keenable.ai and expire after a day; saved reports and
+        // conversations need the original source pages instead.
+        "disable_cards": true,
     });
     let headers = [("X-API-Key", key.to_string())];
     let f = http::post_json(c, KEENABLE_SEARCH_URL, &headers, &body).await?;
@@ -299,7 +303,57 @@ async fn keenable(
     }
     let v: serde_json::Value =
         serde_json::from_slice(&f.body).context("parsing Keenable JSON response")?;
-    Ok(parse_keenable_results(&v, limit))
+    let mut results = parse_keenable_results(&v, limit);
+    fit_snippets_to_budget(&mut results, KEENABLE_OUTPUT_BUDGET);
+    Ok(results)
+}
+
+/// Character budget for one rendered `web_search` result block. Matches the agent's default
+/// `max_tool_result_chars`, so the tool-result truncation never has to cut into a title or URL.
+const KEENABLE_OUTPUT_BUDGET: usize = 4096;
+/// `snippet_max_length` bounds accepted by the API (180..=10000, see
+/// https://docs.keenable.ai/guides/result-size).
+const KEENABLE_SNIPPET_MIN: usize = 180;
+const KEENABLE_SNIPPET_MAX: usize = 10_000;
+/// Rough room reserved per result for the number, title and URL lines when sizing the request.
+const KEENABLE_RESULT_OVERHEAD: usize = 300;
+
+/// Per-result snippet cap sent to Keenable: an even share of the output budget after the
+/// title/URL lines, clamped to what the API accepts.
+fn keenable_snippet_max_length(limit: usize) -> usize {
+    (KEENABLE_OUTPUT_BUDGET / limit.max(1))
+        .saturating_sub(KEENABLE_RESULT_OVERHEAD)
+        .clamp(KEENABLE_SNIPPET_MIN, KEENABLE_SNIPPET_MAX)
+}
+
+/// Shorten snippets (never titles or URLs) so `render_results` fits in `budget` characters.
+/// The API minimum of 180 characters per snippet can still overflow the budget at larger
+/// limits, so this trims client-side to an even share of whatever the title/URL lines leave.
+fn fit_snippets_to_budget(results: &mut [SearchResult], budget: usize) {
+    if results.is_empty() || render_results(results).chars().count() <= budget {
+        return;
+    }
+    let fixed: usize = results
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            format!("{}. {}\n   {}\n   \n", i + 1, r.title, r.url)
+                .chars()
+                .count()
+        })
+        .sum();
+    let share = budget.saturating_sub(fixed) / results.len();
+    for r in results.iter_mut() {
+        if r.snippet.chars().count() > share {
+            if share <= 1 {
+                r.snippet.clear();
+            } else {
+                let mut cut: String = r.snippet.chars().take(share - 1).collect();
+                cut.push('…');
+                r.snippet = cut;
+            }
+        }
+    }
 }
 
 /// Keenable `results[]` → [`SearchResult`]s; entries without a URL are dropped.
@@ -446,19 +500,31 @@ pub(crate) async fn check_keenable_key(key: &str) -> KeyCheck {
         Ok(f) => f,
         Err(e) => return KeyCheck::Unreachable(http::snippet(&e.to_string())),
     };
-    match f.status {
-        401 | 403 => KeyCheck::Rejected(format!("Keenable rejected the key (HTTP {})", f.status)),
+    classify_keenable_key_check(f.status, &f.body, &f.text())
+}
+
+/// Status + body → [`KeyCheck`] for a Keenable key check. A 2xx only counts as success when the
+/// body is JSON with a `results` array (an empty array is still a success); anything else on a
+/// 2xx is reported as unverified rather than telling the user the key works.
+fn classify_keenable_key_check(status: u16, body: &[u8], text: &str) -> KeyCheck {
+    match status {
+        401 | 403 => KeyCheck::Rejected(format!("Keenable rejected the key (HTTP {status})")),
         429 => KeyCheck::Rejected(
             "Keenable rate limit (HTTP 429) — the key is valid but is being throttled".into(),
         ),
         s if (200..300).contains(&s) => {
-            let n = serde_json::from_slice::<serde_json::Value>(&f.body)
+            match serde_json::from_slice::<serde_json::Value>(body)
                 .ok()
                 .and_then(|v| v["results"].as_array().map(|a| a.len()))
-                .unwrap_or(0);
-            KeyCheck::Ok(n)
+            {
+                Some(n) => KeyCheck::Ok(n),
+                None => KeyCheck::Unreachable(format!(
+                    "HTTP {s} but the response had no `results` array: {}",
+                    http::snippet(text)
+                )),
+            }
         }
-        s => KeyCheck::Unreachable(format!("HTTP {s}: {}", http::snippet(&f.text()))),
+        s => KeyCheck::Unreachable(format!("HTTP {s}: {}", http::snippet(text))),
     }
 }
 
@@ -790,6 +856,76 @@ mod tests {
         assert_eq!(parsed[0].snippet, "An async runtime");
         assert_eq!(parsed[1].title, "(untitled)");
         assert!(parse_keenable_results(&serde_json::json!({}), 5).is_empty());
+    }
+
+    #[test]
+    fn keenable_snippet_length_tracks_limit_and_api_bounds() {
+        assert_eq!(keenable_snippet_max_length(1), 3796);
+        assert_eq!(keenable_snippet_max_length(5), 519);
+        // Below the API minimum the request still sends 180; the client-side fit trims the rest.
+        assert_eq!(keenable_snippet_max_length(10), KEENABLE_SNIPPET_MIN);
+        assert_eq!(keenable_snippet_max_length(50), KEENABLE_SNIPPET_MIN);
+        assert_eq!(keenable_snippet_max_length(0), 3796);
+    }
+
+    #[test]
+    fn keenable_render_keeps_every_title_and_url() {
+        for n in [1usize, 5, 10, 20] {
+            let mut rs: Vec<SearchResult> = (0..n)
+                .map(|i| SearchResult {
+                    title: format!("Result title number {i} about async runtimes in Rust"),
+                    url: format!("https://example{i}.com/some/fairly/long/path/to/an/article-{i}"),
+                    snippet: "x".repeat(keenable_snippet_max_length(n)),
+                })
+                .collect();
+            fit_snippets_to_budget(&mut rs, KEENABLE_OUTPUT_BUDGET);
+            let out = render_results(&rs);
+            assert!(
+                out.chars().count() <= KEENABLE_OUTPUT_BUDGET,
+                "n={n}: rendered {} chars",
+                out.chars().count()
+            );
+            let kept = crate::agent::truncate_result(&out, KEENABLE_OUTPUT_BUDGET);
+            for r in &rs {
+                assert!(kept.contains(&r.title), "n={n}: lost title {}", r.title);
+                assert!(kept.contains(&r.url), "n={n}: lost url {}", r.url);
+            }
+        }
+    }
+
+    #[test]
+    fn keenable_fit_leaves_short_results_alone() {
+        let mut rs = vec![SearchResult {
+            title: "Tokio".into(),
+            url: "https://tokio.rs/".into(),
+            snippet: "An async runtime".into(),
+        }];
+        fit_snippets_to_budget(&mut rs, KEENABLE_OUTPUT_BUDGET);
+        assert_eq!(rs[0].snippet, "An async runtime");
+    }
+
+    #[test]
+    fn keenable_key_check_requires_results_array() {
+        let ok = |b: &str| classify_keenable_key_check(200, b.as_bytes(), b);
+        assert!(matches!(
+            ok(r#"{"results":[{"url":"https://a"}]}"#),
+            KeyCheck::Ok(1)
+        ));
+        assert!(matches!(ok(r#"{"results":[]}"#), KeyCheck::Ok(0)));
+        assert!(matches!(ok("not json"), KeyCheck::Unreachable(_)));
+        assert!(matches!(ok(r#"{"query":"x"}"#), KeyCheck::Unreachable(_)));
+        assert!(matches!(
+            ok(r#"{"results":"nope"}"#),
+            KeyCheck::Unreachable(_)
+        ));
+        assert!(matches!(
+            classify_keenable_key_check(401, b"", ""),
+            KeyCheck::Rejected(_)
+        ));
+        assert!(matches!(
+            classify_keenable_key_check(500, b"boom", "boom"),
+            KeyCheck::Unreachable(_)
+        ));
     }
 
     #[test]
