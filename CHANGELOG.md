@@ -7,6 +7,8 @@ development log lives in that monorepo's history.
 
 ## [Unreleased]
 
+## [0.7.10] — 2026-12-01
+
 ### Fixed
 
 - On Windows, a background job stays visible and stoppable after its launcher exits. Source searches can continue while a tracked child is running, and waiting for the job returns its final output. Core rechecks pending cleanup against the original process tree before releasing the workspace. Reading an owned job’s output or status no longer opens another mutation approval prompt. Cancelling a wait returns control without stopping the job.
