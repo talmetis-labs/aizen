@@ -12,7 +12,7 @@ development log lives in that monorepo's history.
 ### Changed
 
 - Aizen now looks up saved preferences and prior decisions on demand. Short questions can use the selected memory provider directly, and new configurations omit automatic context and recall injection. Existing explicit injection budgets retain their values.
-- Scoped memory search accepts topic words without requiring the model to supply provider-specific classifications.
+- Scoped memory search accepts topic words without requiring the model to supply provider-specific classifications. If search returns no hits, up to four topic titles in the same scope can help the model retry using the language of stored records.
 
 ## [0.7.8] — 2026-11-30
 
