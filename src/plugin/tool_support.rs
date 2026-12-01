@@ -361,7 +361,19 @@ pub(crate) fn execute(call: &FrozenCall) -> Result<String> {
             let list = runtime::request_blocking(call.context.clone(), api::Method::List, sample)?;
             let titles = topic_titles(&list, limit);
             if !titles.is_empty() {
-                result["topic_titles_for_rephrasing"] = json!(titles);
+                // Keep the exact title and scope together. A free-form translation can miss
+                // the same record a second time even after the model has recognized its topic.
+                let scope = call
+                    .params
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .unwrap_or("current");
+                let retries: Vec<_> = titles
+                    .iter()
+                    .map(|title| json!({"query":title,"scope":scope}))
+                    .collect();
+                result["next_step"] = json!("No search hit. If a title fits the question, call memory_search once with that retry_by_title entry exactly as provided, even if it is in another language. Answer from the retrieved record. If none fits, report that you have no matching fact.");
+                result["retry_by_title"] = json!(retries);
             }
         }
     }
