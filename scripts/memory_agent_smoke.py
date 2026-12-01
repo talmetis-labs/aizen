@@ -755,6 +755,7 @@ def main() -> int:
         status("eligible-status", enabled=False, selected=None, installed=1)
         agent("eligible-unselected")
         require(not (aizen / "memory-data").exists(), "enable silently executed/selected the provider")
+        run("opt-in-automatic-recall", "plugin", "configure", PROVIDER_ID, "--recall-inject-tokens", "300")
         run("select-example", "memory", "use", PROVIDER_ID, "--yes", "--allow-guarded")
         active = status("active-status", enabled=True, selected=PROVIDER_ID, installed=1)
         require(not (aizen / "memory-data").exists(), "selection alone initialized provider data")

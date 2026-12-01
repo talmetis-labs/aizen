@@ -299,6 +299,7 @@ def main() -> int:
         storage("inspect-mnemos-custom-storage", automatic=False)
         require(not data.exists() and not (aizen / "memory-data").exists(), "offline storage created a data root")
         run("eligible-mnemos", "plugin", "enable", "mnemos")
+        configure("opt-in-automatic-context", "--context-tokens", "1024", "--recall-inject-tokens", "300")
         run("select-mnemos", "memory", "use", "mnemos", "--yes", "--allow-guarded")
         require(not data.exists() and not (aizen / "memory-data").exists(), "selection executed provider")
         require(json.loads(run("custom-root-health", "--sandbox", "guarded", "memory", "health")["stdout"])["status"] == "ready",

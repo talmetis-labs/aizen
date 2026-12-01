@@ -118,7 +118,7 @@ def main():
                 and policy_on["memory_plugins"]["packages"]["example-memory"]["grant"] is None,
                 "policy-only writer granted execution or activated a provider")
         require(initial["effective_settings"] == {"enable_fuzzy":True,"days":30.0,"count":12,"mode":"local"}, "defaults mismatch")
-        require(initial["budgets"] == {"context_tokens":1024,"recall_tokens":1024,"recall_inject_tokens":300,"recall_limit":12,"max_records":100}, "host defaults mismatch")
+        require(initial["budgets"] == {"context_tokens":0,"recall_tokens":1024,"recall_inject_tokens":0,"recall_limit":12,"max_records":100}, "host defaults mismatch")
         storage("inspect-default-storage")
         storage("save-custom-storage", "--path", data, expected=data)
         storage("inspect-custom-storage", expected=data)

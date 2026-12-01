@@ -127,7 +127,9 @@ fn query_params(name: &str, args: &Value) -> Result<Value> {
     if searching {
         params["query"] = json!(required_text(args, "query", 16384, true)?);
         for key in ["category", "dimension"] {
-            if let Some(value) = optional_text(args, key, 256, false)? {
+            if let Some(value) =
+                optional_text(args, key, 256, false)?.filter(|s| !s.trim().is_empty())
+            {
                 params[key] = json!(value);
             }
         }
@@ -274,6 +276,61 @@ fn bind_previous(method: api::Method, params: &mut Value, previous: &api::Record
     Ok(())
 }
 
+const TITLE_SAMPLE_LIMIT: u64 = 4;
+
+fn title_sample_params(query: &Value, result: &Value, max_records: usize) -> Option<Value> {
+    if !result.get("items")?.as_array()?.is_empty()
+        || query.get("category").is_some()
+        || query.get("dimension").is_some()
+    {
+        return None;
+    }
+    let limit = query
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(TITLE_SAMPLE_LIMIT)
+        .min(TITLE_SAMPLE_LIMIT)
+        .min(max_records as u64);
+    if limit == 0 {
+        return None;
+    }
+    let mut params = json!({"limit": limit});
+    if let Some(scope) = query.get("scope") {
+        params["scope"] = scope.clone();
+    }
+    Some(params)
+}
+
+fn topic_titles(list: &Value, limit: usize) -> Vec<String> {
+    let mut titles = Vec::new();
+    for item in list["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(limit.min(TITLE_SAMPLE_LIMIT as usize))
+    {
+        if item.pointer("/record/archived").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let Some(name) = item
+            .pointer("/record/metadata/name")
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let title: String = name
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect();
+        if !title.is_empty() && !titles.contains(&title) {
+            titles.push(title);
+        }
+    }
+    titles
+}
+
 pub(crate) fn execute(call: &FrozenCall) -> Result<String> {
     let mut params = call.params.clone();
     if matches!(call.method, api::Method::Update | api::Method::Forget) {
@@ -285,7 +342,41 @@ pub(crate) fn execute(call: &FrozenCall) -> Result<String> {
         let previous: api::RecordResult = serde_json::from_value(previous)?;
         bind_previous(call.method, &mut params, &previous.record)?;
     }
-    let result = runtime::request_blocking(call.context.clone(), call.method, params)?;
+    let mut result = runtime::request_blocking(call.context.clone(), call.method, params)?;
+    // Sample titles only on a genuine miss, within the same grant, generation and scope.
+    // This gives the model vocabulary for one translated retry without injecting record bodies.
+    if matches!(call.method, api::Method::Search) {
+        if let Some(sample) =
+            title_sample_params(&call.params, &result, call.context.budgets.max_records)
+        {
+            if let Some(scope) = sample
+                .get("scope")
+                .and_then(Value::as_str)
+                .filter(|scope| *scope != "current")
+            {
+                result["searched_scope"] = json!(scope);
+                result["scope_note"] = json!("This empty result covers only the named storage scope. If the user did not explicitly restrict the storage scope, retry in current before concluding the fact is unknown. Preserve any explicit restriction.");
+            }
+            let limit = sample["limit"].as_u64().unwrap_or(0) as usize;
+            let list = runtime::request_blocking(call.context.clone(), api::Method::List, sample)?;
+            let titles = topic_titles(&list, limit);
+            if !titles.is_empty() {
+                // Keep the exact title and scope together. A free-form translation can miss
+                // the same record a second time even after the model has recognized its topic.
+                let scope = call
+                    .params
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .unwrap_or("current");
+                let retries: Vec<_> = titles
+                    .iter()
+                    .map(|title| json!({"query":title,"scope":scope}))
+                    .collect();
+                result["next_step"] = json!("No search hit. If a title fits the question, call memory_search once with that retry_by_title entry exactly as provided, even if it is in another language. Answer from the retrieved record. If none fits, report that you have no matching fact.");
+                result["retry_by_title"] = json!(retries);
+            }
+        }
+    }
     let json = serde_json::to_string(&result)?;
     let escaped = json
         .replace('&', "&amp;")
@@ -336,6 +427,27 @@ mod tests {
     }
 
     #[test]
+    fn empty_search_can_sample_only_bounded_titles_in_the_same_scope() {
+        let empty = json!({"items":[]});
+        let query = json!({"scope":"project","limit":50});
+        assert_eq!(
+            title_sample_params(&query, &empty, 100),
+            Some(json!({"scope":"project","limit":4}))
+        );
+        assert_eq!(
+            title_sample_params(&query, &empty, 2),
+            Some(json!({"scope":"project","limit":2}))
+        );
+        assert!(title_sample_params(&query, &empty, 0).is_none());
+        assert!(title_sample_params(&json!({"dimension":"stack"}), &empty, 10).is_none());
+        assert!(title_sample_params(&query, &json!({"items":[{}]}), 10).is_none());
+        let items = json!({"items":[{"record":{"content":"private body", "metadata":{"name":"Lịch riêng"}}},
+            {"record":{"content":"no title"}},{"record":{"metadata":{"name":"Lịch riêng"}}}]});
+        assert_eq!(topic_titles(&items, 4), vec!["Lịch riêng"]);
+        assert!(topic_titles(&items, 0).is_empty());
+    }
+
+    #[test]
     fn list_payload_matches_strict_provider_schema() {
         assert_eq!(
             params(
@@ -372,6 +484,13 @@ mod tests {
 
     #[test]
     fn search_payload_preserves_supported_filters_and_bounds() {
+        assert_eq!(
+            params(
+                "memory_search",
+                json!({"query":"calendar","category":"","dimension":"  "})
+            ),
+            json!({"query":"calendar"})
+        );
         assert_eq!(
             params(
                 "memory_search",

@@ -112,7 +112,9 @@ pub(crate) fn focused_tools(text: &str) -> Option<&'static [&'static str]> {
         return Some(&["search_files"]);
     }
     if request_language::is_short_question(&text) {
-        return Some(&[]);
+        // A short question can depend on an earlier decision in any language. Keep
+        // one scoped lookup visible when registered. The model decides whether to use it.
+        return Some(&["memory_search"]);
     }
     None
 }
@@ -287,7 +289,11 @@ mod tests {
             "HTTP कैश क्या है",
             "Cache ya HTTP ni nini?",
         ] {
-            assert_eq!(focused_tools(question), Some([].as_slice()), "{question}");
+            assert_eq!(
+                focused_tools(question),
+                Some(["memory_search"].as_slice()),
+                "{question}"
+            );
         }
         for read in [
             "Lee README.md y resúmelo.",
@@ -320,11 +326,30 @@ mod tests {
     }
 
     #[test]
+    fn an_implicit_personal_question_can_discover_its_answer_without_a_memory_keyword() {
+        for question in [
+            "Màu nhãn mặc định của lịch cá nhân tôi là gì?",
+            "What is my usual invoice currency?",
+            "¿Cuál es el color de mi calendario?",
+        ] {
+            // Some questions keep the full surface. A focused route must still allow recall.
+            if let Some(keep) = focused_tools(question) {
+                assert!(keep.contains(&"memory_search"), "{question}");
+            }
+        }
+        assert!(requests_text_only("No tools."));
+        assert!(requests_text_only("Xin chào"));
+    }
+
+    #[test]
     fn desktop_routing_uses_task_only_and_accepts_unaccented_vietnamese() {
         let greeting = format!("Chao Aizen{DESKTOP_WORKSPACE_NOTE}{DESKTOP_READ_ONLY_NOTE}");
         assert!(is_greeting(without_desktop_notes(&greeting)));
         let legacy = format!("HTTP cache la gi{DESKTOP_WORKSPACE_NOTE}{DESKTOP_READ_ONLY_NOTE}");
-        assert_eq!(focused_tools(&routing_text(&legacy)), Some([].as_slice()));
+        assert_eq!(
+            focused_tools(&routing_text(&legacy)),
+            Some(["memory_search"].as_slice())
+        );
         assert_eq!(
             without_preview_guidance(&legacy),
             format!("HTTP cache la gi{DESKTOP_READ_ONLY_NOTE}")
