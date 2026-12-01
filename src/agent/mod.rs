@@ -1457,6 +1457,7 @@ where
     // A full integration check can replace the effort tier's optional review on this exact tree.
     let mut verified_team_epoch = None;
     let mut last_closeout_offer = None;
+    let mut background_closeout_nudged = false;
     let mut team_needs_repair = false;
     let mut had_team_handoff = false;
     // CUMULATIVE edit flag — set once any successful edit lands; arms the one-shot self-review AND
@@ -1579,10 +1580,9 @@ where
             cfg.exec_ctx.recovery().defer_background_coverage();
             if !background_coverage_noted
                 && !cfg.quiet
-                && pending_process_inputs.is_none()
                 && (made_any_edits || plan_task.needs_check())
             {
-                emit_trace("→ A background job is still running. Project verification will wait; other tools can continue.");
+                emit_trace("→ A background job is deferring project verification. Stop temporary preview servers when their checks are done.");
                 background_coverage_noted = true;
             }
         }
@@ -2768,9 +2768,13 @@ where
             // Set when THIS round's verify ran and failed — self-review must not spend its
             // once-per-run oracle call reviewing code that is known-broken.
             plan_refresh.refresh(plan_boundary, &plan_task, messages)?;
-            if pending_process_inputs
-                .take()
-                .is_some_and(|launch| plan_task.retire_unchanged_command(launch))
+            if managed_background_active() {
+                process::close_turn_processes(&cfg.cancel).await;
+            }
+            if !managed_background_active()
+                && pending_process_inputs
+                    .take()
+                    .is_some_and(|launch| plan_task.retire_unchanged_command(launch))
             {
                 made_any_edits = false;
                 made_edits_in_phase = false;
@@ -2778,6 +2782,35 @@ where
             completion::revalidate_after_plan_refresh(&plan_task)?;
             let mut verify_failed_now = false;
             let verify_state = plan_task.verification_revision();
+            if cfg.enable_verify_gate
+                && !cfg.cancel.is_cancelled()
+                && managed_background_active()
+                && (made_any_edits || plan_task.needs_check())
+            {
+                let note = "A background process is still active, so automatic project verification is incomplete. Use process list to identify it. Stop only jobs started for this task that you no longer need, then finish. If a job must stay running, report the verification limit.";
+                if !background_closeout_nudged {
+                    background_closeout_nudged = true;
+                    messages.push(Message::assistant(turn.content.unwrap_or_default()));
+                    messages.push(Message::user(note));
+                    last_turn_was_text_only = true;
+                    iter += 1;
+                    continue;
+                }
+                let note = "Automatic project verification is incomplete because a background process is still running.";
+                let mut text = turn.content.unwrap_or_default();
+                if !text.trim().is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(note);
+                messages.push(Message::assistant(text.clone()));
+                return Ok(AgentOutcome {
+                    speech_final_verified: false,
+                    final_text: Some(text),
+                    iters: iter + 1,
+                    verification: design_verification(cfg, false, made_any_edits),
+                    stop: StopReason::Incomplete,
+                });
+            }
             // Offer a repair turn, but do not rerun the same failing check on identical inputs
             // merely because the model said it finished again.
             if let Some(check) = failed_check.take() {
@@ -2926,17 +2959,12 @@ where
                         if result.accepted() {
                             crate::ui::tui::verify_line(&result.command, "verify gate passed");
                         } else {
-                            let line = format!(
-                                "→ verify: {} FAILED (attempt {}/{})",
-                                result.command,
+                            let detail = format!(
+                                "FAILED (attempt {}/{})",
                                 verify_attempts + 1,
                                 cfg.max_verify_attempts,
                             );
-                            if crate::ui::tui::active() {
-                                crate::ui::tui::emit_line(&line);
-                            } else {
-                                emit_trace(&line);
-                            }
+                            crate::ui::tui::verify_line(&result.command, &detail);
                         }
                     }
                     // Compare against pre-edit baseline if available; otherwise use raw pass/fail.
@@ -3986,11 +4014,20 @@ where
         }
         let mut learned = false;
 
-        for (tc, (_, result)) in calls.iter().zip(&results) {
+        let process_scope = cfg.exec_ctx.resource_scope();
+        for ((tc, (_, result)), planned) in calls.iter().zip(&results).zip(&planned_calls) {
             learned |= if result_is_failure(registry, &tc.function.name, result) {
                 stall.note_failure(&tc.function.name, result)
             } else {
-                let novel = stall.note_success(result);
+                let poll = if tc.function.name == "process" {
+                    planned
+                        .as_ref()
+                        .ok()
+                        .and_then(|call| process::poll_evidence(&call.args, &process_scope))
+                } else {
+                    None
+                };
+                let novel = stall.note_success(poll.as_deref().unwrap_or(result));
                 if novel && !cfg.cancel.is_cancelled() {
                     if let Some(budget) = &cfg.adaptive_time {
                         budget.note_progress(
