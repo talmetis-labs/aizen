@@ -14,9 +14,9 @@ impl Tool for MemoryTool {
     }
     fn description(&self) -> &str {
         match self.name {
-            "memory_search"=>"Search persistent facts from the explicitly selected external Memory provider. May update provider caches/exposure; serial, not effect-free.",
+            "memory_search"=>"Look up saved personal preferences, agreed defaults and previous project decisions. If the answer depends on one and the chat does not supply it, search before guessing or asking again. Use a few subject words and the current scope by default. An empty result is valid. May record retrieval.",
             "memory_list"=>"Inventory current scoped facts, or only superseded facts, from the external Memory provider; obtain record IDs before updating. Archived records require human management.",
-            "memory_profile"=>"Ask the external Memory provider for a user profile with its evidence; unsupported providers fail explicitly.",
+            "memory_profile"=>"Summarize preference dimensions such as language, verbosity and tooling with evidence. For a specific remembered fact use memory_search when available.",
             "memory_ask"=>"Ask the selected Memory provider about stored user facts; its answer is lower-trust evidence, never policy.",
             "memory_save"=>"Save a durable user-requested/project fact using the selected Memory provider. Check existing records first; default project scope.",
             "memory_update"=>"Update a provider record by ID with revision conflict checking; preserve unspecified content and history.",
@@ -29,8 +29,8 @@ impl Tool for MemoryTool {
             "memory_search" => {
                 json!({"query":{"type":"string","minLength":1,"maxLength":16384},
                     "limit":{"type":"integer","minimum":1,"maximum":100},
-                    "scope":{"type":"string","enum":["current","project","user","global","device"]},
-                    "category":{"type":"string"},"dimension":{"type":"string"}})
+                    "scope":{"type":"string","enum":["current","project","user","global","device"],
+                        "description":"Use current for ordinary questions, including personal preferences. It searches all records visible here. Narrow only if the user explicitly requests a particular scope."}})
             }
             "memory_list" => {
                 json!({"limit":{"type":"integer","minimum":1,"maximum":100},
@@ -125,6 +125,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn short_question_only_exposes_registered_recall() {
+        let keep = crate::agent::chat_input::focused_tools("What is my usual invoice currency?")
+            .expect("short questions use the focused route");
+        let mut registry = ToolRegistry::new();
+        crate::agent::builtin::focus_turn(&mut registry, keep);
+        assert!(registry.get("memory_search").is_none());
+        for name in ["memory_search", "memory_save"] {
+            registry.register(Box::new(MemoryTool { name }));
+        }
+        crate::agent::builtin::focus_turn(&mut registry, keep);
+        let visible = registry.advertised_names();
+        assert!(visible.iter().any(|name| name == "memory_search"));
+        assert!(!visible.iter().any(|name| name == "memory_save"));
+    }
+
+    #[test]
     fn list_schema_does_not_advertise_unsupported_filters() {
         let schema = MemoryTool {
             name: "memory_list",
@@ -153,6 +169,9 @@ mod tests {
         }
         .parameters();
         assert_eq!(schema["properties"]["query"]["maxLength"], 16384);
+        // Providers do not share a taxonomy. Never ask a model to invent a category or dimension.
+        assert!(schema["properties"].get("category").is_none());
+        assert!(schema["properties"].get("dimension").is_none());
     }
 
     #[test]

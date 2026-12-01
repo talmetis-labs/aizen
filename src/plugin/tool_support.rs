@@ -127,7 +127,9 @@ fn query_params(name: &str, args: &Value) -> Result<Value> {
     if searching {
         params["query"] = json!(required_text(args, "query", 16384, true)?);
         for key in ["category", "dimension"] {
-            if let Some(value) = optional_text(args, key, 256, false)? {
+            if let Some(value) =
+                optional_text(args, key, 256, false)?.filter(|s| !s.trim().is_empty())
+            {
                 params[key] = json!(value);
             }
         }
@@ -372,6 +374,13 @@ mod tests {
 
     #[test]
     fn search_payload_preserves_supported_filters_and_bounds() {
+        assert_eq!(
+            params(
+                "memory_search",
+                json!({"query":"calendar","category":"","dimension":"  "})
+            ),
+            json!({"query":"calendar"})
+        );
         assert_eq!(
             params(
                 "memory_search",

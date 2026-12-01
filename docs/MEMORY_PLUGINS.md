@@ -392,13 +392,16 @@ administrator authority can be configured. Labels/help are untrusted terminal te
 
 | Per-provider host setting | Default | Hard cap | Meaning |
 |---|---:|---:|---|
-| `context_tokens` | 1024 | 4096 | Standing response and rendered context allowance |
+| `context_tokens` | 0 | 4096 | Standing response and rendered context allowance |
 | `recall_tokens` | 1024 | 4096 | Provider recall response allowance |
-| `recall_inject_tokens` | 300 | 4096 | Actual recall chat injection, also bounded by `recall_tokens` |
+| `recall_inject_tokens` | 0 | 4096 | Actual recall chat injection, also bounded by `recall_tokens` |
 | `recall_limit` | 12 | 100 | Automatic recall result request, also bounded by `max_records` |
 | `max_records` | 100 | 100 | Maximum context/record-list response count |
 
-Zero suppresses the corresponding automatic context/recall operation without deleting records.
+By default, the model can call `memory_search` when a response depends on a saved fact.
+Setting positive injection budgets opts the provider into automatic retrieval. Existing explicitly
+configured budgets keep their values. To switch an existing setup to on-demand recall, run
+`aizen plugin configure mnemos --context-tokens 0 --recall-inject-tokens 0`.
 Response limits are host-validated; providers must return complete items within the supplied envelope.
 Host wrappers consume injection allowance too, so actual included records may be fewer. Overall chat
 context policy still applies. Budget settings do not grant any capability or permission.
@@ -506,8 +509,8 @@ Core, environment, Soul, Persona and Persona Self-memory retain their existing o
 Validated optional Memory follows identity, before Skills. Core owns wrappers and token budgets;
 provider strings cannot close wrappers, inject system roles or register tools. Context is lower-trust.
 
-Async boundary preparation obtains standing context once. Synchronous prompt builders consume adopted
-snapshots only. Recall runs once per logical fresh user turn, not every model/tool continuation.
+With automatic injection enabled, boundary preparation obtains standing context once and retrieves
+related records once per fresh user turn. Synchronous prompt builders consume adopted snapshots.
 Snapshots/handles/events are keyed by provider generation and session/turn. Switching or disabling
 invalidates them before the next model request. Saved transcripts remain intact; only known injected
 scaffolding is removed from the in-memory outbound prompt. User-authored text is preserved.

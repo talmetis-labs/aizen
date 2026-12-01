@@ -232,11 +232,19 @@ fn manifest_schema_is_optional_strict_and_duplicate_free() {
 }
 
 #[test]
-fn budgets_preserve_effective_defaults_and_bound_injection_and_count() {
+fn recall_is_on_demand_by_default_and_explicit_injection_remains_bounded() {
     let defaults: ProviderBudgets = serde_json::from_value(json!({})).unwrap();
-    assert_eq!(defaults.context_tokens, 1024);
+    assert_eq!(defaults.context_tokens, 0);
     assert_eq!(defaults.recall_tokens, 1024);
-    assert_eq!(defaults.recall_injection(), 300);
+    assert_eq!(defaults.recall_injection(), 0);
+    let saved: ProviderBudgets = serde_json::from_value(json!({
+        "context_tokens": 1024, "recall_inject_tokens": 300
+    }))
+    .unwrap();
+    assert_eq!(
+        (saved.context_tokens, saved.recall_injection()),
+        (1024, 300)
+    );
     assert_eq!(defaults.recall_count(), 12);
     let mut budgets = ProviderBudgets {
         recall_tokens: 80,

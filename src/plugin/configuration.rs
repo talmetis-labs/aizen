@@ -336,9 +336,10 @@ pub struct ProviderBudgets {
 impl Default for ProviderBudgets {
     fn default() -> Self {
         Self {
-            context_tokens: 1024,
+            // Leave automatic injection opt-in. Explicit scoped searches keep their response budget.
+            context_tokens: 0,
             recall_tokens: 1024,
-            recall_inject_tokens: 300,
+            recall_inject_tokens: 0,
             recall_limit: 12,
             max_records: 100,
         }

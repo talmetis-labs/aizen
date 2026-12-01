@@ -7,6 +7,13 @@ development log lives in that monorepo's history.
 
 ## [Unreleased]
 
+## [0.7.9] — 2026-12-01
+
+### Changed
+
+- Aizen now looks up saved preferences and prior decisions on demand. Short questions can use the selected memory provider directly, and new configurations omit automatic context and recall injection. Existing explicit injection budgets retain their values.
+- Scoped memory search accepts topic words without requiring the model to supply provider-specific classifications.
+
 ## [0.7.8] — 2026-11-30
 
 ### Fixed

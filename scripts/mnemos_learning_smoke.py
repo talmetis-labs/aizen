@@ -271,6 +271,7 @@ def main() -> int:
         require(len(archives) == 1, "expected one package")
         run("install", "plugin", "install", archives[0])
         run("eligible", "plugin", "enable", "mnemos")
+        run("opt-in-learning-evidence", "plugin", "configure", "mnemos", "--recall-inject-tokens", "300")
         run("select-no-learning", "memory", "use", "mnemos", "--yes", "--allow-guarded")
         require(not data.exists(), "selection executed provider")
         agent("no-consent", USER, True)
