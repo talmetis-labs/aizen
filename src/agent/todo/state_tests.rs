@@ -88,7 +88,9 @@ fn ordinary_turn_can_report_tests_from_a_saved_checklist() -> Result<()> {
 
 #[test]
 fn ordinary_resume_reports_a_saved_observation_after_unrelated_edits() -> Result<()> {
-    let saved = requested(Requirement::Observe { target: "src/main.js".into() });
+    let saved = requested(Requirement::Observe {
+        target: "src/main.js".into(),
+    });
     let task = TaskContext::private();
     task.configure_automatic_checks(false);
     task.restore(saved.snapshot())?;

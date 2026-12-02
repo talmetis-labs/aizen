@@ -952,7 +952,12 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
         // A terminal task already exists in the saved transcript. Replaying its evidence
         // into a fresh ordinary turn would publish the old card and dirty it during restore.
         saved_task.validate()?;
-        if saved_task.active || agent::todo::current_context().control().snapshot().is_planning() {
+        if saved_task.active
+            || agent::todo::current_context()
+                .control()
+                .snapshot()
+                .is_planning()
+        {
             agent::todo::restore(saved_task)?;
         }
         if let Some(state) = saved_design {

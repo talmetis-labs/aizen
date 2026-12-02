@@ -217,12 +217,23 @@ pub(crate) fn enable_host_preview_diagnostics() {
 
 /// A local Desktop receipt for a successful normal-mode image read.
 pub(crate) fn viewed_images(images: &[crate::core::tool_media::ToolImage]) {
-    if images.is_empty() || !streaming() || who_here().is_some()
-        || crate::agent::computer::bound() || std::env::var("AIZEN_DESKTOP_IMAGE_GALLERY").as_deref() != Ok("1")
-        || !lock().host_preview_diagnostics { return; }
+    if images.is_empty()
+        || !streaming()
+        || who_here().is_some()
+        || crate::agent::computer::bound()
+        || std::env::var("AIZEN_DESKTOP_IMAGE_GALLERY").as_deref() != Ok("1")
+        || !lock().host_preview_diagnostics
+    {
+        return;
+    }
     for image in images.iter().filter(|image| image.is_available()) {
         if let Ok(jpeg) = viewed_thumbnail(image) {
-            emit_locked(&mut lock(), "system", json!({"subtype":"viewed_image","version":1,"jpeg":jpeg}), false);
+            emit_locked(
+                &mut lock(),
+                "system",
+                json!({"subtype":"viewed_image","version":1,"jpeg":jpeg}),
+                false,
+            );
         }
     }
 }
@@ -238,12 +249,18 @@ fn viewed_thumbnail(image: &crate::core::tool_media::ToolImage) -> anyhow::Resul
     let decoder = reader.into_decoder()?;
     let (width, height) = decoder.dimensions();
     let size = tool_media::rgba_size(width, height)?;
-    let _lease = crate::llm::image_send::try_image_memory_lease(size + bytes.len() + 2 * 1024 * 1024)
-        .ok_or_else(|| anyhow::anyhow!("thumbnail memory unavailable"))?;
+    let _lease =
+        crate::llm::image_send::try_image_memory_lease(size + bytes.len() + 2 * 1024 * 1024)
+            .ok_or_else(|| anyhow::anyhow!("thumbnail memory unavailable"))?;
     let decoded = image::DynamicImage::from_decoder(decoder)?;
-    let thumb = if width > 640 || height > 480 { decoded.thumbnail(640,480) } else { decoded };
+    let thumb = if width > 640 || height > 480 {
+        decoded.thumbnail(640, 480)
+    } else {
+        decoded
+    };
     let mut jpeg = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 75).encode_image(&thumb.to_rgb8())?;
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 75)
+        .encode_image(&thumb.to_rgb8())?;
     anyhow::ensure!(jpeg.len() <= 256 * 1024, "thumbnail too large");
     Ok(tool_media::base64_encode(&jpeg))
 }
@@ -252,8 +269,12 @@ const PREVIEW_RETENTION_BLOCKER: &str = "process_lifetime_owns_exclusion";
 const PREVIEW_PROCESS_CAP: usize = 16;
 
 pub(crate) fn desktop_open_local(url: &url::Url) -> anyhow::Result<bool> {
-    if !streaming() || std::env::var("AIZEN_DESKTOP_LOCAL_OPEN").as_deref() != Ok("1")
-        || !matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]" | "0.0.0.0" | "[::]"))
+    if !streaming()
+        || std::env::var("AIZEN_DESKTOP_LOCAL_OPEN").as_deref() != Ok("1")
+        || !matches!(
+            url.host_str(),
+            Some("localhost" | "127.0.0.1" | "[::1]" | "0.0.0.0" | "[::]")
+        )
     {
         return Ok(false);
     }
@@ -261,8 +282,16 @@ pub(crate) fn desktop_open_local(url: &url::Url) -> anyhow::Result<bool> {
     if !run.host_preview_diagnostics {
         return Ok(false);
     }
-    anyhow::ensure!(who_here().is_none(), "only the foreground agent may open a Desktop preview");
-    emit_locked(&mut run, "system", json!({"subtype":"desktop_open_local","url":url.as_str()}), false);
+    anyhow::ensure!(
+        who_here().is_none(),
+        "only the foreground agent may open a Desktop preview"
+    );
+    emit_locked(
+        &mut run,
+        "system",
+        json!({"subtype":"desktop_open_local","url":url.as_str()}),
+        false,
+    );
     Ok(true)
 }
 
@@ -581,7 +610,10 @@ pub(crate) fn computer_call(action: &str, args: &Value) -> anyhow::Result<String
     Ok(computer_observation(action, args)?.text)
 }
 
-pub(crate) fn computer_observation(action: &str, args: &Value) -> anyhow::Result<crate::agent::tools::ToolObservation> {
+pub(crate) fn computer_observation(
+    action: &str,
+    args: &Value,
+) -> anyhow::Result<crate::agent::tools::ToolObservation> {
     anyhow::ensure!(
         streaming() && who_here().is_none(),
         "no foreground computer grant"
@@ -634,7 +666,11 @@ pub(crate) fn computer_observation(action: &str, args: &Value) -> anyhow::Result
         if let Some(jpeg) = response["jpeg"].as_str() {
             anyhow::ensure!(jpeg.len() <= 384 * 1024, "Preview exceeds image limit");
             use crate::core::tool_media::{ImageProvenance, ToolImage};
-            observation.images.push(ToolImage::from_base64(jpeg, "image/jpeg", ImageProvenance::new("computer_observe", None))?);
+            observation.images.push(ToolImage::from_base64(
+                jpeg,
+                "image/jpeg",
+                ImageProvenance::new("computer_observe", None),
+            )?);
         }
     }
     Ok(observation)

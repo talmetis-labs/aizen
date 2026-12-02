@@ -24,7 +24,7 @@
 
 use crate::agent::builtin::confine;
 use crate::agent::tools::{Tool, WorkspaceEffect};
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use once_cell::sync::Lazy;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -2063,16 +2063,14 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 use crate::core::workspace_txn::WorkspaceWriterLease;
-                assert!(
-                    WorkspaceWriterLease::acquire_scoped(
-                        &fixture.root,
-                        Duration::ZERO,
-                        None,
-                        "foreign writer",
-                        "unrelated-session",
-                    )
-                    .is_err()
-                );
+                assert!(WorkspaceWriterLease::acquire_scoped(
+                    &fixture.root,
+                    Duration::ZERO,
+                    None,
+                    "foreign writer",
+                    "unrelated-session",
+                )
+                .is_err());
                 WorkspaceWriterLease::acquire_scoped(
                     &fixture.root,
                     Duration::ZERO,
@@ -2269,10 +2267,9 @@ mod tests {
     fn unknown_id_errors() {
         let _s = serial();
         let t = Process::new(_s.root.clone());
-        assert!(
-            t.execute(&serde_json::json!({"action":"log","id":"proc_999999"}))
-                .is_err()
-        );
+        assert!(t
+            .execute(&serde_json::json!({"action":"log","id":"proc_999999"}))
+            .is_err());
         assert!(t.execute(&serde_json::json!({"action":"status"})).is_err()); // missing id
         assert!(t.execute(&serde_json::json!({"action":"bogus"})).is_err());
     }
@@ -2356,11 +2353,10 @@ mod tests {
             assert!(waited.unwrap_err().to_string().contains("cancelled"));
             assert!(began.elapsed() < Duration::from_secs(5));
         });
-        assert!(
-            tool.execute(&serde_json::json!({"action":"status","id":id}))
-                .unwrap()
-                .contains("running")
-        );
+        assert!(tool
+            .execute(&serde_json::json!({"action":"status","id":id}))
+            .unwrap()
+            .contains("running"));
         tool.execute(&serde_json::json!({"action":"kill","id":id}))
             .unwrap();
         forget(id);
@@ -2430,7 +2426,7 @@ mod tests {
 
     #[test]
     fn completion_wait_respects_the_owning_turn_deadline_without_stopping_the_job() {
-        use crate::core::exec_ctx::{ExecutionContext, with_current};
+        use crate::core::exec_ctx::{with_current, ExecutionContext};
         let fixture = serial();
         let tool = Process::new(fixture.root.clone());
         let command = if cfg!(windows) {
@@ -2551,10 +2547,9 @@ mod tests {
         scoped("iso-owner", || {
             let listed = t.execute(&serde_json::json!({"action":"list"})).unwrap();
             assert!(listed.contains(&id), "owner lost its handle: {listed}");
-            assert!(
-                t.execute(&serde_json::json!({"action":"log","id":id}))
-                    .is_ok()
-            );
+            assert!(t
+                .execute(&serde_json::json!({"action":"log","id":id}))
+                .is_ok());
         });
         forget(&id);
     }

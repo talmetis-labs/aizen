@@ -392,23 +392,45 @@ impl ProposedRequirement {
         match (self.kind, target, command, root) {
             (RequirementKind::Unspecified, None, None, None) => Ok(Requirement::Unspecified),
             (RequirementKind::Report, None, None, None) => Ok(Requirement::Report),
-            (RequirementKind::Observe, Some(target), None, None) => Ok(Requirement::Observe { target }),
+            (RequirementKind::Observe, Some(target), None, None) => {
+                Ok(Requirement::Observe { target })
+            }
             (RequirementKind::Check, None, Some(command), Some(root)) => {
                 let workspace = crate::core::exec_ctx::current()
                     .and_then(|ctx| ctx.placement().map(|p| p.workspace_root().to_path_buf()));
                 let root = match workspace {
-                    Some(workspace) if root.trim() == "." || same_check_root(&root, &workspace.to_string_lossy()) =>
-                        workspace.to_string_lossy().into_owned(),
-                    None if root.trim() == "." => anyhow::bail!("check root '.' needs a bound workspace"),
+                    Some(workspace)
+                        if root.trim() == "."
+                            || same_check_root(&root, &workspace.to_string_lossy()) =>
+                    {
+                        workspace.to_string_lossy().into_owned()
+                    }
+                    None if root.trim() == "." => {
+                        anyhow::bail!("check root '.' needs a bound workspace")
+                    }
                     _ => root,
                 };
-                Ok(Requirement::Check { command, root, source_identity: None })
+                Ok(Requirement::Check {
+                    command,
+                    root,
+                    source_identity: None,
+                })
             }
-            (RequirementKind::Observe, None, _, _) => anyhow::bail!("observe needs an exact file path in target"),
-            (RequirementKind::Observe, Some(_), _, _) => anyhow::bail!("observe accepts only target; omit command and root"),
-            (RequirementKind::Check, _, _, _) => anyhow::bail!("check needs command and root; omit target"),
-            (RequirementKind::Report, _, _, _) => anyhow::bail!("report needs only kind; omit target, command, and root"),
-            (RequirementKind::Unspecified, _, _, _) => anyhow::bail!("unspecified needs only kind; omit target, command, and root"),
+            (RequirementKind::Observe, None, _, _) => {
+                anyhow::bail!("observe needs an exact file path in target")
+            }
+            (RequirementKind::Observe, Some(_), _, _) => {
+                anyhow::bail!("observe accepts only target; omit command and root")
+            }
+            (RequirementKind::Check, _, _, _) => {
+                anyhow::bail!("check needs command and root; omit target")
+            }
+            (RequirementKind::Report, _, _, _) => {
+                anyhow::bail!("report needs only kind; omit target, command, and root")
+            }
+            (RequirementKind::Unspecified, _, _, _) => {
+                anyhow::bail!("unspecified needs only kind; omit target, command, and root")
+            }
         }
     }
 }
@@ -485,7 +507,8 @@ fn parse_todos(args: &serde_json::Value, automatic_checks: bool) -> Result<TodoP
         if !automatic_checks {
             requirements.push((key, Requirement::Report));
         } else if let Some(requirement) = input.requirement {
-            let requirement = requirement.into_runtime()
+            let requirement = requirement
+                .into_runtime()
                 .map_err(|error| anyhow::anyhow!("todo item {}: {error}", index + 1))?;
             requirements.push((key, requirement));
         }
@@ -704,7 +727,10 @@ mod tests {
         }
         args["todos"][0]["requirement"] = json!({"kind":"observe","root":"."});
         let error = parse_todos(&args, true).err().unwrap();
-        assert_eq!(error.to_string(), "todo item 1: observe needs an exact file path in target");
+        assert_eq!(
+            error.to_string(),
+            "todo item 1: observe needs an exact file path in target"
+        );
     }
 
     #[test]
@@ -722,7 +748,9 @@ mod tests {
         context.invalidate_effects();
         context.record_report().unwrap();
         assert!(context.is_complete());
-        assert!(rows.iter().all(|row| context.completion_basis(&row.id) == CompletionBasis::Reported));
+        assert!(rows
+            .iter()
+            .all(|row| context.completion_basis(&row.id) == CompletionBasis::Reported));
         args["todos"][0]["requirement"]["receipt"] = json!("forged");
         assert!(parse_todos(&args, false).is_err());
     }
