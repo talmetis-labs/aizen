@@ -4,7 +4,7 @@ use anyhow::{ensure, Result};
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[path = "plan.rs"]
@@ -809,6 +809,25 @@ impl TaskState {
             })
             || self.obligations.iter().any(|o| !o.resolved || o.abandoned)
     }
+    fn retire_automatic_checks(&mut self) -> bool {
+        let count = self.obligations.len();
+        self.obligations.retain(|item| !item.item_id.is_empty());
+        let mut changed = self.obligations.len() != count || !self.checks.is_empty();
+        self.checks.clear();
+        for item in &mut self.requirements {
+            if !matches!(item.requirement, Requirement::Report) {
+                // Preserve the item and its completion request. Its outcome belongs in the
+                // agent's report, without inheriting observation or test gates from old turns.
+                item.requirement = Requirement::Report;
+                changed = true;
+            }
+        }
+        if changed {
+            self.resolve();
+            self.revise();
+        }
+        changed
+    }
     fn ensure_id(&mut self) {
         if self.id.is_empty() {
             static SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -1027,6 +1046,7 @@ pub struct TaskContext {
     saved: Arc<Mutex<TaskState>>,
     owner: Arc<()>,
     generation: Arc<AtomicU64>,
+    automatic_checks: Arc<AtomicBool>,
     /// Conversation policy outlives checklist replacement, reset and completion.
     control: crate::core::session_control::ControlContext,
     /// In-process clarify handoff only; never part of TaskState or completion/permission evidence.
@@ -1048,6 +1068,7 @@ impl Default for TaskContext {
             saved: Arc::new(Mutex::new(TaskState::default())),
             owner: Arc::new(()),
             generation: Arc::new(AtomicU64::new(0)),
+            automatic_checks: Arc::new(AtomicBool::new(true)),
             control: crate::core::session_control::ControlContext::default(),
             workflow_continuation: Arc::new(Mutex::new(None)),
             visible: true,
@@ -1055,6 +1076,20 @@ impl Default for TaskContext {
     }
 }
 impl TaskContext {
+    pub(crate) fn automatic_checks(&self) -> bool {
+        self.automatic_checks.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn configure_automatic_checks(&self, enabled: bool) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.automatic_checks.store(enabled, Ordering::Relaxed);
+        let changed = !enabled && state.retire_automatic_checks();
+        drop(state);
+        if changed {
+            self.publish();
+        }
+    }
+
     pub(crate) fn control(&self) -> crate::core::session_control::ControlContext {
         self.control.clone()
     }
@@ -1130,6 +1165,9 @@ impl TaskContext {
         state.validate()?;
         {
             let mut current = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.automatic_checks() {
+                state.retire_automatic_checks();
+            }
             self.generation.fetch_add(1, Ordering::Relaxed);
             *current = state;
             if from_disk {
@@ -1593,6 +1631,9 @@ impl TaskContext {
     }
 
     pub(crate) fn observe_command_inputs(&self, root: &Path) -> Option<CommandInputObservation> {
+        if !self.automatic_checks() {
+            return None;
+        }
         let (generation, expected_epoch) = {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !state.obligations.is_empty() || state.effect_overflow {
@@ -1651,6 +1692,12 @@ impl TaskContext {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.ensure_id();
         state.bump_epoch();
+        if !self.automatic_checks() {
+            state.revise();
+            drop(state);
+            self.publish();
+            return;
+        }
         let epoch = state.effect_epoch;
         if let Some(existing) = state
             .obligations

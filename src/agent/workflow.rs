@@ -3030,9 +3030,10 @@ async fn run_one_task_owned(
         workspace_root: Some(root.to_path_buf()),
         quiet: true,
         delegated_call_cap: Some(crate::agent::task_tool::subagent_call_timeout()),
-        // A writer runs alone in its wave (see `schedule`), so its verify gate never contends
-        // with siblings for the build lock; a read-only child has nothing to verify.
-        enable_verify_gate: is_writer && !native_scoped,
+        enable_verify_gate: is_writer
+            && parent_ctx
+                .task()
+                .is_some_and(|task| task.automatic_checks()),
         // One soft extension reaches the child's total cap (`contract.max_steps`: the spec's
         // `max_steps`, else the role's own default); no second continuation layer. Same
         // start-narrow-then-extend split the `task` tool uses.

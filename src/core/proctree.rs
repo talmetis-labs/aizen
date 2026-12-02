@@ -59,16 +59,59 @@ impl ChildExitWait {
             use windows_sys::Win32::{
                 Foundation::WAIT_FAILED, System::Threading::WaitForSingleObject,
             };
-            // Round a sub-millisecond remainder up so it does not turn into a busy poll.
-            let ms = max_wait.as_nanos().div_ceil(1_000_000);
-            let ms = ms.min(u128::from(u32::MAX - 1)) as u32;
             // SAFETY: the duplicate handle is owned for the duration of the wait.
-            if unsafe { WaitForSingleObject(handle.as_raw_handle(), ms) } != WAIT_FAILED {
+            if unsafe { WaitForSingleObject(handle.as_raw_handle(), wait_millis(max_wait)) }
+                != WAIT_FAILED
+            {
                 return;
             }
         }
         std::thread::sleep(fallback.min(max_wait));
     }
+
+    pub(crate) fn wait_cancellable(
+        &self,
+        max_wait: Duration,
+        fallback: Duration,
+        cancel: Option<&super::cancel::TurnCancel>,
+    ) {
+        if max_wait.is_zero() || cancel.is_some_and(|token| token.is_cancelled()) {
+            return;
+        }
+        #[cfg(windows)]
+        if let (Some(child), Some(cancel)) = (self.handle.as_ref(), cancel) {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::{
+                Foundation::WAIT_FAILED, System::Threading::WaitForMultipleObjects,
+            };
+            if let Some(event) = cancel.windows_event() {
+                let handles = [child.as_raw_handle(), event.as_raw_handle()];
+                // SAFETY: both handles are borrowed from live owners for the duration of the wait.
+                if unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, wait_millis(max_wait)) }
+                    != WAIT_FAILED
+                {
+                    return;
+                }
+            }
+        }
+        self.wait(
+            if cancel.is_some() {
+                max_wait.min(fallback)
+            } else {
+                max_wait
+            },
+            fallback,
+        );
+    }
+}
+
+#[cfg(windows)]
+fn wait_millis(duration: Duration) -> u32 {
+    // Round up to avoid a busy poll and reserve INFINITE for explicit indefinite waits.
+    duration
+        .as_nanos()
+        .div_ceil(1_000_000)
+        .min(u128::from(u32::MAX - 1)) as u32
 }
 
 /// `CREATE_NO_WINDOW` (winbase.h): a spawned console child (git.exe, cmd.exe, a build tool) gets no
@@ -1531,6 +1574,43 @@ mod tests {
 
     include!("proctree_input_tests.rs");
     include!("proctree_deadline_tests.rs");
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_child_wait_wakes_on_cancel_before_poll_deadline() {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/D", "/C", "set /p answer="])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().unwrap();
+        let exit = ChildExitWait::new(&child);
+        let owner = crate::core::cancel::TurnCancel::new();
+        let cancel = owner.child();
+        // Initialize before cancellation so the test covers the event waking an active waiter.
+        assert!(cancel.windows_event().is_some());
+        let started = Instant::now();
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                owner.cancel();
+            });
+            exit.wait_cancellable(
+                Duration::from_secs(5),
+                Duration::from_secs(4),
+                Some(&cancel),
+            );
+        });
+        let elapsed = started.elapsed();
+        let active = child.try_wait().unwrap().is_none();
+        let _ = child.kill();
+        child.wait().unwrap();
+        assert!(
+            active,
+            "the cancel event woke the wait while the child was alive"
+        );
+        assert!(elapsed < Duration::from_secs(2), "wait lasted {elapsed:?}");
+    }
 
     struct StartupFailureInjection {
         previous_failure: Option<usize>,

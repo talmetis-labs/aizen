@@ -1770,9 +1770,15 @@ pub(crate) struct AgentArgs {
     /// Bind Computer Use to the single surface granted by the host over this run's stdio.
     #[arg(long, value_parser = ["browser", "pc"])]
     pub(crate) desktop_computer: Option<String>,
+    /// Grant only the private VM display and input, without registering host tools.
+    #[arg(long, requires = "desktop_computer")]
+    pub(crate) desktop_computer_isolated: bool,
     /// Use the selected-surface protocol with filtered browser reads and refreshed action results.
     #[arg(long, requires = "desktop_computer")]
     pub(crate) desktop_computer_v2: bool,
+    /// Include images of the selected surface in model observations.
+    #[arg(long, requires = "desktop_computer")]
+    pub(crate) desktop_computer_vision: bool,
     /// The selected surface grant only permits observations.
     #[arg(long, requires = "desktop_computer")]
     pub(crate) desktop_computer_read_only: bool,

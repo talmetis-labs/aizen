@@ -274,7 +274,7 @@ impl TaskContext {
     pub(crate) fn replace_with_plan(
         &self,
         items: Vec<Todo>,
-        requirements: Vec<(String, Requirement)>,
+        mut requirements: Vec<(String, Requirement)>,
         attachment: Option<PlanAttachment>,
         phases: Vec<(String, String)>,
     ) -> Result<Vec<Todo>> {
@@ -288,6 +288,11 @@ impl TaskContext {
         );
         let mut base = state.clone();
         base.apply_plan(attachment)?;
+        if !self.automatic_checks() {
+            for (_, requirement) in &mut requirements {
+                *requirement = Requirement::Report;
+            }
+        }
         let mut next = base.replace(items, requirements)?;
         next.apply_phase_proposals(phases)?;
         let rows = next.items.clone();

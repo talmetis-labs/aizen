@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::core::repo_lock::{LockMode, RepoTxnLock};
+use crate::core::repo_lock::{LockBusy, LockMode, RepoTxnLock};
 
 const LOCK_PROTOCOL: u32 = 1;
 
@@ -1035,8 +1035,8 @@ impl PhysicalEffectLease {
 ///   *every* child for the whole session, so parallel agents silently edited nothing.
 /// - An **MCP server** has arbitrary effects and may write anywhere, so it holds its gate
 ///   EXCLUSIVELY: it is excluded by scoped native work, and excludes it in turn.
-/// - A **managed background process** is opaque too. It excludes scoped/coherent operations,
-///   while ordinary sequential parent work deliberately remains compatible.
+/// - A **managed background process** is opaque too. It excludes coherent operations and scoped
+///   writers, while ordinary IO and exact-path observation by read-only scopes remain compatible.
 ///
 /// Separate gates also keep the categories able to coexist, which the old single pooled gate
 /// allowed; one shared gate at two different modes would have made them exclude each other.
@@ -1242,19 +1242,19 @@ impl MemoryProviderLease {
     }
 }
 
-/// Independent SHARED admission for one scoped native body. It takes all sidecar gates at SHARED:
-/// an MCP server (EXCLUSIVE) is excluded, while a language server (SHARED) coexists — so an
-/// LSP-attached session can still run scoped native children instead of starving every native body
-/// they make. Must be retained with its actual resource lifetime; never replace it with a clone of a
-/// pooled sidecar exclusive gate.
-pub(crate) fn acquire_shared_sidecar(
+/// Independent SHARED admission for one scoped native body. Read-only scopes observe individual
+/// files like ordinary IO. Writers still need background exclusion for coherent checked edits.
+/// MCP servers are excluded in both cases, while language servers coexist.
+fn acquire_shared_sidecar(
     timeout: Duration,
     cancel: Option<&crate::core::cancel::TurnCancel>,
+    guard_background: bool,
 ) -> Result<SidecarEffectLease> {
     let start = std::time::Instant::now();
-    let background = BackgroundProcessBarrier::acquire(cancel)?;
     let mut locks = Vec::with_capacity(3);
-    locks.push(background._locks);
+    if guard_background {
+        locks.push(BackgroundProcessBarrier::acquire(cancel)?._locks);
+    }
     for kind in [SidecarKind::LanguageServer, SidecarKind::McpServer] {
         locks.push(std::sync::Arc::new(LockSet::acquire(
             vec![LockRequest::new(
@@ -1344,36 +1344,40 @@ impl NativeResourceLease {
                 &owner,
             )?),
         };
-        let scoped =
-            crate::core::exec_ctx::current().is_some_and(|ctx| ctx.native_scope().is_some());
-        let sidecar = if scoped {
-            Some(acquire_shared_sidecar(
-                timeout.saturating_sub(start.elapsed()),
-                cancel,
-            )?)
-        } else {
-            None
-        };
-        // NEVER borrow an ancestor's physical gate: an opaque sibling can own it while dispatch
-        // bookkeeping shares the global/workspace exclusive lease. Same-scope bodies also conflict.
-        let physical = PhysicalEffectLease::acquire(
-            LockMode::Shared,
-            timeout.saturating_sub(start.elapsed()),
-            cancel,
-            "native resource body",
-            scope,
-        )?;
-        // Opaque dispatch acquires WorkspaceWriterLease before its physical gate. If the global
-        // exclusive gate was inherited but a sibling owns a non-reentrant workspace gate, never
-        // wait for that gate while holding physical shared (which the sibling may need exclusive).
+        let context = crate::core::exec_ctx::current();
+        let native_scope = context.as_ref().and_then(|ctx| ctx.native_scope());
         let workspace_timeout = if borrowed_global {
             Duration::ZERO
         } else {
             timeout
         };
-        let workspace = match inherited {
-            Some(gate) => gate,
-            None => std::sync::Arc::new(native_lock_set(
+        let (sidecar, physical, workspace) = loop {
+            let remaining = || timeout.saturating_sub(start.elapsed());
+            let sidecar = if let Some(native_scope) = native_scope {
+                let guard_background = native_scope.has_writes()
+                    || resources
+                        .iter()
+                        .any(|(_, mode)| *mode == LockMode::Exclusive);
+                Some(acquire_shared_sidecar(
+                    remaining(),
+                    cancel,
+                    guard_background,
+                )?)
+            } else {
+                None
+            };
+            // Physical admission is fresh even under an ancestor's exclusive dispatch lease.
+            let physical = PhysicalEffectLease::acquire(
+                LockMode::Shared,
+                remaining(),
+                cancel,
+                "native resource body",
+                scope,
+            )?;
+            if let Some(gate) = inherited {
+                break (sidecar, physical, gate);
+            }
+            let workspace = native_lock_set(
                 vec![
                     LockRequest::new(
                         LockClass::RepositoryStore,
@@ -1392,7 +1396,28 @@ impl NativeResourceLease {
                 workspace_timeout,
                 cancel,
                 &owner,
-            )?),
+            );
+            match workspace {
+                Ok(gate) => break (sidecar, physical, std::sync::Arc::new(gate)),
+                Err(error)
+                    if borrowed_global
+                        && !timeout.is_zero()
+                        && error.downcast_ref::<LockBusy>().is_some() =>
+                {
+                    let remaining = remaining();
+                    if remaining.is_zero() {
+                        return Err(error).with_context(|| {
+                            format!("native workspace contention did not clear within {timeout:?}")
+                        });
+                    }
+                    // A sibling writer may need these gates to finish and release its workspace.
+                    // Release both before waiting, then retry within the original deadline.
+                    drop(physical);
+                    drop(sidecar);
+                    std::thread::sleep(remaining.min(Duration::from_millis(25)));
+                }
+                Err(error) => return Err(error),
+            }
         };
         // The same path may be both read and written in a prepared footprint: collapse it to the
         // strongest mode, then sort by global path key (not workspace, so managed paths also agree).
@@ -2729,6 +2754,69 @@ mod tests {
     }
 
     #[test]
+    fn native_sibling_waits_without_holding_the_physical_gate() {
+        let (temp, resource, _) = native_fixture();
+        let root = &temp.path().join("workspace");
+        let other_root = temp.path().join("parent-workspace");
+        std::fs::create_dir(&other_root).unwrap();
+        with_test_lock_home(temp.path(), || {
+            let parent = WorkspaceWriterLease::acquire_scoped(
+                &other_root,
+                Duration::ZERO,
+                None,
+                "parent",
+                "parent",
+            )
+            .unwrap();
+            let writer = WorkspaceWriterLease::acquire_scoped(
+                root,
+                Duration::ZERO,
+                None,
+                "writer",
+                "parent/writer",
+            )
+            .unwrap();
+            std::thread::scope(|threads| {
+                let (started, ready) = std::sync::mpsc::channel();
+                let (finished, result) = std::sync::mpsc::channel();
+                let home = temp.path();
+                threads.spawn(move || {
+                    with_test_lock_home(home, || {
+                        started.send(()).unwrap();
+                        let read = NativeResourceLease::acquire(
+                            root,
+                            &[(resource, LockMode::Shared)],
+                            Duration::from_secs(3),
+                            None,
+                            "parent/reader",
+                        );
+                        finished.send(read.map(|_| ())).unwrap();
+                    });
+                });
+                ready.recv_timeout(Duration::from_secs(1)).unwrap();
+                assert!(matches!(
+                    result.recv_timeout(Duration::from_millis(120)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ));
+                let physical = PhysicalEffectLease::exclusive(
+                    Duration::from_secs(1),
+                    None,
+                    "writer body",
+                    "parent/writer",
+                )
+                .unwrap();
+                drop(physical);
+                drop(writer);
+                result
+                    .recv_timeout(Duration::from_secs(1))
+                    .unwrap()
+                    .unwrap();
+            });
+            drop(parent);
+        });
+    }
+
+    #[test]
     fn global_exclusive_excludes_native_in_both_directions_and_across_roots() {
         let _home = crate::core::config::TEST_HOME_LOCK
             .lock()
@@ -2989,7 +3077,7 @@ mod tests {
                 "same-category starts pool the existing process holder"
             );
             crate::core::exec_ctx::with_current(ctx.clone(), || {
-                let body = acquire_shared_sidecar(Duration::ZERO, None)
+                let body = acquire_shared_sidecar(Duration::ZERO, None, true)
                     .expect("a scoped native body must coexist with a language server");
                 drop(body);
             });
@@ -3001,7 +3089,7 @@ mod tests {
                 "the two categories hold separate gates and must not pool across them"
             );
             assert!(
-                acquire_shared_sidecar(Duration::ZERO, None).is_err(),
+                acquire_shared_sidecar(Duration::ZERO, None, true).is_err(),
                 "a live MCP server excludes scoped native work"
             );
             crate::core::exec_ctx::with_current(ctx.clone(), || {
@@ -3092,6 +3180,57 @@ mod tests {
     }
 
     #[test]
+    fn read_only_native_scope_can_observe_files_while_parent_preview_runs() -> Result<()> {
+        let (temp, resource, _) = native_fixture();
+        let root = resource.path().parent().unwrap();
+        std::fs::write(resource.path(), "preview input")?;
+        let paths = ["a.txt".to_string()];
+        let narrow_read =
+            crate::core::native_scope::NativeWriteScope::resolve_access(root, &paths, &[])?;
+        let narrow_write =
+            crate::core::native_scope::NativeWriteScope::resolve_access(root, &paths, &paths)?;
+        with_test_lock_home(temp.path(), || {
+            let _parent = WorkspaceWriterLease::acquire_scoped(
+                root,
+                Duration::ZERO,
+                None,
+                "preview",
+                "parent",
+            )?;
+            let _background =
+                SidecarEffectLease::acquire(SidecarKind::BackgroundProcess, Duration::ZERO, None)?;
+            let context = crate::core::exec_ctx::ExecutionContext::default()
+                .with_resource_scope("parent/child");
+            let acquire = |mode| {
+                NativeResourceLease::acquire(
+                    root,
+                    &[(resource.clone(), mode)],
+                    Duration::ZERO,
+                    None,
+                    "parent/child",
+                )
+            };
+            crate::core::exec_ctx::with_current(
+                context.clone().with_native_scope(narrow_read)?,
+                || {
+                    assert!(acquire(LockMode::Shared).is_ok());
+                    assert!(acquire(LockMode::Exclusive).is_err());
+                    let _mcp =
+                        SidecarEffectLease::acquire(SidecarKind::McpServer, Duration::ZERO, None)
+                            .unwrap();
+                    assert!(acquire(LockMode::Shared).is_err());
+                },
+            );
+            crate::core::exec_ctx::with_current(context.with_native_scope(narrow_write)?, || {
+                assert!(acquire(LockMode::Shared).is_err());
+                assert!(acquire(LockMode::Exclusive).is_err());
+            });
+            assert!(BackgroundProcessBarrier::acquire(None).is_err());
+            Ok(())
+        })
+    }
+
+    #[test]
     fn managed_background_excludes_coherent_work_not_ordinary_physical_bodies() {
         let _home = crate::core::config::TEST_HOME_LOCK
             .lock()
@@ -3110,7 +3249,7 @@ mod tests {
                 .unwrap()
                 .downcast_ref::<BackgroundProcessBusy>()
                 .is_some());
-            assert!(acquire_shared_sidecar(Duration::ZERO, None).is_err());
+            assert!(acquire_shared_sidecar(Duration::ZERO, None, true).is_err());
             let native = NativeResourceLease::acquire(
                 resource.path().parent().unwrap(),
                 &[(resource.clone(), LockMode::Exclusive)],

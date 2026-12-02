@@ -1275,13 +1275,9 @@ Behavior worth knowing:
   ```json fence, a bare `{"name": …, "arguments": {…}}` reply or Mistral's `[TOOL_CALLS] [...]` —
   is executed when the native `tool_calls` array is empty and every name is a registered tool.
   Prose with no such block, or a block naming an unknown tool, is left exactly as written.
-- **Diagnostics ride the next result, and the loop checks after three edits** — the post-edit
-  LSP fold waits 300 ms; a slower analysis finishes in the background and its diagnostics — the
-  edited file's, plus new errors in up to three caller files — are appended to the next tool
-  result, or become a demand before Done when the model is about to finish. After every three
-  successful edits the loop runs the project's fast check itself and appends the verdict to the
-  last edit's result; a pass satisfies the verify gate. `harness_check_after_edits` (default 3,
-  `0` off) sizes the batch.
+- **Diagnostics ride the next result** — the post-edit LSP fold waits 300 ms. A slower analysis
+  can append diagnostics for the edited file and its callers to the next tool result. The agent
+  runs relevant project tests as ordinary shell commands and reports the results.
 - **LSP and the `/init` index warm up after the first frame** — once the retained screen is
   up, a background task enables the LSP runtime and starts a server for each language the
   project's files use (one `documentSymbol` probe per language, so the first edit of the session
@@ -1322,26 +1318,10 @@ Behavior worth knowing:
   machine. Legacy `/smart` and `/yolo` toggles are session-scoped the same way. Non-TTY (CI/pipes) safely denies unless `--yes` is set;
   under `aizen serve` the prompt is routed to your phone. The hard `cmd_guard` floor blocks catastrophic
   commands underneath all of these.
-- **Verify gate** — after an editing run, a fast check runs before the agent reports done and
-  its errors are fed back for a fix turn: `cargo check`, a `typecheck` npm script or
-  `npx tsc --noEmit`, `go build ./...` then `go vet ./...`, `mvn -q -DskipTests compile`,
-  `gradle -q compileJava` (through the repo's wrapper when it ships one), `dotnet build`, or a
-  Python byte-compile pass (`python -m compileall`, syntax only — Python has no universal
-  typecheck). A toolchain that is not installed counts as "nothing ran", never as a failure. When
-  nothing could run at all — no recognised manifest, no toolchain — the model is asked once to
-  run the project's own build or test command and quote the result before finishing, instead of
-  reaching "done" unverified in silence. Before Done the gate climbs a ladder, cheapest rung
-  first: the typecheck; the narrowest test the edited files name (`cargo test -- module::` or
-  `--test file`, the sibling `test_x.py` under pytest or unittest, `go test ./pkg/`, the sibling
-  `x.test.ts` under vitest or jest — no declared runner, no rung); and, on a change that touched
-  more than one file, the suite (`cargo test`, `npm test`, `go test ./...`, `pytest`,
-  `mvn test`, `dotnet test`), which runs only while it fits the verify budget — the first run
-  times it, and a suite that blew the budget once is skipped with a note from then on. `/init`
-  detects the commands and the suite and times the fast rung; the record lives in
-  `~/.aizen/verify/<project>.json`, never in the checkout. A trusted `.aizen/verify.json`
-  overrides detection: `{"commands": [...], "suite": "...", "timeout_secs": N}`.
-  Aizen runs a suite already listed as a mandatory command once per ladder. Direct Cargo
-  build/check/test/clippy and Go build/test/vet commands launched by verification, shell, or
+- **Project tests** — the agent starts with the affected tests using the project's normal runner.
+  It runs the broader suite for shared changes or when requested and reports the actual commands
+  and results. Ordinary turns use shell commands for tests and finish without a separate certificate.
+- **Test worker budget** — direct Cargo build/check/test/clippy and Go build/test/vet commands launched by shell or
   background process tools share one per-user machine budget across agent modes and Aizen
   processes. The default reserves half the available CPUs, capped at eight workers total.
   On Windows and Linux, available memory can further limit that budget to roughly one worker
@@ -1778,10 +1758,9 @@ blind redispatch. Workflow journal v3 is required; older versions are preserved 
 under guessed ownership rules. This explicit approval lane does not automatically integrate,
 verify, retire worktrees or delete branches.
 
-Workflow writers run under the verify gate like a `task` writer. From the REPL,
-`workflow(mode="implement", prompt="…")` prebuilds implement (daedalus) → verify (themis,
-first line `VERDICT: PASS|FAIL`) → review (nemesis) with that fix loop; the same spec as a
-file is `bench-fixtures/workflows/implement.json`.
+From the REPL, `workflow(mode="implement", prompt="…")` dispatches one Daedalus worker to make
+the change and run the relevant project tests. Explicit workflow tasks can still define their
+own dependencies and review steps.
 
 For independent changes within one existing file, the in-chat workflow accepts
 `{"mode":"propose_edits","path":"src/parser.rs","parts":["Handle blank records in parse_record","Preserve quoted spaces in parse_field"]}`.

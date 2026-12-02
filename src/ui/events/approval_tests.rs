@@ -600,7 +600,11 @@ fn real_stdio_immediate_replies_match_concurrent_requests() -> anyhow::Result<()
                     driver.reply("unknown-id", "allow", true)?;
                     driver.send(json!({"type":"control_response","response":{"response":{"behavior":"allow"}}}))?;
                     driver.reply(id, if tool == "a" { "allow" } else { "deny" }, false)?;
-                    driver.reply(id, "allow", true)?; // Duplicate never answers another request.
+                    // Exercise the duplicate while a different request is still unanswered.
+                    // After the final reply the helper can legitimately exit and close stdin.
+                    if requests.len() == 1 {
+                        driver.reply(id, "allow", true)?;
+                    }
                 }
                 Some("fixture_approval_result") => {
                     outcomes.insert(

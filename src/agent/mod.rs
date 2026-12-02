@@ -524,14 +524,13 @@ pub fn build_top_level_system_prompt_bundle(
              compatibility. Split real dependencies with after; start independent work together. \
              Give each specialist a bounded question and ask for a concise result with evidence.\n\
              - Turn those findings into a plan with explicit dependencies. Assign Daedalus disjoint \
-             implementation scopes. Assign a verifier only for uncovered criteria. Give editors exact file ownership. \
+             implementation scopes. Give editors exact file ownership. \
              Use workflow mode=propose_edits for independent contributions to one file. Use task \
              for focused follow-up. Give each specialist only the relevant context and evidence.\n\
-             - Own the integration. Compare the integrated checks and worker reports to the request. \
-             Use Nemesis or workflow verification only for a concrete unresolved risk or a requested review. \
-             Address material findings and rerun affected checks. Verify the normal entry point \
-             and a relevant failure path before reporting completion. If a tool or role is unavailable, \
-             cover that work yourself and report any evidence that remains missing.\n\
+             - Own the integration. Run the relevant project tests on the combined changes and report \
+             their results, including any tests that failed or could not run. Request a separate review \
+             when the user asks for one. If a tool or role is unavailable, cover that work yourself \
+             and report any evidence that remains missing.\n\
              - Handle straightforward requests directly. Reuse existing findings and checks. \
              Read the workflow's individual reports yourself; request a separate synthesis only \
              when it will resolve substantial conflicts or compress a large body of evidence. \
@@ -858,7 +857,7 @@ impl AgentConfig {
         self.auto_extend_to = extend;
         self.max_continuations = continuations;
         self.max_verify_attempts = verify;
-        self.enable_self_review = self.enable_self_review || review;
+        self.enable_self_review = self.enable_self_review || (self.enable_verify_gate && review);
         self.max_log_result_chars = log;
     }
 
@@ -896,7 +895,7 @@ impl Default for AgentConfig {
             exec_ctx: crate::core::exec_ctx::ExecutionContext::default(),
             workspace_root: None,
             quiet: false,
-            enable_verify_gate: true,
+            enable_verify_gate: false,
             verify_gate_timeout_secs: 300,
             context_window: 0,
             keep_recent_tool_results: 8,
@@ -921,7 +920,7 @@ impl Default for AgentConfig {
             enable_plan_nudge: true,
             workflow_advice: plan_nudge::AdviceContext::default(),
             architect_document: None,
-            enable_confidence_gate: true,
+            enable_confidence_gate: false,
             conf_high: 90,
             conf_spike_delta: 40,
             enable_hill_climb: true,
@@ -1018,12 +1017,18 @@ pub struct AgentOutcome {
     pub verification: Option<serde_json::Value>,
 }
 
+fn design_gate_context(cfg: &AgentConfig) -> Option<design::DesignContext> {
+    cfg.exec_ctx
+        .design()
+        .filter(|ctx| cfg.enable_verify_gate || ctx.mode() == design::DesignMode::On)
+}
+
 fn design_verification(
     cfg: &AgentConfig,
     build_passed: bool,
     edited: bool,
 ) -> Option<serde_json::Value> {
-    let ctx = cfg.exec_ctx.design()?;
+    let ctx = design_gate_context(cfg)?;
     let state = ctx.snapshot();
     if !state.active || !state.intent.is_visual() {
         return None;
@@ -1052,7 +1057,7 @@ fn design_verification(
 }
 
 fn design_evidence_summary(cfg: &AgentConfig, build_passed: bool, edited: bool) -> String {
-    let Some(ctx) = cfg.exec_ctx.design() else {
+    let Some(ctx) = design_gate_context(cfg) else {
         return String::new();
     };
     let state = ctx.snapshot();
@@ -1066,9 +1071,13 @@ fn design_evidence_summary(cfg: &AgentConfig, build_passed: bool, edited: bool) 
     } else {
         "not required by this run"
     };
+    let heading = if cfg.enable_verify_gate {
+        format!("Verification: build/test {build}; visual {:?}.", ctx.gate())
+    } else {
+        format!("Visual review: {:?}.", ctx.gate())
+    };
     let mut out = format!(
-        "Verification: build/test {build}; visual {:?}.\nEvidence (task {}, revision {}):",
-        ctx.gate(),
+        "{heading}\nEvidence (task {}, revision {}):",
         first_line_clip(&state.task_id, 80),
         state.render_revision
     );
@@ -1245,6 +1254,7 @@ where
         .task()
         .expect("task was bound above")
         .clone();
+    task.configure_automatic_checks(cfg.enable_verify_gate);
     if scoped.exec_ctx.is_planning() {
         scoped.enable_verify_gate = false;
         scoped.enable_lsp = false;
@@ -1457,6 +1467,7 @@ where
     // A full integration check can replace the effort tier's optional review on this exact tree.
     let mut verified_team_epoch = None;
     let mut last_closeout_offer = None;
+    let mut background_closeout_nudged = false;
     let mut team_needs_repair = false;
     let mut had_team_handoff = false;
     // CUMULATIVE edit flag — set once any successful edit lands; arms the one-shot self-review AND
@@ -1577,12 +1588,12 @@ where
             verify_baseline = None;
             crate::features::coop::note_background_coverage_gap();
             cfg.exec_ctx.recovery().defer_background_coverage();
-            if !background_coverage_noted
+            if cfg.enable_verify_gate
+                && !background_coverage_noted
                 && !cfg.quiet
-                && pending_process_inputs.is_none()
                 && (made_any_edits || plan_task.needs_check())
             {
-                emit_trace("→ A background job is still running. Project verification will wait; other tools can continue.");
+                emit_trace("→ A background job is deferring project verification. Stop temporary preview servers when their checks are done.");
                 background_coverage_noted = true;
             }
         }
@@ -2718,7 +2729,7 @@ where
             // steer left in the mailbox is picked up by the top-of-loop drain for free anyway.
             let mut demands: Vec<String> = Vec::new();
             let mut visual_incomplete = None;
-            if let Some(ctx) = cfg.exec_ctx.design() {
+            if let Some(ctx) = design_gate_context(cfg) {
                 let snapshot = ctx.snapshot();
                 if snapshot.active && snapshot.intent.is_visual() {
                     if cfg.tool_image_policy != crate::llm::media::VisionPolicy::Supported {
@@ -2757,20 +2768,23 @@ where
                     _ => {}
                 }
             }
-            // ASYNC FOLDS THAT FINISHED SINCE THE LAST TOOL RESULT: a new error in the edited file,
-            // or in a caller it broke, is a demand — the model fixes it before Done, in the same
-            // combined round-trip as the other gates.
+            // Consume late LSP feedback without turning an ordinary final answer into a repair
+            // turn. Explicit tests and diagnostics remain available through the normal tools.
             for fold in crate::agent::lsp::LSP.take_ready_feedback() {
-                if fold.has_error {
+                if cfg.enable_verify_gate && fold.has_error {
                     demands.push(format!("{}\nFix these before finishing.", fold.text));
                 }
             }
             // Set when THIS round's verify ran and failed — self-review must not spend its
             // once-per-run oracle call reviewing code that is known-broken.
             plan_refresh.refresh(plan_boundary, &plan_task, messages)?;
-            if pending_process_inputs
-                .take()
-                .is_some_and(|launch| plan_task.retire_unchanged_command(launch))
+            if managed_background_active() {
+                process::close_turn_processes(&cfg.cancel).await;
+            }
+            if !managed_background_active()
+                && pending_process_inputs
+                    .take()
+                    .is_some_and(|launch| plan_task.retire_unchanged_command(launch))
             {
                 made_any_edits = false;
                 made_edits_in_phase = false;
@@ -2778,6 +2792,35 @@ where
             completion::revalidate_after_plan_refresh(&plan_task)?;
             let mut verify_failed_now = false;
             let verify_state = plan_task.verification_revision();
+            if cfg.enable_verify_gate
+                && !cfg.cancel.is_cancelled()
+                && managed_background_active()
+                && (made_any_edits || plan_task.needs_check())
+            {
+                let note = "A background process is still active, so automatic project verification is incomplete. Use process list to identify it. Stop only jobs started for this task that you no longer need, then finish. If a job must stay running, report the verification limit.";
+                if !background_closeout_nudged {
+                    background_closeout_nudged = true;
+                    messages.push(Message::assistant(turn.content.unwrap_or_default()));
+                    messages.push(Message::user(note));
+                    last_turn_was_text_only = true;
+                    iter += 1;
+                    continue;
+                }
+                let note = "Automatic project verification is incomplete because a background process is still running.";
+                let mut text = turn.content.unwrap_or_default();
+                if !text.trim().is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(note);
+                messages.push(Message::assistant(text.clone()));
+                return Ok(AgentOutcome {
+                    speech_final_verified: false,
+                    final_text: Some(text),
+                    iters: iter + 1,
+                    verification: design_verification(cfg, false, made_any_edits),
+                    stop: StopReason::Incomplete,
+                });
+            }
             // Offer a repair turn, but do not rerun the same failing check on identical inputs
             // merely because the model said it finished again.
             if let Some(check) = failed_check.take() {
@@ -2926,17 +2969,12 @@ where
                         if result.accepted() {
                             crate::ui::tui::verify_line(&result.command, "verify gate passed");
                         } else {
-                            let line = format!(
-                                "→ verify: {} FAILED (attempt {}/{})",
-                                result.command,
+                            let detail = format!(
+                                "FAILED (attempt {}/{})",
                                 verify_attempts + 1,
                                 cfg.max_verify_attempts,
                             );
-                            if crate::ui::tui::active() {
-                                crate::ui::tui::emit_line(&line);
-                            } else {
-                                emit_trace(&line);
-                            }
+                            crate::ui::tui::verify_line(&result.command, &detail);
                         }
                     }
                     // Compare against pre-edit baseline if available; otherwise use raw pass/fail.
@@ -3986,11 +4024,20 @@ where
         }
         let mut learned = false;
 
-        for (tc, (_, result)) in calls.iter().zip(&results) {
+        let process_scope = cfg.exec_ctx.resource_scope();
+        for ((tc, (_, result)), planned) in calls.iter().zip(&results).zip(&planned_calls) {
             learned |= if result_is_failure(registry, &tc.function.name, result) {
                 stall.note_failure(&tc.function.name, result)
             } else {
-                let novel = stall.note_success(result);
+                let poll = if tc.function.name == "process" {
+                    planned
+                        .as_ref()
+                        .ok()
+                        .and_then(|call| process::poll_evidence(&call.args, &process_scope))
+                } else {
+                    None
+                };
+                let novel = stall.note_success(poll.as_deref().unwrap_or(result));
                 if novel && !cfg.cancel.is_cancelled() {
                     if let Some(budget) = &cfg.adaptive_time {
                         budget.note_progress(
@@ -5171,7 +5218,10 @@ async fn execute_execution_calls_with_policy(
                                     let quiet = cfg.quiet && !crate::ui::events::on();
                                     let budgets = cfg.result_budgets();
                                     let cancel = cfg.cancel.clone();
-                                    let exec_ctx = cfg.exec_ctx.clone();
+                                    let mut exec_ctx = cfg.exec_ctx.clone();
+                                    if name == "process" && args.args["action"] == "wait" {
+                                        exec_ctx = exec_ctx.with_deadline(cfg.run_deadline());
+                                    }
                                     let worker_lease = writer_lease.clone();
                                     let worker_additional_lease = additional_lease
                                         .as_ref()
@@ -6465,7 +6515,7 @@ fn run_prepared_tool_body_cached(
         images,
     } = observation;
     let mut withheld = false;
-    let images = images
+    let images: Vec<_> = images
         .into_iter()
         .map(|image| match image_destination.as_deref() {
             Some(destination)
@@ -6484,6 +6534,9 @@ fn run_prepared_tool_body_cached(
             }
         })
         .collect();
+    if failure.is_none() && matches!(tool.name(), "image_read" | "reference_read") {
+        crate::ui::events::viewed_images(&images);
+    }
     if withheld {
         out.push_str("\n[Tool image withheld: transmission was not approved for this effective endpoint/model; not visually reviewed.]");
     }
@@ -11755,8 +11808,8 @@ mod tests {
             let out = run_agent(chat, &c, &r, "sys", "Fix a typo").await.unwrap();
             assert_eq!(
                 out.stop,
-                StopReason::Incomplete,
-                "plan nudges do not certify native writes with the verifier disabled"
+                StopReason::Done,
+                "ordinary completion does not require certification of writes"
             );
             assert_eq!(out.iters, 5 + usize::from(read_existing_plan));
             assert!(turns.lock().unwrap().is_empty());
@@ -11837,8 +11890,8 @@ mod tests {
         let out = run_agent(chat, &c, &r, "sys", request).await.unwrap();
         assert_eq!(
             out.stop,
-            StopReason::Incomplete,
-            "saving the plan and implementation does not verify either write"
+            StopReason::Done,
+            "the completed plan and implementation can be reported without a separate check"
         );
         assert_eq!(out.iters, 3);
         assert!(turns.lock().unwrap().is_empty());
@@ -12550,8 +12603,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             out.stop,
-            StopReason::Incomplete,
-            "unverified native edits must not be certified as complete"
+            StopReason::Done,
+            "settled edits can be reported without a runtime certificate"
         );
         assert_eq!(
             out.iters, 7,
@@ -14495,8 +14548,8 @@ mod tests {
                             let result = run_agent_loop(chat, &c, &r, &mut messages).await.unwrap();
                             assert_eq!(
                                 result.stop,
-                                StopReason::Incomplete,
-                                "owned writes still need verification after the child returns"
+                                StopReason::Done,
+                                "the exact-file worker reports its settled writes"
                             );
                             assert_eq!(result.iters, 2);
                             assert_eq!(result.final_text.as_deref(), Some("child complete"));
@@ -14837,8 +14890,8 @@ mod tests {
         .unwrap();
         assert_eq!(
             out.stop,
-            StopReason::Incomplete,
-            "managed artifact writes are real effects, not a completion receipt"
+            StopReason::Done,
+            "a managed artifact can be reported without a separate check"
         );
         assert_eq!(out.iters, 2);
         assert_eq!(
@@ -15446,7 +15499,7 @@ mod tests {
             std::fs::read_to_string(root.join("owned.txt")).unwrap(),
             "changed"
         );
-        assert_eq!(out.stop, StopReason::Incomplete);
+        assert_eq!(out.stop, StopReason::Done);
         assert_eq!(out.final_text.as_deref(), Some("second done"));
         let reviews = messages
             .iter()
@@ -17536,6 +17589,7 @@ mod tests {
         let c = AgentConfig {
             exec_ctx: cfg().exec_ctx.with_task(task),
             todo_reminder_every: 2,
+            enable_verify_gate: true,
             ..cfg()
         };
         let mut messages = vec![Message::system("sys"), Message::user("long task")];
@@ -18129,7 +18183,7 @@ mod tests {
         clippy::await_holding_lock,
         reason = "Keep runner mode, HOME and steering mailbox pinned until the hook and loop settle"
     )]
-    async fn steering_configured_hook_requires_verification_even_for_pure_echo() {
+    async fn steering_configured_hook_tracks_effects_without_a_verify_gate() {
         let _mode = crate::sandbox::runner::tests::lock();
         let _home = crate::core::config::TEST_HOME_LOCK
             .lock()
@@ -18188,12 +18242,10 @@ mod tests {
             config.effective_root().join("hook-effect.txt").exists(),
             "the actual hook must run"
         );
-        assert_eq!(
-            outcome.stop,
-            StopReason::Incomplete,
-            "hook effects are not pure-read evidence"
-        );
-        assert!(config.exec_ctx.task().unwrap().needs_check());
+        assert_eq!(outcome.stop, StopReason::Done);
+        let task = config.exec_ctx.task().unwrap();
+        assert!(task.effect_epoch() > 0, "the hook changed the workspace");
+        assert!(!task.needs_check());
     }
 
     #[tokio::test]
@@ -18208,6 +18260,7 @@ mod tests {
             exec_ctx: cfg().exec_ctx.with_task(task),
             enable_todo_poke: true,
             max_todo_poke_attempts: 2,
+            enable_verify_gate: true,
             ..cfg()
         };
         let mut messages = vec![Message::system("sys"), Message::user("task")];
@@ -18281,6 +18334,7 @@ mod tests {
         let c = AgentConfig {
             exec_ctx: cfg().exec_ctx.with_task(task.clone()),
             enable_todo_poke: false, // isolate confidence gate
+            enable_verify_gate: true,
             enable_confidence_gate: true,
             conf_high: 90,
             conf_spike_delta: 40,
@@ -18327,6 +18381,7 @@ mod tests {
         let c = AgentConfig {
             exec_ctx: cfg().exec_ctx.with_task(task.clone()),
             enable_todo_poke: false,
+            enable_verify_gate: true,
             enable_confidence_gate: true,
             conf_high: 90,
             conf_spike_delta: 40,
@@ -18838,7 +18893,8 @@ mod effort_and_nudge_tests {
         assert!(low.max_continuations < max.max_continuations);
         assert!(low.max_verify_attempts < max.max_verify_attempts);
         assert!(low.max_log_result_chars < max.max_log_result_chars);
-        assert!(!low.enable_self_review && max.enable_self_review);
+        assert!(!low.enable_self_review && !max.enable_self_review);
+        assert!(!max.enable_verify_gate);
         // A user who enabled self-review keeps it on a low turn.
         let mut reviewed = AgentConfig {
             enable_self_review: true,

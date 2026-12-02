@@ -788,6 +788,8 @@ async fn run_agent_cmd_scoped(mut args: AgentArgs) -> Result<()> {
             surface,
             args.desktop_computer_read_only,
             args.desktop_computer_v2,
+            args.desktop_computer_vision,
+            args.desktop_computer_isolated,
         )?;
     }
     // Validate before loading configuration, arming stdin, or making any provider request.
@@ -947,7 +949,17 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
         let (n, saved_design, saved_task, _saved_control) =
             session_store::load_session_with_state(&mut history, slug, &endpoint.model)?;
         crate::agent::prompt_lanes::reset_per_session_state();
-        agent::todo::restore(saved_task)?;
+        // A terminal task already exists in the saved transcript. Replaying its evidence
+        // into a fresh ordinary turn would publish the old card and dirty it during restore.
+        saved_task.validate()?;
+        if saved_task.active
+            || agent::todo::current_context()
+                .control()
+                .snapshot()
+                .is_planning()
+        {
+            agent::todo::restore(saved_task)?;
+        }
         if let Some(state) = saved_design {
             // A bound topic supplies the durable Memory identity. Old/copied design metadata
             // may still be used for ordinary session switching, but cannot redirect a bot turn.
@@ -960,7 +972,6 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
         }
     }
     agent::todo::begin_user_turn();
-    agent::todo::current_context().finish_turn(agent::todo::TurnEnd::Interrupted);
     if let Some(target) = &selected_plan {
         attach_agent_selected_plan(target)?;
     }

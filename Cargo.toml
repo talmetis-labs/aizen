@@ -1,6 +1,6 @@
 [package]
 name = "aizen"
-version = "0.7.10"
+version = "0.7.11"
 edition = "2021"
 description = "Aizen first-party agentic coding CLI — OpenAI-compatible, hermes-style provider-agnostic API client"
 license = "Apache-2.0"
@@ -52,7 +52,7 @@ console = "0.15"
 # clipboard image encode in `image_input`. Pure-Rust → single static binary preserved.
 png = "0.17"
 # Bounded user-reference JPEG previews; codecs and resize are pure Rust. Keep defaults off.
-image = { version = "=0.25.10", default-features = false, features = ["jpeg"] }
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 # Retained full-frame TUI — the only interactive backend (the classic ANSI/console renderer is gone).
 # Both crates are pure Rust; the non-TTY path falls back to the plain line-REPL and never starts it.
 # Ratatui owns layout/cell diffing; crossterm owns raw input, alternate-screen lifecycle, focus and
