@@ -40,7 +40,7 @@ pub(crate) async fn web(query: &str, limit: usize) -> Result<String> {
     if results.is_empty() {
         return Ok(format!("(no results for '{query}')"));
     }
-    Ok(render_results(&results))
+    Ok(render_web_results(results))
 }
 
 /// The backend-chain core behind [`web`] and the fan-out [`web_multi`]. Returns the first backend's
@@ -165,7 +165,7 @@ pub(crate) async fn web_multi(queries: &[String], limit: usize) -> Result<String
     }
     let merged = interleave(per_query_lists);
     let diversified = dedup_and_diversify(merged, limit);
-    Ok(render_results(&diversified))
+    Ok(render_web_results(diversified))
 }
 
 /// Round-robin interleave of each query's ranked results — take the #1 of every query, then the #2
@@ -303,9 +303,7 @@ async fn keenable(
     }
     let v: serde_json::Value =
         serde_json::from_slice(&f.body).context("parsing Keenable JSON response")?;
-    let mut results = parse_keenable_results(&v, limit);
-    fit_snippets_to_budget(&mut results, KEENABLE_OUTPUT_BUDGET);
-    Ok(results)
+    parse_keenable_results(&v, limit)
 }
 
 /// Character budget for one rendered `web_search` result block. Matches the agent's default
@@ -324,6 +322,38 @@ fn keenable_snippet_max_length(limit: usize) -> usize {
     (KEENABLE_OUTPUT_BUDGET / limit.max(1))
         .saturating_sub(KEENABLE_RESULT_OVERHEAD)
         .clamp(KEENABLE_SNIPPET_MIN, KEENABLE_SNIPPET_MAX)
+}
+
+/// Budget the final ranking, including multi-query results. When citations alone overflow,
+/// keep complete entries and report how many could not be displayed.
+fn render_web_results(mut results: Vec<SearchResult>) -> String {
+    fit_snippets_to_budget(&mut results, KEENABLE_OUTPUT_BUDGET);
+    let rendered = render_results(&results);
+    if rendered.chars().count() <= KEENABLE_OUTPUT_BUDGET {
+        return rendered;
+    }
+    let total = results.len();
+    let reserve = format!("\n(Omitted due to output limit: {total})")
+        .chars()
+        .count();
+    let mut kept = Vec::new();
+    let mut used = reserve;
+    for result in results {
+        let length = format!("{}. {}\n   {}\n", kept.len() + 1, result.title, result.url)
+            .chars()
+            .count();
+        if used + length <= KEENABLE_OUTPUT_BUDGET {
+            used += length;
+            kept.push(result);
+        }
+    }
+    format!(
+        "{}\n(Omitted due to output limit: {})",
+        render_results(&kept),
+        total - kept.len()
+    )
+    .trim_start()
+    .to_owned()
 }
 
 /// Shorten snippets (never titles or URLs) so `render_results` fits in `budget` characters.
@@ -357,27 +387,25 @@ fn fit_snippets_to_budget(results: &mut [SearchResult], budget: usize) {
 }
 
 /// Keenable `results[]` → [`SearchResult`]s; entries without a URL are dropped.
-fn parse_keenable_results(v: &serde_json::Value, limit: usize) -> Vec<SearchResult> {
-    v["results"]
+fn parse_keenable_results(v: &serde_json::Value, limit: usize) -> Result<Vec<SearchResult>> {
+    let items = v["results"]
         .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|it| {
-                    let url = it["url"].as_str().unwrap_or("").to_string();
-                    if url.is_empty() {
-                        return None;
-                    }
-                    Some(SearchResult {
-                        title: it["title"].as_str().unwrap_or("(untitled)").to_string(),
-                        url,
-                        snippet: it["snippet"].as_str().unwrap_or("").to_string(),
-                    })
-                })
-                .take(limit)
-                .collect()
+        .context("Keenable response has no results array")?;
+    Ok(items
+        .iter()
+        .filter_map(|it| {
+            let url = it["url"].as_str().unwrap_or("").to_string();
+            if url.is_empty() {
+                return None;
+            }
+            Some(SearchResult {
+                title: it["title"].as_str().unwrap_or("(untitled)").to_string(),
+                url,
+                snippet: it["snippet"].as_str().unwrap_or("").to_string(),
+            })
         })
-        .unwrap_or_default()
+        .take(limit)
+        .collect())
 }
 
 // ── Tavily (keyed JSON — used when only a Tavily key is set) ──────────────────
@@ -846,7 +874,7 @@ mod tests {
                 {"title":"over the limit","url":"https://example.com/","snippet":"y"}]}"#,
         )
         .unwrap();
-        let parsed = parse_keenable_results(&v, 2);
+        let parsed = parse_keenable_results(&v, 2).unwrap();
         assert_eq!(
             parsed.len(),
             2,
@@ -855,7 +883,12 @@ mod tests {
         assert_eq!(parsed[0].url, "https://tokio.rs/");
         assert_eq!(parsed[0].snippet, "An async runtime");
         assert_eq!(parsed[1].title, "(untitled)");
-        assert!(parse_keenable_results(&serde_json::json!({}), 5).is_empty());
+        assert!(parse_keenable_results(&serde_json::json!({}), 5).is_err());
+        assert!(
+            parse_keenable_results(&serde_json::json!({"results":[]}), 5)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -891,6 +924,27 @@ mod tests {
                 assert!(kept.contains(&r.url), "n={n}: lost url {}", r.url);
             }
         }
+    }
+
+    #[test]
+    fn oversized_citation_preserves_other_complete_results() {
+        let hits = vec![
+            SearchResult {
+                title: "long".into(),
+                url: format!("https://a.test/{}", "x".repeat(4096)),
+                snippet: String::new(),
+            },
+            SearchResult {
+                title: "short".into(),
+                url: "https://b.test/".into(),
+                snippet: "text".into(),
+            },
+        ];
+        let out = render_web_results(hits);
+        assert!(out.chars().count() <= KEENABLE_OUTPUT_BUDGET);
+        assert!(out.contains("1. short\n   https://b.test/"));
+        assert!(out.contains("Omitted due to output limit: 1"));
+        assert!(!out.contains("a.test"));
     }
 
     #[test]

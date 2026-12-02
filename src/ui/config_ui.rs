@@ -995,9 +995,11 @@ fn print_config(cfg: &cli_config::CliConfig) {
     // only true when NEITHER is present: Jina alone is a working (if secondary) search backend, so
     // warning next to a set Jina key would be wrong.
     section("Web search");
-    let keenable_key = cfg.reach.as_ref().and_then(|r| r.resolved_keenable_key());
-    let tavily_key = cfg.reach.as_ref().and_then(|r| r.resolved_tavily_key());
-    let jina_key = cfg.reach.as_ref().and_then(|r| r.resolved_jina_key());
+    let default_reach = cli_config::ReachConfig::default();
+    let reach = cfg.reach.as_ref().unwrap_or(&default_reach);
+    let keenable_key = reach.resolved_keenable_key();
+    let tavily_key = reach.resolved_tavily_key();
+    let jina_key = reach.resolved_jina_key();
     row(
         "keenable key",
         match &keenable_key {
