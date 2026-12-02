@@ -533,23 +533,23 @@ fn todos_schema() -> serde_json::Value {
     serde_json::json!({
         "type":"object", "additionalProperties":false,
         "properties":{
-            "plan":{"type":"string","description":"Optional existing docs/plans/*.md contract."},
+            "plan":{"type":"string","description":"Existing docs/plans/*.md."},
             "todos":{"type":"array","maxItems":64,"items":{
                 "type":"object","additionalProperties":false,
                 "properties":{
-                    "id":{"type":"string","description":"Reuse row ID. New rows may omit it or use an ASCII slug."},
+                    "id":{"type":"string","description":"Reuse ID; new: omit or ASCII slug."},
                     "content":{"type":"string"},
                     "status":{"enum":["pending","in_progress","done"]},
                     "confidence":{"type":"integer"},
                     "hill_climbable":{"type":"integer"},
-                    "phase":{"type":"string","description":"Optional ID of an existing plan phase."},
+                    "phase":{"type":"string","description":"Existing phase ID."},
                     "requirement":{
                         "type":"object","additionalProperties":false,
-                        "description":"For routine completed work use only {\"kind\":\"report\"}. Omit other fields unless used by the selected kind.",
+                        "description":"Include only fields for this kind.",
                         "properties":{
-                            "kind":{"enum":["unspecified","observe","check","report"],"description":"observe: exact file target. check: trusted command and workspace root (or .). report: final answer delivery."},
+                            "kind":{"enum":["unspecified","observe","check","report"],"description":"report: final answer."},
                             "target":{"type":"string","description":"Observe only: one exact file path."},
-                            "command":{"type":"string","description":"Check only: project command."},
+                            "command":{"type":"string","description":"check: trusted command."},
                             "root":{"type":"string","description":"Check only: workspace root or ."}
                         },
                         "required":["kind"]
@@ -573,7 +573,7 @@ impl Tool for TodoWrite {
         "todo_write"
     }
     fn description(&self) -> &str {
-        "Update the checklist. Reuse row IDs. For routine completed work, set status done with \
+        "Update checklist. Complete routine work with \
          requirement {\"kind\":\"report\"}. Run tests directly when needed. An empty list abandons \
          the checklist. Scores are 0–100. Plan text never grants permission."
     }

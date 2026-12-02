@@ -1267,10 +1267,7 @@ impl Tool for Process {
         "process"
     }
     fn description(&self) -> &str {
-        "Background builds/servers beyond shell_run timeout. For temporary previews or QA servers, \
-         start with lifetime=turn. For servers, use status or wait with a log cursor to detect \
-         readiness. For finite builds/tests, call wait once without cursor or timeout_secs: it \
-         waits for exit within the turn budget. Quick commands: shell_run."
+        "Run long builds or servers. Wait once for finite jobs; use a log cursor for server readiness. Use shell_run for quick commands."
     }
     fn parameters(&self) -> Value {
         serde_json::json!({
@@ -1280,12 +1277,12 @@ impl Tool for Process {
                 "action": {"type": "string", "enum": ["start", "list", "log", "status", "wait", "kill", "write"]},
                 "command": {"type": "string", "description": "command (start)"},
                 "cwd": {"type": "string", "description": "working dir (start)"},
-                "network": {"type": "boolean", "description": "network, including port binding (start; approval-gated)"},
-                "lifetime": {"type": "string", "enum": ["turn", "session"], "description": "start only: turn cleans up a temporary job when its turn ends; session leaves it running (default)"},
+                "network": {"type": "boolean", "description": "allow networking/port binding at start"},
+                "lifetime": {"type": "string", "enum": ["turn", "session"], "description": "start: turn for temporary QA; session persists (default)"},
                 "id": {"type": "string", "description": "proc_<n> (except start/list)"},
-                "cursor": {"type": "integer", "description": "prior next_cursor, starting at 0; wait returns on new output or exit"},
+                "cursor": {"type": "integer", "description": "prior next_cursor (initially 0); wait for output or exit"},
                 "format": crate::agent::result_format::schema_property(),
-                "timeout_secs": {"type": "integer", "maximum": 60, "description": "optional short wait (0–60 seconds); omit for a finite command to wait through exit, or with a cursor to wait up to 10 seconds for output"},
+                "timeout_secs": {"type": "integer", "maximum": 60, "description": "omit to wait for exit (10s with cursor)"},
                 "input": {"type": "string", "description": "stdin (write)"},
                 "enter": {"type": "boolean", "description": "append newline (write; default true)"}
             },
