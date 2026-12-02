@@ -586,6 +586,12 @@ pub(crate) fn registry_with_task(
         Some(r) => r.canonicalize().unwrap_or(r),
         None => resolve_root()?,
     };
+    if crate::agent::computer::isolated() {
+        let mut registry = ToolRegistry::new();
+        crate::agent::computer::register(&mut registry);
+        publish_active_tools(&registry);
+        return Ok(registry);
+    }
     if let Some(registry) = restricted_registry(&root) {
         publish_active_tools(&registry);
         return Ok(registry);
@@ -2155,9 +2161,11 @@ impl FileRead {
         crate::agent::planning::check_direct(self, ctx)?;
         bounded_native_arguments(args, "file_read")?;
         let list = args.get("files").and_then(Value::as_array);
-        if list.is_some_and(Vec::is_empty) {
+        if list.is_some_and(Vec::is_empty) && str_arg(args, "path").is_err() {
             bail!("files[] is empty — pass at least one {{path,start,end}} entry, or use `path`");
         }
+        // Some providers fill an unused array with [] even for a valid single-file request.
+        let list = list.filter(|entries| !entries.is_empty());
         let single;
         let shown = if let Some(list) = list {
             &list[..list.len().min(MULTI_READ_MAX_FILES)]
@@ -5493,8 +5501,8 @@ impl Tool for ShellRun {
         // shell (same `cmd /C chcp 65001>nul` / `sh -c` shape as always), scrubs the environment,
         // arms the platform backend, and refuses outright where policy says so (strict without
         // kernel backing, unattended without opt-in).
-        let request = match browser_url {
-            Some(url) => browser_open_request(url, dir.clone(), self.root.clone())?,
+        let request = match &browser_url {
+            Some(url) => browser_open_request(url.clone(), dir.clone(), self.root.clone())?,
             None => crate::sandbox::request::SandboxRequest::shell(
                 crate::sandbox::CommandOrigin::ShellRun,
                 command,
@@ -5553,6 +5561,12 @@ impl Tool for ShellRun {
         // This is after all typed refusal/cancellation paths, never derived from exit text.
         if let Some(ctx) = ctx.as_ref().filter(|_| workspace_effect) {
             ctx.note_task_effects_at(Some(&dir));
+        }
+        if let Some(url) = browser_url {
+            if crate::ui::events::desktop_open_local(&url)? {
+                sbx.finish(crate::sandbox::runner::Outcome::Exit(Some(0)));
+                return Ok(format!("Requested Desktop preview for {url}"));
+            }
         }
         let (mut child, containment) = match sbx.spawn_contained() {
             Ok(spawned) => spawned,
@@ -5648,15 +5662,9 @@ impl Tool for ShellRun {
                     }
                     let interval = Duration::from_millis(40);
                     let remaining = timeout.saturating_sub(start.elapsed());
-                    // Esc is cooperative, so cap the kernel wait at the cancellation cadence.
-                    // Without a cancel token, wake only for exit, the next progress note or timeout.
-                    let max_wait = if cancel.is_some() {
-                        remaining.min(interval)
-                    } else {
-                        remaining
-                            .min(Duration::from_secs(next_note).saturating_sub(start.elapsed()))
-                    };
-                    exit_wait.wait(max_wait, interval);
+                    let max_wait = remaining
+                        .min(Duration::from_secs(next_note).saturating_sub(start.elapsed()));
+                    exit_wait.wait_cancellable(max_wait, interval, cancel.as_ref());
                 }
             }
         };
@@ -6451,6 +6459,19 @@ mod tests {
         assert!(whole_file_symbol_hint(false, true, 800).is_none());
         assert!(whole_file_symbol_hint(true, false, 800).is_none());
         assert!(whole_file_symbol_hint(true, true, FILE_READ_MAX_LINES + 1).is_none());
+    }
+
+    #[test]
+    fn file_read_accepts_an_empty_batch_placeholder_with_a_valid_single_path() {
+        let root = temp_root("single-read-empty-batch");
+        std::fs::write(root.join("brief.md"), "first\nsecond\nthird\n").unwrap();
+        let tool = FileRead::new(root);
+        let result = tool
+            .execute(&serde_json::json!({"files":[],"path":"brief.md","start":2,"end":2}))
+            .unwrap();
+        assert!(result.contains("second"));
+        assert!(!result.contains("third"));
+        assert!(tool.execute(&serde_json::json!({"files":[]})).is_err());
     }
 
     #[test]

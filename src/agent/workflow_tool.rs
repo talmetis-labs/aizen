@@ -10,8 +10,7 @@
 //!   allow native editors to overlap. Same-file, shell/build and unrestricted dispatches remain
 //!   barriers; `after` orders dependencies. The parent consolidates and verifies actual edits.
 //!   Admission limits how many run AT ONCE (see `task_tool::max_parallel_subagents_pub`).
-//! - `implement`: that chain prebuilt from one `prompt` — daedalus, then themis with a
-//!   `VERDICT: PASS|FAIL` contract and one fix loop back to daedalus, then nemesis.
+//! - `implement`: one daedalus task makes the change and runs its project tests.
 //! - `verify`: the adversarial-refuter preset — each finding gets a read-only reviewer explicitly
 //!   prompted to REFUTE it (industrially measured at ~0.93 accuracy filtering false positives).
 //!   No synthesis: the per-finding verdicts return raw.
@@ -231,64 +230,23 @@ fn propose_edits_spec(args: &Value) -> Result<WorkflowSpec> {
     })
 }
 
-/// The `implement` preset: daedalus makes the change, themis verifies it (report opening with
-/// `VERDICT: PASS|FAIL`; a FAIL re-dispatches daedalus once with the failure), nemesis reviews
-/// the result. One call instead of three hand-chained turns, each re-briefed through the
-/// parent. The same spec as a file: `bench-fixtures/workflows/implement.json`.
-pub(crate) fn implement_spec(prompt: &str) -> WorkflowSpec {
-    let task =
-        |id: &str, role: &str, after: &[&str], retry: Option<&str>, brief: String| WorkflowTask {
-            id: id.to_string(),
-            role: role.to_string(),
-            prompt: brief,
-            after: after.iter().map(|s| s.to_string()).collect(),
-            retry_on_fail: retry.map(str::to_string),
-            ..Default::default()
-        };
-    let mut implement = task("implement", "daedalus", &[], None, prompt.to_string());
-    implement.expected_output =
-        Some("What changed, with file:line, and the build or test command you ran.".into());
-    let mut verify = task(
-        "verify",
-        "themis",
-        &["implement"],
-        Some("implement"),
-        format!(
-            "Verify the change reported above, made for this request: {prompt}\n\nRun the \
-             project's fast check and the narrowest tests that cover it (git_inspect diff shows \
-             what changed). Your FIRST line must be exactly `VERDICT: PASS` or `VERDICT: FAIL` \
-             (`VERDICT: INCONCLUSIVE` only if nothing could run), then the exact commands, exit \
-             codes and the decisive failing output with file:line."
-        ),
-    );
-    verify.boundaries = Some("Do not edit files.".into());
-    let review = task(
-        "review",
-        "nemesis",
-        &["verify"],
-        None,
-        format!(
-            "Review the change made for this request: {prompt}\n\nUse git_inspect diff for the \
-             actual change and the verify report above for its test status. Findings with \
-             severity and file:line, then one line: safe to merge, or not, and why."
-        ),
-    );
+/// One implementation worker runs the relevant project tests and reports their output.
+fn implement_spec(prompt: &str) -> WorkflowSpec {
     WorkflowSpec {
         name: "implement".into(),
-        tasks: vec![implement, verify, review],
-        synthesis: Some(Synthesis {
-            model: None,
-            prompt: Some(
-                "Report in order: what was implemented (implement), the test verdict with its \
-                 evidence (verify — if it failed after the retry, say so first), and the review \
-                 findings (review)."
-                    .into(),
+        tasks: vec![WorkflowTask {
+            id: "implement".into(),
+            role: "daedalus".into(),
+            prompt: format!("{prompt}\n\nRun the relevant project tests and report their results."),
+            expected_output: Some(
+                "Changes with file references, test commands, and results.".into(),
             ),
-        }),
+            ..Default::default()
+        }],
+        synthesis: None,
         prepared_synthesis: None,
     }
 }
-
 /// Build the spec for one call. Pure for role-only tasks; a task naming an `agent` resolves that
 /// specialist from disk to classify its write-capability (see [`task_is_writer`]).
 pub(crate) fn build_spec(args: &Value) -> Result<(WorkflowSpec, bool)> {
@@ -459,7 +417,7 @@ pub(crate) fn build_spec(args: &Value) -> Result<(WorkflowSpec, bool)> {
             if let Some(why) = crate::agent::task_tool::thin_brief(prompt) {
                 bail!("implement: {why}");
             }
-            Ok((implement_spec(prompt), true))
+            Ok((implement_spec(prompt), false))
         }
         "verify" => {
             let findings = args
@@ -1025,33 +983,22 @@ mod tests {
     }
 
     #[test]
-    fn implement_mode_builds_the_chain_with_one_fix_loop() {
-        let (spec, synth) = build_spec(&serde_json::json!({
+    fn implement_mode_uses_one_worker_with_project_tests() {
+        let (spec, synthesize) = build_spec(&serde_json::json!({
             "mode": "implement",
             "prompt": "add parse_pairs to src/lib.rs"
         }))
         .unwrap();
-        assert!(synth);
-        let ids: Vec<&str> = spec.tasks.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(ids, ["implement", "verify", "review"]);
-        let roles: Vec<&str> = spec.tasks.iter().map(|t| t.role.as_str()).collect();
-        assert_eq!(roles, ["daedalus", "themis", "nemesis"]);
-        assert_eq!(spec.tasks[1].after, ["implement"]);
-        assert_eq!(spec.tasks[1].retry_on_fail.as_deref(), Some("implement"));
-        assert_eq!(spec.tasks[2].after, ["verify"]);
-        assert!(
-            spec.tasks[1].prompt.contains("VERDICT: PASS"),
-            "verdict contract"
-        );
-        assert!(spec.tasks[0].prompt.contains("add parse_pairs"));
-        // Two writers (daedalus, themis) — legal because `after` puts them in different waves.
-        enforce_singular_writer(&spec).unwrap();
-        assert!(
-            build_spec(&serde_json::json!({"mode": "implement"})).is_err(),
-            "a prompt is required"
-        );
+        assert!(!synthesize);
+        let [worker] = spec.tasks.as_slice() else {
+            panic!("expected one implementation worker");
+        };
+        assert_eq!(worker.role, "daedalus");
+        assert!(worker.prompt.contains("add parse_pairs"));
+        assert!(worker.prompt.contains("Run the relevant project tests"));
+        assert!(worker.retry_on_fail.is_none());
+        assert!(build_spec(&serde_json::json!({"mode": "implement"})).is_err());
     }
-
     #[test]
     fn fanout_parses_after_as_array_or_string_and_refuses_bad_chains() {
         let (spec, _) = build_spec(&serde_json::json!({

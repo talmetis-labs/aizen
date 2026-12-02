@@ -418,33 +418,15 @@ async fn real_mixed_access(planned: bool, workflow: bool, case: AccessCase) {
     for (index, record) in records.iter().enumerate() {
         assert_eq!(record.call_id, calls[index].id);
         assert_eq!(record.outcome.effect_state, tools::ToolEffectState::Settled);
-        assert_eq!(
-            record.outcome.failure.is_some(),
-            workflow && !shared,
-            "settled workflow writes remain unverified until the parent checks them: {}",
+        assert!(
+            record.outcome.failure.is_none(),
+            "settled work can be reported without an automatic check: {}",
             record.outcome.observation.text
         );
         if workflow {
             assert_workflow_child_statuses(
                 &record.outcome.observation.text,
-                &[
-                    (
-                        "first",
-                        if shared {
-                            "done"
-                        } else {
-                            "incomplete-unverified-handoff"
-                        },
-                    ),
-                    (
-                        "reader",
-                        if cross {
-                            "incomplete-unverified-handoff"
-                        } else {
-                            "done"
-                        },
-                    ),
-                ],
+                &[("first", "done"), ("reader", "done")],
             );
         }
         let tool = registry
@@ -864,19 +846,15 @@ async fn real_native_dispatch_case(
     for (index, (record, call)) in records.iter().zip(&calls).enumerate() {
         assert_eq!(record.call_id, call.id);
         assert_eq!(record.outcome.effect_state, tools::ToolEffectState::Settled);
-        assert_eq!(
-            record.outcome.failure.is_some(),
-            workflow,
-            "native workflow edits without a parent check are settled handoffs, not success: {}",
+        assert!(
+            record.outcome.failure.is_none(),
+            "settled scoped edits can be reported without an automatic check: {}",
             record.outcome.observation.text
         );
         if workflow {
             assert_workflow_child_statuses(
                 &record.outcome.observation.text,
-                &[
-                    ("task-a", "incomplete-unverified-handoff"),
-                    ("task-b", "incomplete-unverified-handoff"),
-                ],
+                &[("task-a", "done"), ("task-b", "done")],
             );
         }
         assert!(

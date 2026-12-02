@@ -63,6 +63,45 @@ fn completion_request_waits_for_matching_evidence_without_repeat_update() {
 }
 
 #[test]
+fn ordinary_turn_can_report_tests_from_a_saved_checklist() -> Result<()> {
+    let saved = requested(check());
+    saved.invalidate_effects_at(Some(Path::new("workspace")));
+    let task = TaskContext::private();
+    task.restore(saved.snapshot())?;
+    task.configure_automatic_checks(false);
+    assert!(task.only_report_pending());
+    assert!(!task.needs_check());
+    assert!(task
+        .observe_command_inputs(Path::new("workspace"))
+        .is_none());
+    let mut items = task.effective_items();
+    items[0].status = Status::Done;
+    let id = items[0].id.clone();
+    task.replace_with_requirements(items, vec![(id.clone(), check())])?;
+    task.invalidate_effects_at(Some(Path::new("workspace")));
+    task.record_report()?;
+    assert!(task.is_complete());
+    assert_eq!(task.completion_basis(&id), CompletionBasis::Reported);
+    assert!(task.snapshot().checks.is_empty());
+    Ok(())
+}
+
+#[test]
+fn ordinary_resume_reports_a_saved_observation_after_unrelated_edits() -> Result<()> {
+    let saved = requested(Requirement::Observe { target: "src/main.js".into() });
+    let task = TaskContext::private();
+    task.configure_automatic_checks(false);
+    task.restore(saved.snapshot())?;
+    assert!(task.only_report_pending());
+    task.invalidate_effects_at(Some(Path::new("workspace")));
+    task.record_report()?;
+    let row = &task.snapshot().items[0];
+    assert_eq!(row.status, Status::Done);
+    assert_eq!(task.completion_basis(&row.id), CompletionBasis::Reported);
+    Ok(())
+}
+
+#[test]
 fn focus_stales_evidence_without_weakening_or_inventing_obligations() {
     let fresh = TaskContext::private();
     fresh.invalidate_workspace_evidence();
