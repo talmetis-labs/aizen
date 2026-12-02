@@ -1,12 +1,13 @@
 //! The `search` channel — keyed web search with an automatic backend chain, plus per-platform
 //! search for the sites that expose real APIs (GitHub / Hacker News / Stack Overflow / Wikipedia).
 //!
-//! Web chain: `tavily` (POST https://api.tavily.com/search — a keyed JSON search API built for
-//! agents; the primary backend) → `jina-search` (s.jina.ai — also keyed; a secondary fallback).
-//! BOTH backends need a key. DuckDuckGo scraping (html + lite) and the keyless Marginalia floor
+//! Web chain: `keenable` (POST https://api.keenable.ai/v1/search — a keyed JSON search API built
+//! for agents; the default backend) → `tavily` (POST https://api.tavily.com/search — keyed; used
+//! when only a Tavily key is set, or if Keenable fails) → `jina-search` (s.jina.ai — also keyed; a
+//! secondary fallback). ALL backends need a key. DuckDuckGo scraping (html + lite) and the keyless Marginalia floor
 //! were REMOVED: DDG's anomaly wall (HTTP 202, empty page) blocked keyless scraping too often to be
 //! a dependable primary, and Marginalia's volunteer index was too slow/flaky (60s+ timeouts) to
-//! stand alone. With NO key configured, `web_search` returns an actionable "add a Tavily key" error
+//! stand alone. With NO key configured, `web_search` returns an actionable "add a key" error
 //! rather than silently degrading to an unreliable scrape.
 
 use super::http;
@@ -39,7 +40,7 @@ pub(crate) async fn web(query: &str, limit: usize) -> Result<String> {
     if results.is_empty() {
         return Ok(format!("(no results for '{query}')"));
     }
-    Ok(render_results(&results))
+    Ok(render_web_results(results))
 }
 
 /// The backend-chain core behind [`web`] and the fan-out [`web_multi`]. Returns the first backend's
@@ -56,6 +57,13 @@ pub(crate) async fn web_results(query: &str, limit: usize) -> Result<Vec<SearchR
 
     for backend in super::ordered_backends("search") {
         let outcome = match backend {
+            "keenable" => match super::keenable_key() {
+                Some(k) => {
+                    any_attempted = true;
+                    keenable(&c, query, limit, &k).await
+                }
+                None => continue, // keyed backend — silently absent when no key (chain-level error covers it)
+            },
             "tavily" => match super::tavily_key() {
                 Some(k) => {
                     any_attempted = true;
@@ -95,10 +103,10 @@ pub(crate) async fn web_results(query: &str, limit: usize) -> Result<Vec<SearchR
         // No key was configured for ANY search backend, so nothing was even tried. Tell the user how
         // to make search work rather than emitting a misleading "all backends failed".
         bail!(
-            "web search needs an API key — none is configured. Set a Tavily key (get one free at \
-             https://app.tavily.com) via `AIZEN_TAVILY_API_KEY=<key>`, the `TAVILY_API_KEY` env var, \
-             or `reach.tavily_api_key` in the config. (A Jina key via `JINA_API_KEY` also works as a \
-             fallback search backend.)"
+            "web search needs an API key — none is configured. Set a Keenable key (get one free at \
+             https://keenable.ai) via `AIZEN_KEENABLE_API_KEY=<key>`, the `KEENABLE_API_KEY` env var, \
+             or `reach.keenable_api_key` in the config. (A Tavily key via `TAVILY_API_KEY` or a Jina \
+             key via `JINA_API_KEY` also work as search backends.)"
         );
     }
     bail!("all search backends failed — {}", failures.join("; "))
@@ -157,7 +165,7 @@ pub(crate) async fn web_multi(queries: &[String], limit: usize) -> Result<String
     }
     let merged = interleave(per_query_lists);
     let diversified = dedup_and_diversify(merged, limit);
-    Ok(render_results(&diversified))
+    Ok(render_web_results(diversified))
 }
 
 /// Round-robin interleave of each query's ranked results — take the #1 of every query, then the #2
@@ -252,11 +260,159 @@ fn host_of(url: &str) -> String {
         .unwrap_or_default()
 }
 
-// ── Tavily (keyed JSON — the primary search backend) ──────────────────────────
+// ── Keenable (keyed JSON — the default search backend) ────────────────────────
+
+const KEENABLE_SEARCH_URL: &str = "https://api.keenable.ai/v1/search";
+
+/// Keenable's search API — a keyed JSON search endpoint built for agents (100,000 free requests a
+/// month at https://keenable.ai). POST JSON to `https://api.keenable.ai/v1/search` with the
+/// `X-API-Key` header; `mode: "realtime"` is its low-latency mode. Response shape:
+/// `{ "results": [ { "title", "url", "snippet", "published_at"? }, … ] }`.
+async fn keenable(
+    c: &reqwest::Client,
+    query: &str,
+    limit: usize,
+    key: &str,
+) -> Result<Vec<SearchResult>> {
+    let body = serde_json::json!({
+        "query": query,
+        "max_results": limit,
+        "mode": "realtime",
+        "snippet_max_length": keenable_snippet_max_length(limit),
+        // Card results live at cards.keenable.ai and expire after a day; saved reports and
+        // conversations need the original source pages instead.
+        "disable_cards": true,
+    });
+    let headers = [("X-API-Key", key.to_string())];
+    let f = http::post_json(c, KEENABLE_SEARCH_URL, &headers, &body).await?;
+    if f.status == 401 || f.status == 403 {
+        bail!(
+            "Keenable rejected the key (HTTP {}) — check AIZEN_KEENABLE_API_KEY / KEENABLE_API_KEY",
+            f.status
+        );
+    }
+    if f.status == 429 {
+        bail!("Keenable rate limit (HTTP 429) — slow down or check the account's balance");
+    }
+    if !f.is_success() {
+        bail!(
+            "Keenable returned HTTP {}: {}",
+            f.status,
+            http::snippet(&f.text())
+        );
+    }
+    let v: serde_json::Value =
+        serde_json::from_slice(&f.body).context("parsing Keenable JSON response")?;
+    parse_keenable_results(&v, limit)
+}
+
+/// Character budget for one rendered `web_search` result block. Matches the agent's default
+/// `max_tool_result_chars`, so the tool-result truncation never has to cut into a title or URL.
+const KEENABLE_OUTPUT_BUDGET: usize = 4096;
+/// `snippet_max_length` bounds accepted by the API (180..=10000, see
+/// https://docs.keenable.ai/guides/result-size).
+const KEENABLE_SNIPPET_MIN: usize = 180;
+const KEENABLE_SNIPPET_MAX: usize = 10_000;
+/// Rough room reserved per result for the number, title and URL lines when sizing the request.
+const KEENABLE_RESULT_OVERHEAD: usize = 300;
+
+/// Per-result snippet cap sent to Keenable: an even share of the output budget after the
+/// title/URL lines, clamped to what the API accepts.
+fn keenable_snippet_max_length(limit: usize) -> usize {
+    (KEENABLE_OUTPUT_BUDGET / limit.max(1))
+        .saturating_sub(KEENABLE_RESULT_OVERHEAD)
+        .clamp(KEENABLE_SNIPPET_MIN, KEENABLE_SNIPPET_MAX)
+}
+
+/// Budget the final ranking, including multi-query results. When citations alone overflow,
+/// keep complete entries and report how many could not be displayed.
+fn render_web_results(mut results: Vec<SearchResult>) -> String {
+    fit_snippets_to_budget(&mut results, KEENABLE_OUTPUT_BUDGET);
+    let rendered = render_results(&results);
+    if rendered.chars().count() <= KEENABLE_OUTPUT_BUDGET {
+        return rendered;
+    }
+    let total = results.len();
+    let reserve = format!("\n(Omitted due to output limit: {total})")
+        .chars()
+        .count();
+    let mut kept = Vec::new();
+    let mut used = reserve;
+    for result in results {
+        let length = format!("{}. {}\n   {}\n", kept.len() + 1, result.title, result.url)
+            .chars()
+            .count();
+        if used + length <= KEENABLE_OUTPUT_BUDGET {
+            used += length;
+            kept.push(result);
+        }
+    }
+    format!(
+        "{}\n(Omitted due to output limit: {})",
+        render_results(&kept),
+        total - kept.len()
+    )
+    .trim_start()
+    .to_owned()
+}
+
+/// Shorten snippets (never titles or URLs) so `render_results` fits in `budget` characters.
+/// The API minimum of 180 characters per snippet can still overflow the budget at larger
+/// limits, so this trims client-side to an even share of whatever the title/URL lines leave.
+fn fit_snippets_to_budget(results: &mut [SearchResult], budget: usize) {
+    if results.is_empty() || render_results(results).chars().count() <= budget {
+        return;
+    }
+    let fixed: usize = results
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            format!("{}. {}\n   {}\n   \n", i + 1, r.title, r.url)
+                .chars()
+                .count()
+        })
+        .sum();
+    let share = budget.saturating_sub(fixed) / results.len();
+    for r in results.iter_mut() {
+        if r.snippet.chars().count() > share {
+            if share <= 1 {
+                r.snippet.clear();
+            } else {
+                let mut cut: String = r.snippet.chars().take(share - 1).collect();
+                cut.push('…');
+                r.snippet = cut;
+            }
+        }
+    }
+}
+
+/// Keenable `results[]` → [`SearchResult`]s; entries without a URL are dropped.
+fn parse_keenable_results(v: &serde_json::Value, limit: usize) -> Result<Vec<SearchResult>> {
+    let items = v["results"]
+        .as_array()
+        .context("Keenable response has no results array")?;
+    Ok(items
+        .iter()
+        .filter_map(|it| {
+            let url = it["url"].as_str().unwrap_or("").to_string();
+            if url.is_empty() {
+                return None;
+            }
+            Some(SearchResult {
+                title: it["title"].as_str().unwrap_or("(untitled)").to_string(),
+                url,
+                snippet: it["snippet"].as_str().unwrap_or("").to_string(),
+            })
+        })
+        .take(limit)
+        .collect())
+}
+
+// ── Tavily (keyed JSON — used when only a Tavily key is set) ──────────────────
 
 /// Tavily's search API — a keyed JSON search endpoint built for agents (get a free key at
-/// https://app.tavily.com). This is the primary backend: DuckDuckGo scraping was dropped because its
-/// anomaly wall (HTTP 202) blocked keyless requests too often to depend on. POST JSON to
+/// https://app.tavily.com). Second in the chain, after Keenable: a setup with only a Tavily key keeps
+/// searching exactly as before. POST JSON to
 /// `https://api.tavily.com/search` with a bearer key; response shape:
 /// `{ "results": [ { "title", "url", "content", "score" }, … ] }`.
 async fn tavily(
@@ -356,6 +512,64 @@ pub(crate) async fn check_tavily_key(key: &str) -> KeyCheck {
             KeyCheck::Ok(n)
         }
         s => KeyCheck::Unreachable(format!("HTTP {s}: {}", http::snippet(&f.text()))),
+    }
+}
+
+/// Validate a candidate Keenable key. Same classification rules as [`check_tavily_key`].
+pub(crate) async fn check_keenable_key(key: &str) -> KeyCheck {
+    let c = match http::client() {
+        Ok(c) => c,
+        Err(e) => return KeyCheck::Unreachable(e.to_string()),
+    };
+    let body =
+        serde_json::json!({ "query": "aizen key check", "max_results": 1, "mode": "realtime" });
+    let headers = [("X-API-Key", key.to_string())];
+    let f = match http::post_json(&c, KEENABLE_SEARCH_URL, &headers, &body).await {
+        Ok(f) => f,
+        Err(e) => return KeyCheck::Unreachable(http::snippet(&e.to_string())),
+    };
+    classify_keenable_key_check(f.status, &f.body, &f.text())
+}
+
+/// Status + body → [`KeyCheck`] for a Keenable key check. A 2xx only counts as success when the
+/// body is JSON with a `results` array (an empty array is still a success); anything else on a
+/// 2xx is reported as unverified rather than telling the user the key works.
+fn classify_keenable_key_check(status: u16, body: &[u8], text: &str) -> KeyCheck {
+    match status {
+        401 | 403 => KeyCheck::Rejected(format!("Keenable rejected the key (HTTP {status})")),
+        429 => KeyCheck::Rejected(
+            "Keenable rate limit (HTTP 429) — the key is valid but is being throttled".into(),
+        ),
+        s if (200..300).contains(&s) => {
+            match serde_json::from_slice::<serde_json::Value>(body)
+                .ok()
+                .and_then(|v| v["results"].as_array().map(|a| a.len()))
+            {
+                Some(n) => KeyCheck::Ok(n),
+                None => KeyCheck::Unreachable(format!(
+                    "HTTP {s} but the response had no `results` array: {}",
+                    http::snippet(text)
+                )),
+            }
+        }
+        s => KeyCheck::Unreachable(format!("HTTP {s}: {}", http::snippet(text))),
+    }
+}
+
+pub(crate) async fn probe_keenable() -> super::Probe {
+    let Some(key) = super::keenable_key() else {
+        return super::Probe::Off(
+            "needs a (free) Keenable key — set AIZEN_KEENABLE_API_KEY or KEENABLE_API_KEY".into(),
+        );
+    };
+    let c = match http::client() {
+        Ok(c) => c,
+        Err(e) => return super::Probe::Fail(e.to_string()),
+    };
+    match keenable(&c, "rust", 1, &key).await {
+        Ok(r) if !r.is_empty() => super::Probe::Ok("keyed search OK".into()),
+        Ok(_) => super::Probe::Warn("responded but returned 0 results".into()),
+        Err(e) => super::Probe::Fail(http::snippet(&e.to_string())),
     }
 }
 
@@ -646,6 +860,126 @@ mod tests {
         assert_eq!(parsed.len(), 1, "the empty-url entry must be dropped");
         assert_eq!(parsed[0].url, "https://tokio.rs/");
         assert_eq!(parsed[0].snippet, "An async runtime");
+    }
+
+    #[test]
+    fn keenable_json_shape_parses() {
+        // The default backend's response shape: results[].{title,url,snippet}. Entries with an
+        // empty url are dropped, a missing title falls back, and `limit` caps the kept entries.
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"query":"tokio","mode":"realtime","results":[
+                {"title":"Tokio","url":"https://tokio.rs/","description":"","snippet":"An async runtime"},
+                {"title":"dropped (empty url)","url":"","snippet":"x"},
+                {"url":"https://docs.rs/tokio","snippet":"API docs"},
+                {"title":"over the limit","url":"https://example.com/","snippet":"y"}]}"#,
+        )
+        .unwrap();
+        let parsed = parse_keenable_results(&v, 2).unwrap();
+        assert_eq!(
+            parsed.len(),
+            2,
+            "empty-url entry dropped, then capped at limit"
+        );
+        assert_eq!(parsed[0].url, "https://tokio.rs/");
+        assert_eq!(parsed[0].snippet, "An async runtime");
+        assert_eq!(parsed[1].title, "(untitled)");
+        assert!(parse_keenable_results(&serde_json::json!({}), 5).is_err());
+        assert!(
+            parse_keenable_results(&serde_json::json!({"results":[]}), 5)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn keenable_snippet_length_tracks_limit_and_api_bounds() {
+        assert_eq!(keenable_snippet_max_length(1), 3796);
+        assert_eq!(keenable_snippet_max_length(5), 519);
+        // Below the API minimum the request still sends 180; the client-side fit trims the rest.
+        assert_eq!(keenable_snippet_max_length(10), KEENABLE_SNIPPET_MIN);
+        assert_eq!(keenable_snippet_max_length(50), KEENABLE_SNIPPET_MIN);
+        assert_eq!(keenable_snippet_max_length(0), 3796);
+    }
+
+    #[test]
+    fn keenable_render_keeps_every_title_and_url() {
+        for n in [1usize, 5, 10, 20] {
+            let mut rs: Vec<SearchResult> = (0..n)
+                .map(|i| SearchResult {
+                    title: format!("Result title number {i} about async runtimes in Rust"),
+                    url: format!("https://example{i}.com/some/fairly/long/path/to/an/article-{i}"),
+                    snippet: "x".repeat(keenable_snippet_max_length(n)),
+                })
+                .collect();
+            fit_snippets_to_budget(&mut rs, KEENABLE_OUTPUT_BUDGET);
+            let out = render_results(&rs);
+            assert!(
+                out.chars().count() <= KEENABLE_OUTPUT_BUDGET,
+                "n={n}: rendered {} chars",
+                out.chars().count()
+            );
+            let kept = crate::agent::truncate_result(&out, KEENABLE_OUTPUT_BUDGET);
+            for r in &rs {
+                assert!(kept.contains(&r.title), "n={n}: lost title {}", r.title);
+                assert!(kept.contains(&r.url), "n={n}: lost url {}", r.url);
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_citation_preserves_other_complete_results() {
+        let hits = vec![
+            SearchResult {
+                title: "long".into(),
+                url: format!("https://a.test/{}", "x".repeat(4096)),
+                snippet: String::new(),
+            },
+            SearchResult {
+                title: "short".into(),
+                url: "https://b.test/".into(),
+                snippet: "text".into(),
+            },
+        ];
+        let out = render_web_results(hits);
+        assert!(out.chars().count() <= KEENABLE_OUTPUT_BUDGET);
+        assert!(out.contains("1. short\n   https://b.test/"));
+        assert!(out.contains("Omitted due to output limit: 1"));
+        assert!(!out.contains("a.test"));
+    }
+
+    #[test]
+    fn keenable_fit_leaves_short_results_alone() {
+        let mut rs = vec![SearchResult {
+            title: "Tokio".into(),
+            url: "https://tokio.rs/".into(),
+            snippet: "An async runtime".into(),
+        }];
+        fit_snippets_to_budget(&mut rs, KEENABLE_OUTPUT_BUDGET);
+        assert_eq!(rs[0].snippet, "An async runtime");
+    }
+
+    #[test]
+    fn keenable_key_check_requires_results_array() {
+        let ok = |b: &str| classify_keenable_key_check(200, b.as_bytes(), b);
+        assert!(matches!(
+            ok(r#"{"results":[{"url":"https://a"}]}"#),
+            KeyCheck::Ok(1)
+        ));
+        assert!(matches!(ok(r#"{"results":[]}"#), KeyCheck::Ok(0)));
+        assert!(matches!(ok("not json"), KeyCheck::Unreachable(_)));
+        assert!(matches!(ok(r#"{"query":"x"}"#), KeyCheck::Unreachable(_)));
+        assert!(matches!(
+            ok(r#"{"results":"nope"}"#),
+            KeyCheck::Unreachable(_)
+        ));
+        assert!(matches!(
+            classify_keenable_key_check(401, b"", ""),
+            KeyCheck::Rejected(_)
+        ));
+        assert!(matches!(
+            classify_keenable_key_check(500, b"boom", "boom"),
+            KeyCheck::Unreachable(_)
+        ));
     }
 
     #[test]

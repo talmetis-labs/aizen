@@ -501,7 +501,7 @@ const TIPS: &[&str] = &[
     "`/skills` loads reusable step-by-step procedures on demand",
     "delegate a sub-task with the `task` tool for parallel work",
     "`/cost` and `/tokens` show this session's usage",
-    "set a Tavily key (`/config`) to unlock `web_search`",
+    "set a Keenable (or Tavily) key (`/config`) to unlock `web_search`",
     "`/apps` connects GitHub, Notion, Slack & more via MCP",
     "`/approval smart` auto-runs read-only tools; `yolo` pre-authorizes the rest",
     "PgUp/PgDn scrolls back through the transcript, End returns to the live tail",
