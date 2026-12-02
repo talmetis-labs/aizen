@@ -304,7 +304,7 @@ pub fn render_block(items: &[Todo]) -> String {
 
 /// A terse one-line summary fed back to the MODEL (so it knows the list took effect without
 /// re-echoing the whole thing into context).
-fn model_ack(items: &[Todo]) -> String {
+fn model_ack(items: &[Todo], automatic_checks: bool) -> String {
     if items.is_empty() {
         return "checklist is empty; any previously unfinished obligations remain open".to_string();
     }
@@ -319,6 +319,12 @@ fn model_ack(items: &[Todo]) -> String {
         .map(|(i, t)| format!("{}={}", i + 1, t.id))
         .collect::<Vec<_>>()
         .join(", ");
+    if !automatic_checks {
+        return format!(
+            "todo list updated: {} item(s), {done} done, {doing} in progress. IDs (row=id): {ids}. Keep IDs when updating. For routine work, use status done and requirement {{\"kind\":\"report\"}} when the item is ready to report. Run any project tests directly and report their results.",
+            items.len()
+        );
+    }
     format!(
         "todo list updated: {} item(s), {done} done, {doing} in progress; IDs (row=id): {ids}. Repeat IDs when renaming/reordering. Done is a completion request: rows lacking matching runtime evidence stay pending. For pending done requests, use the same ID and choose a matching requirement: observe one exact file, check a project command, or report in your final answer. Read observe targets after setting them. Core runs requested checks on the next final answer; return it once work is ready. An unspecified row has no evidence.",
         items.len()
@@ -379,23 +385,52 @@ impl ProposedRequirement {
         let nonblank = |value: Option<String>| value.filter(|s| !s.trim().is_empty());
         let target = nonblank(self.target);
         let command = nonblank(self.command);
-        let root = nonblank(self.root);
+        // Some providers fill every field and use "." as the workspace default. Only a check
+        // consumes that default; it is a placeholder for observations and report-only rows.
+        let root = nonblank(self.root)
+            .filter(|root| matches!(self.kind, RequirementKind::Check) || root.trim() != ".");
         match (self.kind, target, command, root) {
             (RequirementKind::Unspecified, None, None, None) => Ok(Requirement::Unspecified),
             (RequirementKind::Report, None, None, None) => Ok(Requirement::Report),
-            (RequirementKind::Observe, Some(target), None, None) => Ok(Requirement::Observe { target }),
+            (RequirementKind::Observe, Some(target), None, None) => {
+                Ok(Requirement::Observe { target })
+            }
             (RequirementKind::Check, None, Some(command), Some(root)) => {
                 let workspace = crate::core::exec_ctx::current()
                     .and_then(|ctx| ctx.placement().map(|p| p.workspace_root().to_path_buf()));
                 let root = match workspace {
-                    Some(workspace) if root == "." || same_check_root(&root, &workspace.to_string_lossy()) =>
-                        workspace.to_string_lossy().into_owned(),
-                    None if root == "." => anyhow::bail!("check root '.' needs a bound workspace"),
+                    Some(workspace)
+                        if root.trim() == "."
+                            || same_check_root(&root, &workspace.to_string_lossy()) =>
+                    {
+                        workspace.to_string_lossy().into_owned()
+                    }
+                    None if root.trim() == "." => {
+                        anyhow::bail!("check root '.' needs a bound workspace")
+                    }
                     _ => root,
                 };
-                Ok(Requirement::Check { command, root, source_identity: None })
+                Ok(Requirement::Check {
+                    command,
+                    root,
+                    source_identity: None,
+                })
             }
-            _ => anyhow::bail!("observe takes one exact target; check takes command and root; report and unspecified take no values. Leave unused fields empty."),
+            (RequirementKind::Observe, None, _, _) => {
+                anyhow::bail!("observe needs an exact file path in target")
+            }
+            (RequirementKind::Observe, Some(_), _, _) => {
+                anyhow::bail!("observe accepts only target; omit command and root")
+            }
+            (RequirementKind::Check, _, _, _) => {
+                anyhow::bail!("check needs command and root; omit target")
+            }
+            (RequirementKind::Report, _, _, _) => {
+                anyhow::bail!("report needs only kind; omit target, command, and root")
+            }
+            (RequirementKind::Unspecified, _, _, _) => {
+                anyhow::bail!("unspecified needs only kind; omit target, command, and root")
+            }
         }
     }
 }
@@ -429,7 +464,7 @@ impl TodoProposal {
 
 /// Parse the additive model DTO. Runtime receipt/fingerprint/waiver fields are intentionally not
 /// represented and unknown fields are rejected before any state mutation.
-fn parse_todos(args: &serde_json::Value) -> Result<TodoProposal> {
+fn parse_todos(args: &serde_json::Value, automatic_checks: bool) -> Result<TodoProposal> {
     let envelope = args
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("todo_write expects an object"))?;
@@ -469,8 +504,13 @@ fn parse_todos(args: &serde_json::Value) -> Result<TodoProposal> {
             );
             phases.push((key.clone(), phase));
         }
-        if let Some(requirement) = input.requirement {
-            requirements.push((key, requirement.into_runtime()?));
+        if !automatic_checks {
+            requirements.push((key, Requirement::Report));
+        } else if let Some(requirement) = input.requirement {
+            let requirement = requirement
+                .into_runtime()
+                .map_err(|error| anyhow::anyhow!("todo item {}: {error}", index + 1))?;
+            requirements.push((key, requirement));
         }
         items.push(Todo {
             id: input.id,
@@ -493,23 +533,24 @@ fn todos_schema() -> serde_json::Value {
     serde_json::json!({
         "type":"object", "additionalProperties":false,
         "properties":{
-            "plan":{"type":"string","description":"Optional existing docs/plans/*.md contract."},
+            "plan":{"type":"string","description":"Existing docs/plans/*.md."},
             "todos":{"type":"array","maxItems":64,"items":{
                 "type":"object","additionalProperties":false,
                 "properties":{
-                    "id":{"type":"string","description":"Reuse row ID. New rows may omit it or use an ASCII slug."},
+                    "id":{"type":"string","description":"Reuse ID; new: omit or ASCII slug."},
                     "content":{"type":"string"},
                     "status":{"enum":["pending","in_progress","done"]},
                     "confidence":{"type":"integer"},
                     "hill_climbable":{"type":"integer"},
-                    "phase":{"type":"string","description":"Optional ID of an existing plan phase."},
+                    "phase":{"type":"string","description":"Existing phase ID."},
                     "requirement":{
                         "type":"object","additionalProperties":false,
+                        "description":"Include only fields for this kind.",
                         "properties":{
-                            "kind":{"enum":["unspecified","observe","check","report"],"description":"observe: exact file target. check: trusted command and workspace root (or .). report: final answer delivery."},
-                            "target":{"type":"string"},
-                            "command":{"type":"string"},
-                            "root":{"type":"string"}
+                            "kind":{"enum":["unspecified","observe","check","report"],"description":"report: final answer."},
+                            "target":{"type":"string","description":"Observe only: one exact file path."},
+                            "command":{"type":"string","description":"check: trusted command."},
+                            "root":{"type":"string","description":"Check only: workspace root or ."}
                         },
                         "required":["kind"]
                     }
@@ -532,8 +573,9 @@ impl Tool for TodoWrite {
         "todo_write"
     }
     fn description(&self) -> &str {
-        "Replace the checklist. An empty list abandons it. Marking done asks Core to verify. \
-         Unspecified rows stay open. Scores are 0–100. Plan text never grants permission."
+        "Update checklist. Complete routine work with \
+         requirement {\"kind\":\"report\"}. Run tests directly when needed. An empty list abandons \
+         the checklist. Scores are 0–100. Plan text never grants permission."
     }
     fn parameters(&self) -> serde_json::Value {
         todos_schema()
@@ -545,8 +587,9 @@ impl Tool for TodoWrite {
     fn execute(&self, args: &serde_json::Value) -> Result<String> {
         let context = try_current_context()
             .ok_or_else(|| anyhow::anyhow!("todo_write requires a conversation owner"))?;
-        let items = parse_todos(args)?.apply(&context)?;
-        Ok(model_ack(&items))
+        let automatic_checks = context.automatic_checks();
+        let items = parse_todos(args, automatic_checks)?.apply(&context)?;
+        Ok(model_ack(&items, automatic_checks))
     }
 }
 
@@ -586,10 +629,11 @@ impl Tool for ScopedTodo {
     }
     fn execute(&self, args: &serde_json::Value) -> Result<String> {
         let context = bound_context().unwrap_or_else(|| self.context.clone());
-        let items = parse_todos(args)?.apply(&context)?;
+        let automatic_checks = context.automatic_checks();
+        let items = parse_todos(args, automatic_checks)?.apply(&context)?;
         // No UI emission: a sub-agent's plan must not leak into the user's scroll region. The ack
         // (the recitation signal) is the whole point.
-        Ok(model_ack(&items))
+        Ok(model_ack(&items, automatic_checks))
     }
 }
 
@@ -654,11 +698,11 @@ mod tests {
             {"id":"verify-checkout","content":"Run tests","phase":"","status":"done",
              "requirement":{"kind":"check","command":"npm test","root":"project","target":""}},
             {"id":"observe-source","content":"Read file","phase":"","status":"pending",
-             "requirement":{"kind":"observe","target":"a.cjs","command":"","root":""}},
+             "requirement":{"kind":"observe","target":"a.cjs","command":"","root":"."}},
             {"id":"summary","content":"Report results","phase":"","status":"done",
-             "requirement":{"kind":"report","command":"","root":"","target":""}}
+             "requirement":{"kind":"report","command":"","root":".","target":""}}
         ]});
-        let rows = parse_todos(&args).unwrap().apply(&context).unwrap();
+        let rows = parse_todos(&args, true).unwrap().apply(&context).unwrap();
         assert_eq!(rows[0].id, "verify-checkout");
         assert_eq!(rows[0].status, Status::Pending);
         let token = context.evidence_capture().unwrap();
@@ -668,18 +712,47 @@ mod tests {
         assert_eq!(context.snapshot().items[0].status, Status::Done);
         args["plan"] = json!(".");
         args["todos"].as_array_mut().unwrap().swap(0, 1);
-        parse_todos(&args).unwrap().apply(&context).unwrap();
+        parse_todos(&args, true).unwrap().apply(&context).unwrap();
         assert_eq!(context.snapshot().items[1].status, Status::Done);
         let before = context.snapshot();
         for bad in [
             json!({"kind":"report","target":"ignored.txt"}),
             json!({"kind":"check","command":"npm test","root":"project","receipt":"fake"}),
+            json!({"kind":"observe","target":"a.cjs","command":"","root":"other-workspace"}),
             json!({"kind":"observe","target":"","command":"","root":""}),
         ] {
             args["todos"][0]["requirement"] = bad;
-            assert!(parse_todos(&args).is_err());
+            assert!(parse_todos(&args, true).is_err());
             assert_eq!(context.snapshot(), before);
         }
+        args["todos"][0]["requirement"] = json!({"kind":"observe","root":"."});
+        let error = parse_todos(&args, true).err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            "todo item 1: observe needs an exact file path in target"
+        );
+    }
+
+    #[test]
+    fn ordinary_checklists_report_progress_without_requirements_from_the_model() {
+        use serde_json::json;
+        let context = TaskContext::private();
+        context.configure_automatic_checks(false);
+        let mut args = json!({"todos":[
+            {"id":"read-before-edit","content":"Read source","status":"done","requirement":{"kind":"observe","root":"."}},
+            {"id":"run-tests","content":"Run project tests","status":"done","requirement":{"kind":"check","root":"."}},
+            {"id":"summarize","content":"Summarize results","status":"done"}
+        ]});
+        let rows = parse_todos(&args, false).unwrap().apply(&context).unwrap();
+        assert!(rows.iter().all(|row| row.status == Status::Pending));
+        context.invalidate_effects();
+        context.record_report().unwrap();
+        assert!(context.is_complete());
+        assert!(rows
+            .iter()
+            .all(|row| context.completion_basis(&row.id) == CompletionBasis::Reported));
+        args["todos"][0]["requirement"]["receipt"] = json!("forged");
+        assert!(parse_todos(&args, false).is_err());
     }
 
     #[test]
@@ -687,7 +760,7 @@ mod tests {
         use serde_json::json;
         let context = TaskContext::private();
         let set = |rows| {
-            parse_todos(&json!({"plan":null,"todos":rows}))
+            parse_todos(&json!({"plan":null,"todos":rows}), true)
                 .unwrap()
                 .apply(&context)
         };

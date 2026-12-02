@@ -794,7 +794,7 @@ async fn real_loop_repairs_reprojects_two_viewports_and_returns_typed_verified()
     let design = DesignContext::new(
         "loop-fixture",
         home.root.to_string_lossy().into_owned(),
-        DesignMode::Auto,
+        DesignMode::On,
     );
     design.begin_turn("repair-product", home.root.to_string_lossy().into_owned());
     let cfg = config(&home, &design, VisionPolicy::Supported, 9);
@@ -962,7 +962,7 @@ async fn real_loop_rejects_unprojected_review_and_returns_typed_unavailable() {
     let design = DesignContext::new(
         "loop-unavailable",
         home.root.to_string_lossy().into_owned(),
-        DesignMode::Auto,
+        DesignMode::On,
     );
     design.begin_turn("unseen-product", home.root.to_string_lossy().into_owned());
     let cfg = config(&home, &design, VisionPolicy::Unknown, 4);

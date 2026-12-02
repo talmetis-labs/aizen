@@ -1539,10 +1539,11 @@ impl TaskTool {
             }
         };
 
-        // Unrestricted writers keep their child verify gate. Exact-scoped native editors cannot
-        // run builds: their durable mutation collector arms the coordinating parent's verification,
-        // even if a later child step fails. Read-only dispatches need neither child gate nor edits.
-        let sub_verify_gate = !dispatch_is_read_only(&registry);
+        let writes_workspace = !dispatch_is_read_only(&registry);
+        let automatic_checks = writes_workspace
+            && parent_ctx
+                .task()
+                .is_some_and(|task| task.automatic_checks());
         // Inherit identity, but cancellation remains local to this dispatch and its descendants.
         // What the parent already knows, ahead of the brief: its reading list (from its
         // read-cache scope), the findings it passed as `context`, and its in-progress todo.
@@ -1611,7 +1612,7 @@ impl TaskTool {
             )),
             quiet: true, // suppress nested progress trace
             delegated_call_cap: Some(subagent_call_timeout()),
-            enable_verify_gate: sub_verify_gate && !native_scoped,
+            enable_verify_gate: automatic_checks,
             // `max_steps` is the TOTAL child budget. Start with a smaller soft cap so the core loop can
             // issue its one near-limit nudge, then extend only up to the exact requested total. There is
             // no outer continuation loop to reset this budget.
@@ -1752,7 +1753,7 @@ impl TaskTool {
         // brief (its own partial report attached). Both attempts retain their actual edits;
         // only the coordinating parent may inspect and reconcile incomplete work.
         //
-        let dispatch_lease = if sub_verify_gate && !(native_scoped && scoped_native_parallel) {
+        let dispatch_lease = if writes_workspace && !(native_scoped && scoped_native_parallel) {
             Some(
                 crate::core::workspace_txn::WorkspaceWriterLease::acquire_scoped(
                     &self.root,
@@ -1907,7 +1908,7 @@ impl TaskTool {
         let first_text = crate::agent::context_pack::prepend(pack.as_deref(), prompt);
         let (outcome, retried) = run_task_attempts(
             first_text,
-            sub_verify_gate && prepared.owned_task.is_none(),
+            automatic_checks && prepared.owned_task.is_none(),
             run_once,
             |stop| {
                 track.set_phase(

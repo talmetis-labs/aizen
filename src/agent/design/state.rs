@@ -415,7 +415,6 @@ impl DesignContext {
     pub fn evidence_scope(&self) -> String {
         self.scope()
     }
-    #[cfg(test)]
     pub fn mode(&self) -> DesignMode {
         self.with(|s| s.mode)
     }

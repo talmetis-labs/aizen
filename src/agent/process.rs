@@ -44,6 +44,8 @@ const OUTPUT_CAP: usize = 200 * 1024;
 
 /// Fast observation window after wrapper exit, and the bounded cleanup window after a stop.
 const TREE_SETTLE_WINDOW: Duration = Duration::from_secs(30);
+/// A standalone wait without a turn deadline still has a ceiling.
+const DEFAULT_COMPLETION_WAIT: Duration = Duration::from_secs(600);
 
 /// A bounded byte buffer: appends keep only the most-recent `cap` bytes (a coarse ring).
 ///
@@ -157,13 +159,22 @@ impl RingBuf {
     }
 }
 
+#[derive(Default)]
+struct ProcessSignal {
+    done: Mutex<bool>,
+    exited: Condvar,
+    output_or_exit: Condvar,
+    settled: tokio::sync::Notify,
+}
+
 /// Set the exit flag and wake every [`Process`] `wait` blocked on this entry. Called from the monitor
 /// thread when the child exits, and from [`kill_tree`] so a kill wakes its waiter at once instead of
 /// letting it sit out the remaining timeout.
-fn signal_done(notify: &(Mutex<bool>, Condvar)) {
-    let mut flag = notify.0.lock().unwrap_or_else(|e| e.into_inner());
+fn signal_done(notify: &ProcessSignal) {
+    let mut flag = notify.done.lock().unwrap_or_else(|e| e.into_inner());
     *flag = true;
-    notify.1.notify_all();
+    notify.exited.notify_all();
+    notify.output_or_exit.notify_all();
 }
 
 /// Record the first completion time before publishing `done`. Completion may race between the
@@ -570,12 +581,13 @@ struct ProcEntry {
     started: Instant,
     /// Execution scope that started this process; only that scope can see or touch the handle.
     scope: String,
+    temporary: Option<crate::core::cancel::TurnCancel>,
     out: Arc<Mutex<RingBuf>>,
     exit: Arc<Mutex<Option<i32>>>,
     done: Arc<AtomicBool>,
     /// Exit notification. The `done` atomic stays for cheap non-blocking reads (`status`, `list`);
     /// this pair is what lets `wait` BLOCK until exit instead of polling on a sleep.
-    notify: Arc<(Mutex<bool>, Condvar)>,
+    notify: Arc<ProcessSignal>,
     child: Arc<Mutex<Child>>,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     finished_at: Arc<Mutex<Option<Instant>>>,
@@ -708,6 +720,7 @@ fn start(
     cwd: Option<&str>,
     scope: &str,
     network: bool,
+    temporary: Option<crate::core::cancel::TurnCancel>,
 ) -> Result<String> {
     let dir = match cwd {
         Some(c) => confine(root, c, true)?,
@@ -842,12 +855,22 @@ fn start(
     // physical settlement before the other pipe has even been registered.
     let stdout_lifetime = lifetime.drain();
     let stderr_lifetime = lifetime.drain();
-    spawn_drain(out_pipe, Arc::clone(&out), stdout_lifetime)?;
-    spawn_drain(err_pipe, Arc::clone(&out), stderr_lifetime)?;
+    let notify = Arc::new(ProcessSignal::default());
+    spawn_drain(
+        out_pipe,
+        Arc::clone(&out),
+        Arc::clone(&notify),
+        stdout_lifetime,
+    )?;
+    spawn_drain(
+        err_pipe,
+        Arc::clone(&out),
+        Arc::clone(&notify),
+        stderr_lifetime,
+    )?;
 
     let exit = Arc::new(Mutex::new(None));
     let done = Arc::new(AtomicBool::new(false));
-    let notify = Arc::new((Mutex::new(false), Condvar::new()));
     let finished_at = Arc::new(Mutex::new(None));
 
     let exit_wait =
@@ -860,6 +883,7 @@ fn start(
         lifetime.on_release(move || {
             mark_finished(&finished_at, &done, Instant::now());
             signal_done(&notify);
+            notify.settled.notify_waiters();
         });
     }
     {
@@ -946,6 +970,7 @@ fn start(
         pid,
         started,
         scope: scope.to_string(),
+        temporary,
         out,
         exit,
         done,
@@ -986,6 +1011,7 @@ fn start(
 fn spawn_drain<R: std::io::Read + Send + 'static>(
     pipe: Option<R>,
     out: Arc<Mutex<RingBuf>>,
+    notify: Arc<ProcessSignal>,
     lifetime: DrainLifetime<ProcessOwnership>,
 ) -> Result<()> {
     if let Some(mut p) = pipe {
@@ -997,10 +1023,14 @@ fn spawn_drain<R: std::io::Read + Send + 'static>(
                 loop {
                     match p.read(&mut buf) {
                         Ok(0) | Err(_) => break,
-                        Ok(n) => out
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push(&buf[..n]),
+                        Ok(n) => {
+                            out.lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(&buf[..n]);
+                            // Synchronize with the wait predicate after releasing the buffer.
+                            let _flag = notify.done.lock().unwrap_or_else(|e| e.into_inner());
+                            notify.output_or_exit.notify_all();
+                        }
                     }
                 }
             })
@@ -1081,6 +1111,55 @@ pub fn kill_all() {
         }
     }
     reg.clear();
+}
+
+/// Stop only temporary jobs owned by this turn, and wait for the real tree and IO settlement.
+pub(super) async fn close_turn_processes(turn: &crate::core::cancel::TurnCancel) {
+    let jobs = {
+        let reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        reg.values()
+            .filter(|entry| {
+                entry
+                    .temporary
+                    .as_ref()
+                    .is_some_and(|owner| owner.same_turn(turn))
+                    && !entry._lifetime.released.load(Ordering::Acquire)
+            })
+            .map(|entry| {
+                kill_tree(entry);
+                (Arc::clone(&entry._lifetime), Arc::clone(&entry.notify))
+            })
+            .collect::<Vec<_>>()
+    };
+    let settle = async {
+        for (job, notify) in jobs {
+            let changed = notify.settled.notified();
+            if !job.released.load(Ordering::Acquire) {
+                changed.await;
+            }
+        }
+    };
+    tokio::select! {
+        _ = turn.cancelled() => {}
+        _ = tokio::time::timeout(TREE_SETTLE_WINDOW, settle) => {}
+    }
+}
+
+/// The tool's elapsed time, requested timeout and output rendering are not job progress.
+pub(super) fn poll_evidence(args: &Value, scope: &str) -> Option<String> {
+    if !matches!(args["action"].as_str(), Some("wait" | "log" | "status")) {
+        return None;
+    }
+    let id = args["id"].as_str()?;
+    let reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    let job = lookup(&reg, id, scope).ok()?;
+    let output = job.out.lock().unwrap_or_else(|e| e.into_inner());
+    Some(format!(
+        "process:{id}:{}:{}:{}",
+        output.end_offset(),
+        job.done.load(Ordering::Acquire),
+        job._lifetime.released.load(Ordering::Acquire),
+    ))
 }
 
 /// One background process, as the jobs panel shows it: the handle, whether it is still running, how
@@ -1188,8 +1267,7 @@ impl Tool for Process {
         "process"
     }
     fn description(&self) -> &str {
-        "Background builds/servers beyond shell_run timeout. start returns proc_<n>; wait blocks \
-         to exit, log cursor reads new output; status/kill/write manage it. Quick commands: shell_run."
+        "Run long builds or servers. Wait once for finite jobs; use a log cursor for server readiness. Use shell_run for quick commands."
     }
     fn parameters(&self) -> Value {
         serde_json::json!({
@@ -1199,11 +1277,12 @@ impl Tool for Process {
                 "action": {"type": "string", "enum": ["start", "list", "log", "status", "wait", "kill", "write"]},
                 "command": {"type": "string", "description": "command (start)"},
                 "cwd": {"type": "string", "description": "working dir (start)"},
-                "network": {"type": "boolean", "description": "network, including port binding (start; approval-gated)"},
+                "network": {"type": "boolean", "description": "allow networking/port binding at start"},
+                "lifetime": {"type": "string", "enum": ["turn", "session"], "description": "start: turn for temporary QA; session persists (default)"},
                 "id": {"type": "string", "description": "proc_<n> (except start/list)"},
-                "cursor": {"type": "integer", "description": "prior next_cursor: new output only (log/wait)"},
+                "cursor": {"type": "integer", "description": "prior next_cursor (initially 0); wait for output or exit"},
                 "format": crate::agent::result_format::schema_property(),
-                "timeout_secs": {"type": "integer", "description": "wait seconds (default 30)"},
+                "timeout_secs": {"type": "integer", "maximum": 60, "description": "omit to wait for exit (10s with cursor)"},
                 "input": {"type": "string", "description": "stdin (write)"},
                 "enter": {"type": "boolean", "description": "append newline (write; default true)"}
             },
@@ -1256,7 +1335,15 @@ impl Tool for Process {
                     .get("network")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let id = start(&self.root, command, cwd, &scope, network)?;
+                let temporary = if args["lifetime"] == "turn" {
+                    Some(
+                        crate::core::cancel::current()
+                            .context("turn lifetime needs an active agent turn")?,
+                    )
+                } else {
+                    None
+                };
+                let id = start(&self.root, command, cwd, &scope, network, temporary)?;
                 let pid = REGISTRY
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1264,11 +1351,9 @@ impl Tool for Process {
                     .map(|e| e.pid)
                     .unwrap_or(0);
                 Ok(format!(
-                    "{id} started (pid {pid}): {command}\nIt runs in the background. For a build or \
-                     test, block on it with process(action=wait, id={id}, timeout_secs=…). For \
-                     progress on something long-lived, poll process(action=log, id={id}, \
-                     cursor=<next_cursor>) — with a cursor you get only the new output instead of \
-                     the whole log again. Stop it with process(action=kill, id={id})."
+                    "{id} started (pid {pid}): {command}\nFor a finite build or test, call wait once without cursor or timeout_secs. \
+                     For server readiness, wait with cursor=0, then use the returned next_cursor \
+                     for new output. Stop a session job with process(action=kill, id={id}) when finished."
                 ))
             }
             "list" => {
@@ -1299,18 +1384,21 @@ impl Tool for Process {
                     .get("id")
                     .and_then(|v| v.as_str())
                     .context("log needs `id`")?;
-                let reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-                let e = lookup(&reg, id, &scope)?;
-                let buf = e.out.lock().unwrap_or_else(|e| e.into_inner());
-                let out = match cursor {
-                    Some(c) => render_delta(id, &e.status_label(), c, &buf.since(c)),
-                    None => format!(
-                        "{id} [{}] next_cursor={}\n{}",
-                        e.status_label(),
-                        buf.end_offset(),
-                        buf.text().trim_end()
-                    ),
+                let out = {
+                    let reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+                    let e = lookup(&reg, id, &scope)?;
+                    let buf = e.out.lock().unwrap_or_else(|e| e.into_inner());
+                    let status = e.status_label();
+                    match cursor {
+                        Some(c) => render_delta(id, &status, c, &buf.since(c)),
+                        None => format!(
+                            "{id} [{status}] next_cursor={}\n{}",
+                            buf.end_offset(),
+                            buf.text().trim_end()
+                        ),
+                    }
                 };
+                // Formatting can spill to disk. The registry and pipe readers must stay free.
                 Ok(crate::agent::result_format::finish_log(
                     "process", args, out,
                 ))
@@ -1337,76 +1425,104 @@ impl Tool for Process {
                 let timeout = args
                     .get("timeout_secs")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(30);
-                // Snapshot the notification handle, then BLOCK on it without holding the registry
-                // lock. A condvar rather than a sleep-poll: a `cargo check` that finishes in 800ms
-                // returns in 800ms, and a kill wakes the waiter at once (see `kill_tree`).
-                let (done, notify) = {
+                    .or(cursor.map(|_| 10));
+                anyhow::ensure!(
+                    timeout.is_none_or(|seconds| seconds <= 60),
+                    "process wait timeout is too large; use at most 60s"
+                );
+                // Never hold the registry while waiting. Cursor reads can wake on output even
+                // if the process is a server that is expected to stay alive.
+                let (done, notify, output) = {
                     let reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
                     let e = lookup(&reg, &id, &scope)?;
-                    (Arc::clone(&e.done), Arc::clone(&e.notify))
+                    (
+                        Arc::clone(&e.done),
+                        Arc::clone(&e.notify),
+                        Arc::clone(&e.out),
+                    )
                 };
-                let deadline = Instant::now()
-                    .checked_add(Duration::from_secs(timeout))
-                    .context("process wait timeout is too large")?;
+                let began = Instant::now();
+                let turn_deadline = crate::core::exec_ctx::current().and_then(|ctx| ctx.deadline());
+                let deadline = match (timeout, turn_deadline) {
+                    (None, Some(turn)) => turn,
+                    (None, None) => began + DEFAULT_COMPLETION_WAIT,
+                    (Some(seconds), Some(turn)) => (began + Duration::from_secs(seconds)).min(turn),
+                    (Some(seconds), None) => began + Duration::from_secs(seconds),
+                };
                 let cancel = crate::core::cancel::current();
                 {
-                    let mut flag = notify.0.lock().unwrap_or_else(|e| e.into_inner());
-                    while !*flag {
+                    let _cancel_wake = cancel.as_ref().map(|token| {
+                        let signal = Arc::clone(&notify);
+                        token.on_blocking_cancel(move || {
+                            let _guard = signal.done.lock().unwrap_or_else(|e| e.into_inner());
+                            if cursor.is_some() {
+                                signal.output_or_exit.notify_all();
+                            } else {
+                                signal.exited.notify_all();
+                            }
+                        })
+                    });
+                    let ready = if cursor.is_some() {
+                        &notify.output_or_exit
+                    } else {
+                        &notify.exited
+                    };
+                    let mut flag = notify.done.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*flag
+                        && cursor.is_none_or(|position| {
+                            output
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .end_offset()
+                                == position
+                        })
+                    {
                         let now = Instant::now();
                         if now >= deadline {
                             break;
                         }
-                        let remaining = deadline - now;
-                        let interval = if let Some(cancel) = &cancel {
-                            if cancel.is_cancelled() {
-                                bail!("wait cancelled; the job can still be inspected with process status");
-                            }
-                            remaining.min(Duration::from_millis(200))
-                        } else {
-                            remaining
-                        };
-                        let (guard, _) = notify
-                            .1
-                            .wait_timeout(flag, interval)
+                        if cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
+                            bail!(
+                                "wait cancelled; the job can still be inspected with process status"
+                            );
+                        }
+                        let (guard, _) = ready
+                            .wait_timeout(flag, deadline - now)
                             .unwrap_or_else(|e| e.into_inner());
                         flag = guard;
                     }
                 }
-                let reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-                let e = lookup(&reg, &id, &scope)?;
-                let buf = e.out.lock().unwrap_or_else(|e| e.into_inner());
-                let exited = done.load(Ordering::Acquire);
-                // Cursor support on BOTH branches: a wait that times out is the natural point to
-                // resume from, and re-sending the whole buffer each round is the cost this fixes.
-                if let Some(c) = cursor {
-                    let delta = buf.since(c);
-                    let status = if exited {
-                        e.status_label()
+                let waited = began.elapsed().as_secs();
+                let out = {
+                    let reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+                    let e = lookup(&reg, &id, &scope)?;
+                    let buf = e.out.lock().unwrap_or_else(|e| e.into_inner());
+                    let exited = done.load(Ordering::Acquire);
+                    if let Some(c) = cursor {
+                        let delta = buf.since(c);
+                        let status = if exited {
+                            e.status_label()
+                        } else if delta.next_cursor != c {
+                            "running".to_string()
+                        } else {
+                            format!("still running after {waited}s, not killed")
+                        };
+                        render_delta(&id, &status, c, &delta)
+                    } else if exited {
+                        format!(
+                            "{id} {} next_cursor={}\n{}",
+                            e.status_label(),
+                            buf.end_offset(),
+                            buf.text().trim_end()
+                        )
                     } else {
-                        format!("still running after {timeout}s, not killed")
-                    };
-                    return Ok(crate::agent::result_format::finish_log(
-                        "process",
-                        args,
-                        render_delta(&id, &status, c, &delta),
-                    ));
-                }
-                let text = buf.text();
-                let out = if exited {
-                    format!(
-                        "{id} {} next_cursor={}\n{}",
-                        e.status_label(),
-                        buf.end_offset(),
-                        text.trim_end()
-                    )
-                } else {
-                    format!(
-                        "{id} still running after {timeout}s (not killed). next_cursor={} — pass it \
-                         as `cursor` next time to get only new output. Latest output:\n{}",
-                        buf.end_offset(),
-                        text.trim_end()
-                    )
+                        format!(
+                            "{id} still running after {waited}s (not killed). next_cursor={} — pass it \
+                             as `cursor` next time to get only new output. Latest output:\n{}",
+                            buf.end_offset(),
+                            buf.text().trim_end()
+                        )
+                    }
                 };
                 Ok(crate::agent::result_format::finish_log(
                     "process", args, out,
@@ -1904,10 +2020,24 @@ mod tests {
                 } else {
                     "printf ready; sleep 60"
                 };
-                let first =
-                    start(&fixture.root, command, None, "background-compatible", false).unwrap();
-                let second =
-                    start(&fixture.root, command, None, "background-compatible", false).unwrap();
+                let first = start(
+                    &fixture.root,
+                    command,
+                    None,
+                    "background-compatible",
+                    false,
+                    None,
+                )
+                .unwrap();
+                let second = start(
+                    &fixture.root,
+                    command,
+                    None,
+                    "background-compatible",
+                    false,
+                    None,
+                )
+                .unwrap();
                 let ready_deadline = Instant::now() + Duration::from_secs(10);
                 loop {
                     let reg = REGISTRY.lock().unwrap_or_else(|error| error.into_inner());
@@ -1991,7 +2121,7 @@ mod tests {
         let id = scoped(scope, || start(
             &fixture.root,
             r#"start "" /b powershell.exe -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File .\child.ps1"#,
-            None, scope, false,
+            None, scope, false, None,
         )).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -2200,11 +2330,12 @@ mod tests {
             .execute(&serde_json::json!({"action":"start","command":cmd}))
             .unwrap();
         let id = start.split_whitespace().next().unwrap();
-        let wait = |seconds| {
+        let wait = |seconds: u64| {
             tool.execute(&serde_json::json!({"action":"wait","id":id,"timeout_secs":seconds}))
         };
         let overflow = wait(u64::MAX).unwrap_err();
         assert!(overflow.to_string().contains("too large"));
+        assert!(wait(61).unwrap_err().to_string().contains("60s"));
         let token = crate::core::cancel::TurnCancel::new();
         std::thread::scope(|scope| {
             let trigger = token.clone();
@@ -2213,7 +2344,9 @@ mod tests {
                 trigger.cancel();
             });
             let began = Instant::now();
-            let waited = crate::core::cancel::with_current(token, || wait(30));
+            let waited = crate::core::cancel::with_current(token, || {
+                tool.execute(&serde_json::json!({"action":"wait","id":id}))
+            });
             assert!(waited.unwrap_err().to_string().contains("cancelled"));
             assert!(began.elapsed() < Duration::from_secs(5));
         });
@@ -2226,6 +2359,46 @@ mod tests {
         forget(id);
     }
 
+    #[tokio::test]
+    async fn final_closeout_settles_only_jobs_owned_by_this_turn() {
+        let fixture = serial();
+        let turn = crate::core::cancel::TurnCancel::new();
+        let other = crate::core::cancel::TurnCancel::new();
+        let tool = Process::new(fixture.root.clone());
+        let command = if cfg!(windows) {
+            "set /p answer="
+        } else {
+            "read answer"
+        };
+        let start = |owner: &crate::core::cancel::TurnCancel, lifetime| {
+            crate::core::cancel::with_current(owner.clone(), || {
+                tool.execute(
+                    &serde_json::json!({"action":"start","command":command,"lifetime":lifetime}),
+                )
+            })
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_owned()
+        };
+        let preview = start(&turn, "turn");
+        let other_preview = start(&other, "turn");
+        let persistent = start(&turn, "session");
+        let poll = |id: &str, action: &str| {
+            poll_evidence(&serde_json::json!({"action":action,"id":id}), "default").unwrap()
+        };
+        let before = poll(&preview, "wait");
+        assert_eq!(before, poll(&preview, "status"));
+        assert_eq!(before, poll(&preview, "log"));
+
+        close_turn_processes(&turn).await;
+        assert_ne!(before, poll(&preview, "wait"));
+        assert!(poll(&preview, "status").ends_with(":true:true"));
+        assert!(poll(&other_preview, "status").ends_with(":false:false"));
+        assert!(poll(&persistent, "status").ends_with(":false:false"));
+    }
+
     #[test]
     fn wait_returns_as_soon_as_the_process_exits() {
         let _s = serial();
@@ -2234,11 +2407,10 @@ mod tests {
             .execute(&serde_json::json!({"action":"start","command":"echo quick"}))
             .unwrap();
         let id = started.split_whitespace().next().unwrap().to_string();
-        // A generous timeout the call must NOT sit out: the condvar wakes on exit, so this returns
-        // in well under a second. A regression to a long sleep-poll would blow the bound.
+        // The default completion wait wakes on exit instead of sitting out its full budget.
         let began = Instant::now();
         let waited = t
-            .execute(&serde_json::json!({"action":"wait","id":id,"timeout_secs":30}))
+            .execute(&serde_json::json!({"action":"wait","id":id}))
             .unwrap();
         assert!(waited.contains("exited("), "got: {waited}");
         assert!(
@@ -2247,6 +2419,67 @@ mod tests {
             began.elapsed()
         );
         forget(&id);
+    }
+
+    #[test]
+    fn completion_wait_respects_the_owning_turn_deadline_without_stopping_the_job() {
+        use crate::core::exec_ctx::{with_current, ExecutionContext};
+        let fixture = serial();
+        let tool = Process::new(fixture.root.clone());
+        let command = if cfg!(windows) {
+            "set /p answer="
+        } else {
+            "read answer"
+        };
+        let started = tool
+            .execute(&serde_json::json!({"action":"start","command":command}))
+            .unwrap();
+        let id = started.split_whitespace().next().unwrap();
+        let context = ExecutionContext::default()
+            .with_deadline(Some(Instant::now() + Duration::from_millis(150)));
+        let began = Instant::now();
+        let output = with_current(context, || {
+            tool.execute(&serde_json::json!({"action":"wait","id":id}))
+                .unwrap()
+        });
+        assert!(output.contains("still running after"), "{output}");
+        assert!(began.elapsed() < Duration::from_secs(3));
+        tool.execute(&serde_json::json!({"action":"kill","id":id}))
+            .unwrap();
+        forget(id);
+    }
+
+    #[test]
+    fn cursor_wait_returns_on_output_while_the_job_stays_alive() {
+        let fixture = serial();
+        let tool = Process::new(fixture.root.clone());
+        let command = if cfg!(windows) {
+            "set /p \"first=\" & echo process-ready & set /p \"second=\""
+        } else {
+            "read first; printf 'process-ready\\n'; read second"
+        };
+        let started = tool
+            .execute(&serde_json::json!({"action":"start","command":command}))
+            .unwrap();
+        let id = started.split_whitespace().next().unwrap();
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                let input = if cfg!(windows) { "ready\r" } else { "ready" };
+                tool.execute(&serde_json::json!({"action":"write","id":id,"input":input}))
+                    .unwrap();
+            });
+            let began = Instant::now();
+            let output = tool
+                .execute(&serde_json::json!({"action":"wait","id":id,"cursor":0,"timeout_secs":5}))
+                .unwrap();
+            assert!(output.contains("process-ready"), "{output}");
+            assert!(output.contains("[running]"), "{output}");
+            assert!(began.elapsed() < Duration::from_secs(3));
+        });
+        tool.execute(&serde_json::json!({"action":"kill","id":id}))
+            .unwrap();
+        forget(id);
     }
 
     #[test]

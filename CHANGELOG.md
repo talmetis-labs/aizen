@@ -7,6 +7,13 @@ development log lives in that monorepo's history.
 
 ## [Unreleased]
 
+## [0.7.11] — 2026-12-02
+
+- Improve process waits, cancellation, and cleanup when an agent turn finishes.
+- Improve workspace read coordination and recovery from language-server startup errors.
+- Update task and workflow completion handling and checklist state.
+- Send fresh visual observations after Computer Use actions when image sharing is enabled. Support inline thumbnails for ordinary image reads in compatible Desktop clients.
+
 ## [0.7.10] — 2026-12-01
 
 ### Fixed

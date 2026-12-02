@@ -15,6 +15,9 @@ struct Inner {
     id: u64,
     cancelled: AtomicBool,
     notify: Notify,
+    blocking_waiters: Mutex<Vec<Weak<dyn Fn() + Send + Sync>>>,
+    #[cfg(windows)]
+    event: std::sync::OnceLock<Option<std::os::windows::io::OwnedHandle>>,
     /// Tokens derived via [`TurnCancel::child`]. Cancellation flows DOWN this edge only: Esc on the
     /// turn stops every descendant, while stopping one sub-agent leaves its parent and siblings
     /// running. `Weak` so a finished child is reclaimed instead of pinning memory for the whole turn.
@@ -26,6 +29,9 @@ fn new_inner(cancelled: bool) -> Arc<Inner> {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         cancelled: AtomicBool::new(cancelled),
         notify: Notify::new(),
+        blocking_waiters: Mutex::new(Vec::new()),
+        #[cfg(windows)]
+        event: std::sync::OnceLock::new(),
         children: Mutex::new(Vec::new()),
     })
 }
@@ -62,8 +68,8 @@ impl TurnCancel {
     /// and every sibling with it. A child starts already-cancelled if its parent is, so a token handed
     /// out during a cancel can't slip through the check.
     pub fn child(&self) -> Self {
-        let inner = new_inner(self.is_cancelled());
         let mut kids = self.0.children.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = new_inner(self.is_cancelled());
         // Reclaim finished children on the way past; the list is only ever appended to, so without
         // this a long turn spawning many sub-agents would grow it without bound.
         kids.retain(|w| w.strong_count() > 0);
@@ -74,6 +80,20 @@ impl TurnCancel {
     pub fn cancel(&self) {
         if !self.0.cancelled.swap(true, Ordering::SeqCst) {
             self.0.notify.notify_waiters();
+            #[cfg(windows)]
+            if let Some(Some(event)) = self.0.event.get() {
+                signal_windows_event(event);
+            }
+            let waiters = std::mem::take(
+                &mut *self
+                    .0
+                    .blocking_waiters
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+            for wake in waiters.into_iter().filter_map(|w| w.upgrade()) {
+                wake();
+            }
         }
         // Downward only: a cancelled parent stops everything it spawned. Collected under the lock and
         // released before recursing, so a deep tree can't deadlock against a concurrent `child()`.
@@ -94,6 +114,42 @@ impl TurnCancel {
         self.0.cancelled.load(Ordering::SeqCst)
     }
 
+    /// Subscribe before locking the wait predicate. The caller checks is_cancelled under that
+    /// lock, so a cancellation that precedes registration cannot be missed. Drop to unsubscribe.
+    pub(crate) fn on_blocking_cancel(
+        &self,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Arc<dyn Fn() + Send + Sync> {
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
+        let mut waiters = self
+            .0
+            .blocking_waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        waiters.retain(|w| w.strong_count() > 0);
+        waiters.push(Arc::downgrade(&wake));
+        wake
+    }
+
+    /// A lazy manual-reset event lets synchronous Windows tools wait for either the child or Esc.
+    #[cfg(windows)]
+    pub(crate) fn windows_event(&self) -> Option<std::os::windows::io::BorrowedHandle<'_>> {
+        use std::os::windows::io::{AsHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::Threading::CreateEventW;
+
+        let event = self.0.event.get_or_init(|| {
+            // SAFETY: no security attributes or name are supplied. The returned handle is owned.
+            let raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            (!raw.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(raw) })
+        });
+        let event = event.as_ref()?;
+        // Cancellation may have happened before the lazy event was published.
+        if self.is_cancelled() {
+            signal_windows_event(event);
+        }
+        Some(event.as_handle())
+    }
+
     /// Missed-wakeup-safe wait: create the notification future before re-checking the flag.
     pub async fn cancelled(&self) {
         loop {
@@ -111,6 +167,13 @@ impl TurnCancel {
     pub fn same_turn(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
+}
+
+#[cfg(windows)]
+fn signal_windows_event(event: &std::os::windows::io::OwnedHandle) {
+    use std::os::windows::io::AsRawHandle;
+    // SAFETY: this handle was created by CreateEventW and remains owned for the call.
+    unsafe { windows_sys::Win32::System::Threading::SetEvent(event.as_raw_handle()) };
 }
 
 thread_local! {

@@ -272,6 +272,58 @@ fn sidecar_settlement_signal<T>(
     settled
 }
 
+async fn wait_for_sidecar_settlement(
+    mut settled: tokio::sync::watch::Receiver<bool>,
+    grace: Duration,
+) -> bool {
+    tokio::time::timeout(grace, settled.wait_for(|proven| *proven))
+        .await
+        .is_ok_and(|result| result.is_ok())
+}
+
+async fn startup_error_after_teardown(
+    error: anyhow::Error,
+    settled: tokio::sync::watch::Receiver<bool>,
+) -> anyhow::Error {
+    let proven =
+        wait_for_sidecar_settlement(settled, crate::agent::mcp::STARTUP_SETTLEMENT_GRACE).await;
+    crate::agent::mcp::startup_failure_without_settlement(error, !proven)
+}
+
+#[allow(deprecated)] // Some servers still use rootUri during initialization.
+fn initialize_params(root: &Path) -> Result<InitializeParams> {
+    let root_uri =
+        Url::from_file_path(root).map_err(|()| anyhow!("non-absolute root: {}", root.display()))?;
+    Ok(InitializeParams {
+        // typescript-language-server resolves the workspace's TypeScript from rootUri before it
+        // configures workspace folders. Keep both fields in sync.
+        root_uri: Some(root_uri.clone()),
+        workspace_folders: Some(vec![WorkspaceFolder {
+            uri: root_uri,
+            name: "root".into(),
+        }]),
+        capabilities: ClientCapabilities {
+            window: Some(WindowClientCapabilities {
+                work_done_progress: Some(true),
+                ..Default::default()
+            }),
+            text_document: Some(TextDocumentClientCapabilities {
+                document_symbol: Some(DocumentSymbolClientCapabilities {
+                    hierarchical_document_symbol_support: Some(true),
+                    ..Default::default()
+                }),
+                // Servers such as rust-analyzer and pyright advertise pull diagnostics only to
+                // clients that opt in.
+                diagnostic: Some(DiagnosticClientCapabilities::default()),
+                publish_diagnostics: Some(PublishDiagnosticsClientCapabilities::default()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+}
+
 pub struct LspServer {
     pub spec: &'static ServerSpec,
     pub root: PathBuf,
@@ -369,23 +421,19 @@ impl LspServer {
         // Install the monitor before any fallible post-spawn setup. Dropping `stop` after a missing
         // pipe/init error requests teardown without releasing an admitted, potentially live child.
         let stop = crate::agent::mcp::monitor_local_sidecar(child, containment, lifetime);
-        let stdout = stdout
-            .context("child has no stdout")
-            .map_err(|error| {
-                charge.mark_failed();
-                crate::agent::mcp::startup_failure_without_settlement(error, true)
-            })?
-            .compat();
-        let stdin = stdin
-            .context("child has no stdin")
-            .map_err(|error| {
-                charge.mark_failed();
-                crate::agent::mcp::startup_failure_without_settlement(error, true)
-            })?
-            .compat_write();
+        let (Some(stdout), Some(stdin)) = (stdout, stdin) else {
+            charge.mark_failed();
+            drop(stop);
+            drop(io_lifetime);
+            return Err(startup_error_after_teardown(
+                anyhow!("LSP child is missing a stdio pipe"),
+                settled,
+            )
+            .await);
+        };
 
         let mainloop_handle = tokio::spawn(LspMainloop {
-            io: Box::pin(mainloop.run_buffered(stdout, stdin)),
+            io: Box::pin(mainloop.run_buffered(stdout.compat(), stdin.compat_write())),
             _stop: stop,
             _lifetime: io_lifetime,
         });
@@ -409,9 +457,11 @@ impl LspServer {
             Ok(caps) => caps,
             Err(error) => {
                 charge.mark_failed();
-                return Err(crate::agent::mcp::startup_failure_without_settlement(
-                    error, true,
-                ));
+                let settled = server.settled.clone();
+                // Abort the IO task so the monitor can reap the process and release admission.
+                // Only the monitor's release proof permits this to become an ordinary LSP error.
+                drop(server);
+                return Err(startup_error_after_teardown(error, settled).await);
             }
         };
         // tsserver-style servers only build a project once a file is open; seed one so project-wide
@@ -424,36 +474,8 @@ impl LspServer {
     }
 
     async fn initialize(&self, root: &Path, init_timeout: Duration) -> Result<ServerCapabilities> {
-        let root_uri = Url::from_file_path(root)
-            .map_err(|()| anyhow!("non-absolute root: {}", root.display()))?;
         let mut sock = self.socket.clone();
-        let params = InitializeParams {
-            workspace_folders: Some(vec![WorkspaceFolder {
-                uri: root_uri,
-                name: "root".into(),
-            }]),
-            capabilities: ClientCapabilities {
-                window: Some(WindowClientCapabilities {
-                    work_done_progress: Some(true),
-                    ..Default::default()
-                }),
-                text_document: Some(TextDocumentClientCapabilities {
-                    // Ask for the nested outline (servers return Flat without this).
-                    document_symbol: Some(DocumentSymbolClientCapabilities {
-                        hierarchical_document_symbol_support: Some(true),
-                        ..Default::default()
-                    }),
-                    // Advertise pull diagnostics so servers that gate `diagnosticProvider` on the
-                    // client capability (rust-analyzer, pyright) actually offer it.
-                    diagnostic: Some(DiagnosticClientCapabilities::default()),
-                    publish_diagnostics: Some(PublishDiagnosticsClientCapabilities::default()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let init = tokio::time::timeout(init_timeout, sock.initialize(params))
+        let init = tokio::time::timeout(init_timeout, sock.initialize(initialize_params(root)?))
             .await
             .map_err(|_| anyhow!("lsp initialize timed out after {init_timeout:?}"))?
             .map_err(|e| anyhow!("lsp initialize failed: {e}"))?;
@@ -1052,15 +1074,7 @@ impl LspServer {
         let _ = tokio::time::timeout(Duration::from_secs(5), sock.shutdown(())).await;
         let _ = sock.exit(());
         let _ = sock.emit(Stop);
-        let mut settled = self.settled.clone();
-        let _ = tokio::time::timeout(Duration::from_secs(5), async {
-            while !*settled.borrow_and_update() {
-                if settled.changed().await.is_err() {
-                    break; // Unproven/quarantined: channel closure is not settlement proof.
-                }
-            }
-        })
-        .await;
+        let _ = wait_for_sidecar_settlement(self.settled.clone(), Duration::from_secs(5)).await;
     }
 }
 
@@ -1524,6 +1538,34 @@ async fn read_line_snippet(path: &Path, line0: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initialize_sends_workspace_root_in_both_protocol_fields() {
+        let root = std::env::temp_dir().join("Aizen workspace with spaces");
+        let expected = Url::from_file_path(&root).unwrap();
+        let params = serde_json::to_value(initialize_params(&root).unwrap()).unwrap();
+        assert_eq!(params["rootUri"], expected.as_str());
+        assert_eq!(params["workspaceFolders"][0]["uri"], expected.as_str());
+    }
+
+    #[tokio::test]
+    async fn startup_failure_is_recoverable_only_after_release_proof() {
+        let (release, settled) = tokio::sync::watch::channel(false);
+        let releasing = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            release.send_replace(true);
+        });
+        let ordinary = startup_error_after_teardown(anyhow!("initialize rejected"), settled).await;
+        releasing.await.unwrap();
+        assert_eq!(ordinary.to_string(), "initialize rejected");
+
+        let (release, settled) = tokio::sync::watch::channel(false);
+        drop(release);
+        let unknown = startup_error_after_teardown(anyhow!("initialize rejected"), settled).await;
+        assert!(unknown
+            .downcast_ref::<crate::agent::tools::ToolEffectsUnsettled>()
+            .is_some());
+    }
 
     struct PendingIo {
         closed: Arc<AtomicBool>,

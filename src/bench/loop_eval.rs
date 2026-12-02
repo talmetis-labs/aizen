@@ -643,6 +643,8 @@ async fn run_scenario(s: &Scenario) -> Result<(bool, usize, StopReason, Scenario
     if let Some(o) = s.cfg_overlay {
         cfg.enable_todo_poke = o.enable_todo_poke;
         cfg.max_todo_poke_attempts = o.max_todo_poke_attempts;
+        // The confidence scenario exercises verified checklist transitions explicitly.
+        cfg.enable_verify_gate = o.enable_confidence_gate;
         cfg.enable_confidence_gate = o.enable_confidence_gate;
         cfg.enable_hill_climb = o.enable_hill_climb;
     }
