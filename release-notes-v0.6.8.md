@@ -2,7 +2,7 @@
 
 Every change in this release started with a number: what the model is shown on each request and
 what it costs, how many steps a task takes, which tools and commands the saved sessions actually
-used. The 2026-09 quality plan (`docs/execution-plan-2026-09-14.md`) was worked through against
+used. The 2026-09 quality plan ([execution plan](https://github.com/talmetis-labs/aizen/blob/932a1e33f134422112f8ea5655218e92345846e1/docs/execution-plan-2026-09-14.md)) was worked through against
 those numbers, and this is the result — a smaller, byte-stable prompt; a loop that verifies before
 it says Done; sub-agents you can pin, chain and bill; approvals that show the exact payload; and an
 output stream any Claude Code front-end already reads. Everything is client-side — **there are no

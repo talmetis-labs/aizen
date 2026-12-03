@@ -1,6 +1,6 @@
 # Fast, lean, and still correct — research note and design (2026-09-14)
 
-Companion to `aizen-quality-plan-2026-09-14.md`. That document lists defects. This one answers a
+Companion to [September quality audit](https://github.com/talmetis-labs/aizen/blob/932a1e33f134422112f8ea5655218e92345846e1/docs/aizen-quality-plan-2026-09-14.md). That document lists defects. This one answers a
 different question: how does an agent get **faster and cheaper per task without losing quality**,
 what does the published evidence say works, and what does aizen measure today. Numbers marked
 *measured* come from this checkout (debug build of `prerelease/v0.6.7`) or from the 78 session

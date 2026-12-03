@@ -359,7 +359,7 @@ rework with universal glyphs.
 
 ## [0.6.8] — 2026-09-16
 
-The 2026-09 quality upgrade (`docs/execution-plan-2026-09-14.md`, phases 0 to 6). The harness now
+The 2026-09 quality upgrade ([execution plan](https://github.com/talmetis-labs/aizen/blob/932a1e33f134422112f8ea5655218e92345846e1/docs/execution-plan-2026-09-14.md), phases 0 to 6). The harness now
 measures what it sends — a usage ledger per request, `prompt-size --live` for the cache prefix,
 record/replay tapes and a task suite in CI — and on that evidence it got lighter: a coding turn's
 fixed prefix is 59 KB instead of 80 KB, older tool results collapse to one line, and three
