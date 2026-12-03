@@ -1744,7 +1744,7 @@ pub(crate) struct AgentArgs {
     #[arg(long = "image", value_name = "PATH")]
     pub(crate) image: Vec<String>,
     /// Per-image transport preferences in --image order. Repeat once per selection.
-    /// auto preserves unknown/text/UI pixels; photo allows lossy previews; original never transforms.
+    /// Auto compresses large multi-image requests. Photo allows lossy previews. Original keeps the source pixels.
     #[arg(long = "image-mode", value_enum)]
     pub(crate) image_modes: Vec<crate::core::types::ImagePreference>,
     /// Authorize current --image attachments as exact references for this task and same-route

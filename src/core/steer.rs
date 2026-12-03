@@ -23,14 +23,24 @@
 //! at whatever a child happens to be doing.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
+
+use super::cancel::TurnCancel;
 
 /// A live top-level turn is accepting steers.
 static ARMED: AtomicBool = AtomicBool::new(false);
 /// Count of un-drained steers, read by the input box painter (a lock-free peek — the render path
 /// must never block on the mailbox mutex).
 static PENDING: AtomicUsize = AtomicUsize::new(0);
-static MAILBOX: Mutex<Vec<String>> = Mutex::new(Vec::new());
+struct Mailbox {
+    messages: Vec<String>,
+    process_wait: Weak<TurnCancel>,
+}
+
+static MAILBOX: Mutex<Mailbox> = Mutex::new(Mailbox {
+    messages: Vec::new(),
+    process_wait: Weak::new(),
+});
 
 /// Cap the backlog: a stuck turn (long tool call) plus an enthusiastic typist shouldn't be able to
 /// grow an unbounded prompt injection. Beyond this, [`push`] refuses and the caller queues instead.
@@ -39,14 +49,16 @@ pub const MAX_PENDING: usize = 8;
 /// almost certainly a paste that belongs in its own turn.
 pub const MAX_CHARS: usize = 4000;
 
-fn mailbox() -> std::sync::MutexGuard<'static, Vec<String>> {
+fn mailbox() -> std::sync::MutexGuard<'static, Mailbox> {
     MAILBOX.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Open the mailbox for one top-level turn. Clears any stale content (a previous turn's leftovers
 /// are re-queued by [`disarm`], so anything still here would be a double-delivery).
 pub fn arm() {
-    mailbox().clear();
+    let mut slot = mailbox();
+    slot.messages.clear();
+    slot.process_wait = Weak::new();
     PENDING.store(0, Ordering::SeqCst);
     ARMED.store(true, Ordering::SeqCst);
 }
@@ -56,8 +68,10 @@ pub fn arm() {
 /// landed before the drain (and comes back here) or is refused and queued by its own caller —
 /// never accepted into a mailbox nobody will read again.
 pub fn disarm() -> Vec<String> {
+    let mut slot = mailbox();
     ARMED.store(false, Ordering::SeqCst);
-    let leftover = std::mem::take(&mut *mailbox());
+    slot.process_wait = Weak::new();
+    let leftover = std::mem::take(&mut slot.messages);
     PENDING.store(0, Ordering::SeqCst);
     leftover
 }
@@ -72,6 +86,19 @@ pub fn pending() -> usize {
     PENDING.load(Ordering::SeqCst)
 }
 
+/// Wake only a top-level process observation or pre-spawn wait. A steer must never
+/// cancel the turn itself or signal the job being observed.
+pub(crate) fn process_wait(parent: &TurnCancel) -> Arc<TurnCancel> {
+    let interrupt = Arc::new(parent.child());
+    let mut slot = mailbox();
+    if slot.messages.is_empty() {
+        slot.process_wait = Arc::downgrade(&interrupt);
+    } else {
+        interrupt.cancel();
+    }
+    interrupt
+}
+
 /// Offer a steer to the running turn. Returns `false` — caller should fall back to the normal
 /// submission queue — when no turn is live, the text is blank, it exceeds [`MAX_CHARS`], or the
 /// backlog is already [`MAX_PENDING`] deep.
@@ -81,11 +108,16 @@ pub fn push(text: &str) -> bool {
         return false;
     }
     let mut box_ = mailbox();
-    if box_.len() >= MAX_PENDING {
+    if !is_armed() || box_.messages.len() >= MAX_PENDING {
         return false;
     }
-    box_.push(trimmed.to_string());
-    PENDING.store(box_.len(), Ordering::SeqCst);
+    box_.messages.push(trimmed.to_string());
+    PENDING.store(box_.messages.len(), Ordering::SeqCst);
+    let wait = box_.process_wait.upgrade();
+    drop(box_);
+    if let Some(wait) = wait {
+        wait.cancel();
+    }
     true
 }
 
@@ -95,7 +127,8 @@ pub fn drain() -> Vec<String> {
     if PENDING.load(Ordering::SeqCst) == 0 {
         return Vec::new();
     }
-    let out = std::mem::take(&mut *mailbox());
+    let mut slot = mailbox();
+    let out = std::mem::take(&mut slot.messages);
     PENDING.store(0, Ordering::SeqCst);
     out
 }
@@ -103,7 +136,8 @@ pub fn drain() -> Vec<String> {
 /// Discard pending steers without delivering them. Esc means "stop everything", including course
 /// corrections aimed at the turn being stopped.
 pub fn clear() {
-    mailbox().clear();
+    let mut slot = mailbox();
+    slot.messages.clear();
     PENDING.store(0, Ordering::SeqCst);
 }
 
@@ -157,6 +191,30 @@ mod tests {
     fn reset() {
         ARMED.store(false, Ordering::SeqCst);
         clear();
+    }
+
+    #[test]
+    fn process_wait_wakes_without_cancelling_the_turn_or_consuming_steering() {
+        let _g = guard();
+        arm();
+        let parent = TurnCancel::new();
+        let waiting = process_wait(&parent);
+        assert!(!waiting.is_cancelled());
+        assert!(push("change course"));
+        assert!(waiting.is_cancelled());
+        assert!(
+            process_wait(&parent).is_cancelled(),
+            "steer before registration"
+        );
+        assert!(!parent.is_cancelled());
+        assert_eq!(drain(), ["change course"]);
+        let later = process_wait(&parent);
+        assert!(!later.is_cancelled());
+        assert!(disarm().is_empty());
+        arm();
+        assert!(push("another turn"));
+        assert!(!later.is_cancelled());
+        reset();
     }
 
     #[test]

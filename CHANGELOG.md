@@ -7,6 +7,13 @@ development log lives in that monorepo's history.
 
 ## [Unreleased]
 
+## [0.7.12] — 2026-12-03
+
+- Fit batches of reference images within the provider request budget while preserving the original attachments. Retry eligible oversized vision requests with smaller images.
+- Deliver steering messages during managed process waits and keep running jobs available to the agent.
+- Finish one-shot process cleanup before recording the turn in Memory. Desktop can provide a project preview address that remains available after the turn.
+- Improve Computer Use feedback and attachment handling for supported Desktop hosts.
+
 ## [0.7.11] — 2026-12-02
 
 - Improve process waits, cancellation, and cleanup when an agent turn finishes.

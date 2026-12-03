@@ -528,25 +528,61 @@ fn user_send_policy(
     }
 }
 
-/// At most two process-wide codec workers and one transform per parent run. Busy admission keeps
-/// originals, never queues unbounded encoded payloads on Tokio's blocking pool.
-pub async fn prepare_user_images(
+type BatchPreviews = BTreeMap<(usize, usize), super::image_send::batch::BatchPreview>;
+
+#[cfg(test)]
+async fn prepare_user_images(
     messages: &[Message],
     policy: VisionPolicy,
     destination: Option<&str>,
-) -> anyhow::Result<()> {
-    let send_policy = request_send_policy();
+) -> anyhow::Result<BatchPreviews> {
+    let plan = ImageSelectionPlan::new(messages, policy, destination);
+    prepare_selected_images(messages, &plan, request_send_policy()).await
+}
+
+/// Hold large-batch derivatives through serialization, even if another run evicts the cache.
+async fn prepare_selected_images(
+    messages: &[Message],
+    plan: &ImageSelectionPlan,
+    send_policy: super::image_send::ImageSendPolicy,
+) -> anyhow::Result<BatchPreviews> {
+    use super::image_send::batch;
+    let mut previews = BatchPreviews::new();
     if send_policy == crate::llm::image_send::ImageSendPolicy::Original {
         let _ = IMAGE_REQUEST.try_with(|scope| scope.prepared.set(true));
-        return Ok(());
+        return Ok(previews);
     }
-    let plan = ImageSelectionPlan::new(messages, policy, destination);
+    let size = batch::Size::current();
+    let large_batch = plan.user_images.len() > 1
+        && (size == batch::Size::Small || plan.user_uri_bytes > batch::BATCH_URI_BYTES);
     let budget = IMAGE_REQUEST
         .try_with(|scope| scope.budget.clone())
         .unwrap_or_else(|_| std::sync::Arc::new(Default::default()));
-    for (mi, ii) in plan.user_images {
+    for &(mi, ii) in &plan.user_images {
         let send_policy = user_send_policy(&messages[mi], ii, send_policy);
         let source = &messages[mi].images[ii];
+        if large_batch
+            && source.len() > size.uri_limit()
+            && source.starts_with("data:image/")
+            && send_policy != crate::llm::image_send::ImageSendPolicy::Original
+        {
+            let lease = budget.transform_lease(source.len()).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Image preview worker is busy; retry after active image work finishes"
+                )
+            })?;
+            let source = source.clone();
+            let preview = tokio::task::spawn_blocking(move || {
+                let _lease = lease;
+                batch::prepare(&source, size)
+            })
+            .await??;
+            validate_image_request()?;
+            if let Some(preview) = preview {
+                previews.insert((mi, ii), preview);
+            }
+            continue;
+        }
         if !crate::llm::image_send::user_image_preparation_needed(source, send_policy) {
             continue;
         }
@@ -565,7 +601,7 @@ pub async fn prepare_user_images(
         validate_image_request()?;
     }
     let _ = IMAGE_REQUEST.try_with(|scope| scope.prepared.set(true));
-    Ok(())
+    Ok(previews)
 }
 
 /// Attach numeric wire accounting to the exact materialized body; never log image contents.
@@ -590,25 +626,37 @@ pub fn record_wire_attempt() {
     });
 }
 
-/// Reserve from selected source metadata, not all historical payloads. Codecs acquire a separate
-/// weighted lease; stored originals are pre-existing and are not newly allocated request copies.
+#[cfg(test)]
 pub fn request_memory_lease(
     messages: &[Message],
     policy: VisionPolicy,
     destination: Option<&str>,
 ) -> anyhow::Result<crate::core::media_budget::MediaLease> {
     let plan = ImageSelectionPlan::new(messages, policy, destination);
+    validate_selection(&plan)?;
+    reserve_wire(&plan, plan.user_uri_bytes)
+}
+
+fn validate_selection(plan: &ImageSelectionPlan) -> anyhow::Result<()> {
     anyhow::ensure!(plan.user_images.len() <= MAX_REQUEST_IMAGES && plan.user_source_bytes <= MAX_REQUEST_IMAGE_BYTES,
         "active image selection exceeds 4 images / 16 MiB; release inspected images with image_context or reduce the selection");
     anyhow::ensure!(!plan.required_tool_omitted,
         "required image pins exceed 4 images / 16 MiB; unpin optional images or narrow the comparison before continuing");
+    Ok(())
+}
+
+// Reserve for the chosen wire representations, after bounded codec work. The
+// existing full-size source buffers are shared with the conversation.
+fn reserve_wire(
+    plan: &ImageSelectionPlan,
+    user_uri_bytes: usize,
+) -> anyhow::Result<crate::core::media_budget::MediaLease> {
     let tool_uri_bytes = plan
         .tool_source_bytes
         .div_ceil(3)
         .saturating_mul(4)
         .saturating_add(plan.tool_images.len() * 64);
-    let peak = plan
-        .user_uri_bytes
+    let peak = user_uri_bytes
         .saturating_add(tool_uri_bytes)
         .saturating_mul(4)
         .saturating_add(256 * 1024);
@@ -784,7 +832,7 @@ pub fn project_messages_for_destination(
     policy: VisionPolicy,
     destination: Option<&str>,
 ) -> Projection {
-    project_messages_inner(messages, policy, destination, None).0
+    project_messages_inner(messages, policy, destination, None, None).0
 }
 
 /// Send-only materialization. Estimation and occurrence queries deliberately use the lean path.
@@ -794,7 +842,56 @@ pub fn project_messages_for_send(
     destination: Option<&str>,
     send_policy: crate::llm::image_send::ImageSendPolicy,
 ) -> (Projection, ImageDeliveryReceipt) {
-    project_messages_inner(messages, policy, destination, Some(send_policy))
+    project_messages_inner(messages, policy, destination, Some(send_policy), None)
+}
+
+pub(super) async fn prepare_wire_messages(
+    messages: &[Message],
+    policy: VisionPolicy,
+    destination: &str,
+) -> anyhow::Result<(Vec<Message>, crate::core::media_budget::MediaLease)> {
+    use super::image_send::{batch, ImageSendPolicy};
+    let plan = ImageSelectionPlan::new(messages, policy, Some(destination));
+    validate_selection(&plan)?;
+    validate_reference_vision(policy)?;
+    let send_policy = request_send_policy();
+    let previews = prepare_selected_images(messages, &plan, send_policy).await?;
+    let user_uri_bytes = plan
+        .user_images
+        .iter()
+        .map(|&(mi, ii)| {
+            previews.get(&(mi, ii)).map_or_else(
+                || messages[mi].images[ii].len(),
+                |p| p.for_send().url.as_str().len(),
+            )
+        })
+        .sum();
+    let lease = reserve_wire(&plan, user_uri_bytes)?;
+    let (projection, receipt) = project_messages_inner(
+        messages,
+        policy,
+        Some(destination),
+        Some(send_policy),
+        Some(&previews),
+    );
+    let shrinkable = receipt.user_images.len() > 1
+        && receipt.user_images.iter().any(|r| {
+            let message = &messages[r.message_index];
+            let url = &message.images[r.image_index];
+            url.starts_with("data:image/")
+                && url.len() > batch::Size::Small.uri_limit()
+                && user_send_policy(message, r.image_index, send_policy)
+                    != ImageSendPolicy::Original
+        });
+    let bytes = projection
+        .messages
+        .iter()
+        .flat_map(|m| &m.images)
+        .map(String::len)
+        .sum();
+    batch::check_wire(bytes, shrinkable)?;
+    stage_image_delivery(receipt);
+    Ok((projection.messages, lease))
 }
 
 fn project_messages_inner(
@@ -802,6 +899,7 @@ fn project_messages_inner(
     policy: VisionPolicy,
     destination: Option<&str>,
     send_policy: Option<crate::llm::image_send::ImageSendPolicy>,
+    previews: Option<&BatchPreviews>,
 ) -> (Projection, ImageDeliveryReceipt) {
     let mut receipt = ImageDeliveryReceipt::default();
     let plan = ImageSelectionPlan::new(messages, policy, destination);
@@ -840,7 +938,11 @@ fn project_messages_inner(
                             return url.clone();
                         };
                         let send_policy = user_send_policy(original, image_index, send_policy);
-                        let sent = if !cfg!(test)
+                        let sent = if let Some(preview) =
+                            previews.and_then(|p| p.get(&(index, image_index)))
+                        {
+                            preview.for_send()
+                        } else if !cfg!(test)
                             || IMAGE_REQUEST
                                 .try_with(|scope| scope.prepared.get())
                                 .unwrap_or(false)
@@ -966,6 +1068,94 @@ pub(crate) mod tests {
     use super::*;
     use crate::core::tool_media::{encode_rgba_png, ImageProvenance, ToolImage};
     use crate::core::types::{FunctionCall, ToolCall};
+
+    #[tokio::test]
+    async fn oversized_batch_retains_originals_and_retries_only_the_rejected_body() {
+        use crate::core::types::ImagePreference;
+        use crate::llm::image_send::{batch, image_test_lock, ImageSendPolicy};
+        use std::cell::RefCell;
+        let _guard = image_test_lock();
+        let mut seed = 17_u32;
+        let mut images = Vec::new();
+        for n in 0..4 {
+            let mut buf = Vec::new();
+            for _ in 0..560 * 480 {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let [r, g, b, a] = seed.to_le_bytes();
+                buf.extend([r, g, b, if n == 2 { a } else { 255 }]);
+            }
+            let png = encode_rgba_png(&buf, 560, 480).unwrap();
+            images.push(format!(
+                "data:image/png;base64,{}",
+                crate::core::tool_media::base64_encode(&png)
+            ));
+        }
+        let mut user = Message::user_with_images("Compare in order", images.clone());
+        user.image_preferences = vec![ImagePreference::Auto; 4];
+        user.image_preferences[3] = ImagePreference::Original;
+        let history = vec![user];
+        let attempts = RefCell::new(Vec::new());
+        let scope = ImageRequestScope {
+            authority: None,
+            budget: Default::default(),
+            wire: Default::default(),
+            prepared: Default::default(),
+            send_policy: ImageSendPolicy::Auto,
+            original_reference_ids: Default::default(),
+            pending: Default::default(),
+        };
+        IMAGE_REQUEST
+            .scope(
+                scope,
+                batch::retry_on_413(|| async {
+                    let (wire, _lease) =
+                        prepare_wire_messages(&history, VisionPolicy::Supported, "fixture").await?;
+                    let sent = &wire[0].images;
+                    assert_eq!(sent.len(), 4);
+                    assert!(sent[0].starts_with("data:image/jpeg;"));
+                    assert!(sent[1].starts_with("data:image/jpeg;"));
+                    assert_ne!(sent[0], sent[1]);
+                    assert!(sent[2].starts_with("data:image/png;"));
+                    assert_eq!(sent[3], images[3]);
+                    let receipt = IMAGE_REQUEST.with(|scope| scope.pending.borrow().clone());
+                    for (i, entry) in receipt.user_images.iter().enumerate() {
+                        assert_eq!(entry.image_index, i);
+                        assert_eq!(
+                            entry.source_sha256,
+                            crate::core::tool_media::sha256(images[i].as_bytes())
+                        );
+                        assert_eq!(
+                            entry.wire_sha256,
+                            crate::core::tool_media::sha256(sent[i].as_bytes())
+                        );
+                        assert_eq!(entry.original, i == 3);
+                    }
+                    let mut attempts = attempts.borrow_mut();
+                    attempts.push(sent.iter().map(String::len).sum::<usize>());
+                    if attempts.len() == 1 {
+                        return Err(crate::llm::client::transport_failure(
+                            "http",
+                            Some(413),
+                            "",
+                            None,
+                        )
+                        .into());
+                    }
+                    assert!(sent[..3]
+                        .iter()
+                        .all(|url| url.len() <= batch::Size::Small.uri_limit()));
+                    Ok(())
+                }),
+            )
+            .await
+            .unwrap();
+        let attempts = attempts.into_inner();
+        assert_eq!(attempts.len(), 2);
+        assert!(attempts[1] < attempts[0]);
+        assert_eq!(history[0].images, images);
+    }
     #[test]
     fn prepared_projection_uses_cache_and_busy_admission_preserves_original() {
         use crate::llm::image_send::{

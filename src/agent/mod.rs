@@ -5219,8 +5219,18 @@ async fn execute_execution_calls_with_policy(
                                     let budgets = cfg.result_budgets();
                                     let cancel = cfg.cancel.clone();
                                     let mut exec_ctx = cfg.exec_ctx.clone();
-                                    if name == "process" && args.args["action"] == "wait" {
+                                    if name == "process"
+                                        && matches!(
+                                            args.args["action"].as_str(),
+                                            Some("start" | "wait")
+                                        )
+                                    {
                                         exec_ctx = exec_ctx.with_deadline(cfg.run_deadline());
+                                        if cfg.enable_steering {
+                                            exec_ctx = exec_ctx.with_process_wait(
+                                                crate::core::steer::process_wait(&cancel),
+                                            );
+                                        }
                                     }
                                     let worker_lease = writer_lease.clone();
                                     let worker_additional_lease = additional_lease

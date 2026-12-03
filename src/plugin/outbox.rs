@@ -177,7 +177,14 @@ pub(super) fn prepare(context: &api::ProviderContext, params: &api::ProcessTurn)
 fn prepare_at(root: &Path, receipt: Receipt) -> Result<bool> {
     install::ensure_private_root(root)?;
     let destination = path(root, &receipt.params.operation_id);
-    if let Some(existing) = read(&destination)? {
+    let archive = root.with_file_name("memory-outbox-settled");
+    let archived = path(&archive, &receipt.params.operation_id);
+    let existing = match read(&destination)? {
+        Some(existing) => Some(existing),
+        None if install::host_directory_exists(&archive)? => read(&archived)?,
+        None => None,
+    };
+    if let Some(existing) = existing {
         ensure!(
             existing.provider_id == receipt.provider_id
                 && existing.manifest_sha256 == receipt.manifest_sha256
@@ -222,10 +229,34 @@ fn prepare_at(root: &Path, receipt: Receipt) -> Result<bool> {
         );
         bytes = bytes.saturating_add(MAX_RECEIPT as u64);
     }
-    ensure!(
-        count < MAX_RECEIPTS && bytes.saturating_add(MAX_RECEIPT as u64) <= MAX_BYTES,
-        "Memory learning outbox capacity reached; receipts preserved for explicit management"
-    );
+    if count >= MAX_RECEIPTS || bytes.saturating_add(MAX_RECEIPT as u64) > MAX_BYTES {
+        // Only callers holding the outbox lock get here. Validate the entire inventory before
+        // rotating it. A pending claim must remain addressable by claim_at / finish_at.
+        let status = status_at(root)?;
+        ensure!(
+            status.done + status.failed > 0,
+            "Memory learning outbox is full of pending claims"
+        );
+        install::ensure_private_root(&archive)?;
+        for entry in std::fs::read_dir(root)? {
+            let source = entry?.path();
+            let stored = read(&source)?.context("Memory receipt disappeared during rotation")?;
+            if matches!(stored.phase, Phase::Done | Phase::Failed) {
+                let target = path(&archive, &stored.params.operation_id);
+                // Persist the archive before releasing the active slot. A crash between these
+                // operations leaves two identical receipts and the next rotation finishes it.
+                if let Some(prior) = read(&target)? {
+                    ensure!(
+                        serde_json::to_value(prior)? == serde_json::to_value(&stored)?,
+                        "Archived Memory receipt conflict"
+                    );
+                } else {
+                    save(&target, &stored)?;
+                }
+                std::fs::remove_file(source)?;
+            }
+        }
+    }
     save(&destination, &receipt)?;
     Ok(true)
 }
@@ -404,6 +435,31 @@ mod tests {
         assert_eq!(before, capacity);
         assert!(prepare_at(&fixture.root, original).is_err());
         assert_eq!(std::fs::read_dir(&fixture.root).unwrap().count(), before);
+    }
+
+    #[test]
+    fn full_queue_rotates_settled_receipts_without_replaying_or_moving_pending_work() {
+        let f = Fixture::new();
+        let original = f.receipt();
+        let mut first = original.clone();
+        for index in 0..64 {
+            let mut item = original.clone();
+            item.params.operation_id = format!("turn-{index}");
+            item.params.payload_sha256 = Some(manifest::sha256(
+                &item.params.payload_bytes(&item.context).unwrap(),
+            ));
+            prepare_at(&f.root, item.clone()).unwrap();
+            if index == 0 {
+                first = item.clone();
+                claim_at(&f.root, &item.context, &item.params).unwrap();
+                finish_at(&f.root, &item.params, None).unwrap();
+            }
+        }
+        assert!(prepare_at(&f.root, original).unwrap());
+        assert_eq!(status_at(&f.root).unwrap().prepared, 64);
+        assert!(!prepare_at(&f.root, first.clone()).unwrap());
+        first.params.user_text.push('!');
+        assert!(prepare_at(&f.root, first).is_err());
     }
 
     #[test]
