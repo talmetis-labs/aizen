@@ -1927,6 +1927,29 @@ async fn stream_chat_with_visual_contract_live(
             messages.insert(0, Message::system(block));
         }
     }
+    super::image_send::batch::retry_on_413(|| {
+        send_text_request(
+            client,
+            base_url,
+            api_key,
+            model,
+            &messages,
+            cfg,
+            effort.clone(),
+        )
+    })
+    .await
+}
+
+async fn send_text_request(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    messages: &[Message],
+    cfg: &crate::core::cli_config::CliConfig,
+    effort: Option<String>,
+) -> Result<String> {
     if crate::llm::oauth_codex::is_codex_base_url(base_url) {
         let session = std::env::var("AIZEN_CODEX_SESSION")
             .ok()
@@ -1935,7 +1958,7 @@ async fn stream_chat_with_visual_contract_live(
         return crate::llm::responses_codex::stream_turn_effort_frozen(
             client,
             model,
-            &messages,
+            messages,
             &[],
             &session,
             crate::llm::responses_codex::StreamSink {
@@ -1952,23 +1975,12 @@ async fn stream_chat_with_visual_contract_live(
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let policy = crate::core::cli_config::vision_support_in(cfg, base_url, model).into();
     let destination = crate::llm::media::destination_key(base_url, model);
-    let _request_memory =
-        crate::llm::media::request_memory_lease(&messages, policy, Some(&destination))?;
-    crate::llm::media::validate_reference_vision(policy)?;
-    crate::llm::media::prepare_user_images(&messages, policy, Some(&destination)).await?;
+    let (messages, _request_memory) =
+        crate::llm::media::prepare_wire_messages(messages, policy, &destination).await?;
     // The ONE body builder, like the tool-calling paths: this surface used to hand-roll its
     // request without `stream_options.include_usage`, then read `chunk.usage` — so `aizen chat`
     // turns never reached `/cost` on providers that only send usage when asked.
-    let body = build_chat_body_for_destination(
-        cfg,
-        model,
-        &messages,
-        &[],
-        true,
-        effort,
-        policy,
-        Some(&crate::llm::media::destination_key(base_url, model)),
-    );
+    let body = chat_body_from_messages(cfg, model, messages, &[], true, effort);
 
     let mut spin = Some(crate::ui::spinner::Spinner::start("thinking"));
 
@@ -2142,7 +2154,17 @@ pub(crate) fn build_chat_body_for_destination(
         crate::llm::media::request_send_policy(),
     );
     crate::llm::media::stage_image_delivery(receipt);
-    let mut msgs = projected.messages;
+    chat_body_from_messages(cfg, model, projected.messages, tools, stream, effort)
+}
+
+fn chat_body_from_messages(
+    cfg: &crate::core::cli_config::CliConfig,
+    model: &str,
+    mut msgs: Vec<Message>,
+    tools: &[ToolDef],
+    stream: bool,
+    effort: Option<String>,
+) -> ChatRequest {
     let mut tool_defs = tools.to_vec();
     // Stamp on cache_enabled alone — the system/history breakpoints pay off even with no tools
     // (summaries, persona/skill learning, sub-tasks); the last-tool-def breakpoint inside is a
@@ -2242,9 +2264,18 @@ pub(crate) async fn chat_with_tools_frozen(
     if let Some(turn) = crate::llm::replay::replay_turn(model, messages, tools)? {
         return Ok(turn);
     }
-    let turn = chat_with_tools_effort_live(
-        client, base_url, api_key, model, messages, tools, effort, cfg,
-    )
+    let turn = super::image_send::batch::retry_on_413(|| {
+        chat_with_tools_effort_live(
+            client,
+            base_url,
+            api_key,
+            model,
+            messages,
+            tools,
+            effort.clone(),
+            cfg,
+        )
+    })
     .await?;
     crate::llm::replay::record_turn(model, messages, tools, &turn)?;
     Ok(turn)
@@ -2283,20 +2314,9 @@ async fn chat_with_tools_effort_live(
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let policy = crate::core::cli_config::vision_support_in(cfg, base_url, model).into();
     let destination = crate::llm::media::destination_key(base_url, model);
-    let _request_memory =
-        crate::llm::media::request_memory_lease(messages, policy, Some(&destination))?;
-    crate::llm::media::validate_reference_vision(policy)?;
-    crate::llm::media::prepare_user_images(messages, policy, Some(&destination)).await?;
-    let body = build_chat_body_for_destination(
-        cfg,
-        model,
-        messages,
-        tools,
-        false,
-        effort,
-        policy,
-        Some(&crate::llm::media::destination_key(base_url, model)),
-    );
+    let (messages, _request_memory) =
+        crate::llm::media::prepare_wire_messages(messages, policy, &destination).await?;
+    let body = chat_body_from_messages(cfg, model, messages, tools, false, effort);
 
     let resp = send_chat(client, &url, api_key, body).await?;
 
@@ -2990,9 +3010,19 @@ pub(crate) async fn stream_chat_with_tools_sink_frozen(
     {
         return Ok(complete_replayed_turn(turn, sink));
     }
-    let turn = stream_chat_with_tools_eager_live(
-        client, base_url, api_key, model, messages, tools, sink, effort, cfg,
-    )
+    let turn = super::image_send::batch::retry_on_413(|| {
+        stream_chat_with_tools_eager_live(
+            client,
+            base_url,
+            api_key,
+            model,
+            messages,
+            tools,
+            sink,
+            effort.clone(),
+            cfg,
+        )
+    })
     .await?;
     crate::llm::replay::record_turn_with_quiet(model, messages, tools, &turn, !sink.render)?;
     Ok(turn)
@@ -3054,21 +3084,10 @@ async fn stream_chat_with_tools_eager_live(
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let policy = crate::core::cli_config::vision_support_in(cfg, base_url, model).into();
     let destination = crate::llm::media::destination_key(base_url, model);
-    let _request_memory =
-        crate::llm::media::request_memory_lease(messages, policy, Some(&destination))?;
-    crate::llm::media::validate_reference_vision(policy)?;
-    crate::llm::media::prepare_user_images(messages, policy, Some(&destination)).await?;
+    let (wire_messages, _request_memory) =
+        crate::llm::media::prepare_wire_messages(messages, policy, &destination).await?;
     // The caller freezes config for the entire dispatch, including Codex/media routing.
-    let body = build_chat_body_for_destination(
-        cfg,
-        model,
-        messages,
-        tools,
-        true,
-        effort,
-        policy,
-        Some(&crate::llm::media::destination_key(base_url, model)),
-    );
+    let body = chat_body_from_messages(cfg, model, wire_messages, tools, true, effort);
     let mut prepared = PreparedChatRequest::new(body)?;
 
     // BLANK-STREAM REPLAY. The request layer (`send_with_retry`) only covers failures that happen

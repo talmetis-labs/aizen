@@ -441,7 +441,9 @@ pub(crate) fn memory_control(command: &MemoryCmd) -> Option<Result<()>> {
                     if outbox.receipts > 0 {
                         println!("Advisory inventory only; no replay or cleanup performed. Physical recovery status is independent.");
                     }
-                    if outbox.available == 0 {
+                    if outbox.available == 0 && outbox.done + outbox.failed > 0 {
+                        println!("Settled receipts will be archived when the next learning turn needs space.");
+                    } else if outbox.available == 0 {
                         println!("Learning capacity reached. Receipts are preserved; new learning is refused.");
                     }
                 } else {

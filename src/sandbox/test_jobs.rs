@@ -11,6 +11,7 @@ const MAX_WORKERS: usize = 8;
 
 /// A test/build process that needs a share of the machine-wide worker budget.
 pub(super) struct TestWorkRequest {
+    process_start: bool,
     keys: Vec<&'static str>,
     requested: usize,
     worker_limit: usize,
@@ -100,6 +101,15 @@ impl TestWorkRequest {
     pub(super) fn reserve(
         self,
     ) -> Result<(TestWorkLease, Vec<(&'static str, String)>), WorkWaitError> {
+        if self.process_start {
+            let ctx = crate::core::exec_ctx::current();
+            let cancel = ctx
+                .as_ref()
+                .and_then(|c| c.process_wait())
+                .cloned()
+                .or_else(crate::core::cancel::current);
+            return self.reserve_inner(ctx.and_then(|c| c.deadline()), cancel);
+        }
         self.reserve_inner(None, None)
     }
 
@@ -116,6 +126,17 @@ impl TestWorkRequest {
         deadline: Option<Instant>,
         cancel: Option<crate::core::cancel::TurnCancel>,
     ) -> Result<(TestWorkLease, Vec<(&'static str, String)>), WorkWaitError> {
+        // Wake the local FIFO even for a wait without a deadline. Cross-process file
+        // locks already recheck the same token on their bounded retry interval.
+        let _wake = cancel.as_ref().map(|token| {
+            token.on_blocking_cancel(|| {
+                let _guard = WORK_GOVERNOR
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                WORK_GOVERNOR.changed.notify_all();
+            })
+        });
         let mut state = WORK_GOVERNOR
             .state
             .lock()
@@ -418,6 +439,7 @@ pub(super) fn request(req: &SandboxRequest) -> Option<TestWorkRequest> {
     };
     let worker_limit = if keys.is_empty() { 0 } else { worker_limit };
     Some(TestWorkRequest {
+        process_start: req.origin == CommandOrigin::ProcessStart,
         keys,
         requested,
         worker_limit,

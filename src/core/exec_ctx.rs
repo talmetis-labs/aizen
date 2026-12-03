@@ -269,6 +269,8 @@ struct Inner {
     physical_effect_leases: Vec<crate::core::workspace_txn::PhysicalEffectLease>,
     /// Absolute parent run deadline inherited across delegation and retries, never refreshed.
     deadline: Option<std::time::Instant>,
+    /// Only installed on the top-level process start/wait worker for this call.
+    process_wait: Option<Arc<crate::core::cancel::TurnCancel>>,
     /// Volatile selected-reference consent; never recovered from serialized attachment metadata.
     references: Option<crate::core::reference_media::ReferenceAccess>,
     /// Current completed tool image groups for this one resource scope; never a session/global index.
@@ -315,6 +317,7 @@ impl Default for Inner {
             writer_leases: Vec::new(),
             physical_effect_leases: Vec::new(),
             deadline: None,
+            process_wait: None,
             references: None,
             tool_images: Arc::new(std::sync::Mutex::new(Vec::new())),
             visual: Arc::new(std::sync::Mutex::new(Default::default())),
@@ -405,6 +408,7 @@ impl ExecutionContext {
             writer_leases: self.0.writer_leases.clone(),
             physical_effect_leases: self.0.physical_effect_leases.clone(),
             deadline: self.0.deadline,
+            process_wait: self.0.process_wait.clone(),
             references: self.0.references.clone(),
             tool_images: self.0.tool_images.clone(),
             visual: self.0.visual.clone(),
@@ -442,6 +446,14 @@ impl ExecutionContext {
 
     pub fn deadline(&self) -> Option<std::time::Instant> {
         self.0.deadline
+    }
+
+    pub(crate) fn with_process_wait(&self, wait: Arc<crate::core::cancel::TurnCancel>) -> Self {
+        self.with(|i| i.process_wait = Some(wait))
+    }
+
+    pub(crate) fn process_wait(&self) -> Option<&crate::core::cancel::TurnCancel> {
+        self.0.process_wait.as_deref()
     }
 
     pub(crate) fn with_attempt_carrier_registry(

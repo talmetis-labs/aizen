@@ -1282,6 +1282,15 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
         )
     });
     let mut bundle = bundle;
+    if args.host_browser_preview {
+        if let Some(port) = std::env::var("AIZEN_DESKTOP_PUBLISHED_PORT")
+            .ok()
+            .and_then(|value| value.parse::<u16>().ok())
+            .filter(|port| *port != 0)
+        {
+            bundle.dynamic.push_str(&format!("\nDesktop serves the project's published frontend at http://127.0.0.1:{port}/ across turns. For a browser preview of the frontend, use this URL and share it with the user. Rebuild after source changes, then verify the page. A separate dev server is needed only for development-specific or backend features.\n"));
+        }
+    }
     if let Some(thread) = crate::assistants::active() {
         thread.add_preferences(&mut bundle.dynamic);
     }
@@ -1362,6 +1371,8 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
             .map(|outcome| outcome.stop.task_turn_end())
             .unwrap_or(agent::todo::TurnEnd::Failed),
     );
+    crate::ui::events::preview_owner_exiting();
+    agent::process::close_oneshot_processes(&cfg.exec_ctx.resource_scope(), &cfg.cancel).await;
     let association_result = finish_associations(&snapshot, &result, &cfg.exec_ctx).await;
     crate::plugin::snapshots::reset(&snapshot_key);
     // Saved before the error is propagated. A run that ended badly still happened, and the REPL

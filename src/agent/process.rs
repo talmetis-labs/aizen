@@ -597,7 +597,8 @@ struct ProcEntry {
     containment: Arc<crate::core::proctree::Containment>,
     /// Sandbox bookkeeping: finishes the audit line on exit/kill and keeps the run's private temp
     /// directory alive for as long as the process may use it.
-    sandbox: Arc<Mutex<crate::sandbox::runner::SpawnGuard>>,
+    // Completed rows retain logs, but cannot keep the sandbox's test workers reserved.
+    sandbox: std::sync::Weak<Mutex<crate::sandbox::runner::SpawnGuard>>,
     /// Shared with monitor and every pipe worker. Registry pruning cannot release live workers,
     /// and unknown tree settlement retains all exclusion in process-long quarantine.
     _lifetime: Arc<ProcessLifetime>,
@@ -979,7 +980,7 @@ fn start(
         stdin: Arc::new(Mutex::new(stdin)),
         finished_at,
         containment,
-        sandbox,
+        sandbox: Arc::downgrade(&sandbox),
         _lifetime: Arc::clone(&lifetime),
         #[cfg(test)]
         fixture_root: root.to_path_buf(),
@@ -1059,16 +1060,18 @@ fn kill_tree(entry: &ProcEntry) {
     if entry._lifetime.released.load(Ordering::Acquire) {
         return;
     }
+    let sandbox = entry.sandbox.upgrade();
     let mut child = entry.child.lock().unwrap_or_else(|e| e.into_inner());
     crate::core::proctree::kill_tree(&mut child, &entry.containment);
     let reaped = matches!(child.try_wait(), Ok(Some(_)));
     drop(child);
     mark_finished(&entry.finished_at, &entry.done, Instant::now());
-    entry
-        .sandbox
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .finish(crate::sandbox::runner::Outcome::Exit(None));
+    if let Some(sandbox) = sandbox {
+        sandbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finish(crate::sandbox::runner::Outcome::Exit(None));
+    }
     // Wake a `wait` immediately rather than leaving it to sit out its remaining timeout.
     signal_done(&entry.notify);
     if reaped && matches!(entry.containment.known_quiescent(), Ok(Some(true))) {
@@ -1115,16 +1118,29 @@ pub fn kill_all() {
 
 /// Stop only temporary jobs owned by this turn, and wait for the real tree and IO settlement.
 pub(super) async fn close_turn_processes(turn: &crate::core::cancel::TurnCancel) {
+    close_matching_processes(turn, |entry| {
+        entry
+            .temporary
+            .as_ref()
+            .is_some_and(|owner| owner.same_turn(turn))
+    })
+    .await;
+}
+
+/// Only the one-shot CLI calls this after its final tool has run. Its session cannot survive
+/// process exit. Release its jobs before completed-turn Memory needs workspace admission.
+pub(crate) async fn close_oneshot_processes(scope: &str, turn: &crate::core::cancel::TurnCancel) {
+    close_matching_processes(turn, |entry| entry.scope == scope).await;
+}
+
+async fn close_matching_processes(
+    turn: &crate::core::cancel::TurnCancel,
+    owns: impl Fn(&ProcEntry) -> bool,
+) {
     let jobs = {
         let reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
         reg.values()
-            .filter(|entry| {
-                entry
-                    .temporary
-                    .as_ref()
-                    .is_some_and(|owner| owner.same_turn(turn))
-                    && !entry._lifetime.released.load(Ordering::Acquire)
-            })
+            .filter(|entry| owns(entry) && !entry._lifetime.released.load(Ordering::Acquire))
             .map(|entry| {
                 kill_tree(entry);
                 (Arc::clone(&entry._lifetime), Arc::clone(&entry.notify))
@@ -1442,7 +1458,8 @@ impl Tool for Process {
                     )
                 };
                 let began = Instant::now();
-                let turn_deadline = crate::core::exec_ctx::current().and_then(|ctx| ctx.deadline());
+                let ctx = crate::core::exec_ctx::current();
+                let turn_deadline = ctx.as_ref().and_then(|ctx| ctx.deadline());
                 let deadline = match (timeout, turn_deadline) {
                     (None, Some(turn)) => turn,
                     (None, None) => began + DEFAULT_COMPLETION_WAIT,
@@ -1450,8 +1467,13 @@ impl Tool for Process {
                     (Some(seconds), None) => began + Duration::from_secs(seconds),
                 };
                 let cancel = crate::core::cancel::current();
+                let wait = ctx
+                    .as_ref()
+                    .and_then(|ctx| ctx.process_wait())
+                    .or(cancel.as_ref());
+                let mut steered = false;
                 {
-                    let _cancel_wake = cancel.as_ref().map(|token| {
+                    let _cancel_wake = wait.map(|token| {
                         let signal = Arc::clone(&notify);
                         token.on_blocking_cancel(move || {
                             let _guard = signal.done.lock().unwrap_or_else(|e| e.into_inner());
@@ -1486,6 +1508,10 @@ impl Tool for Process {
                                 "wait cancelled; the job can still be inspected with process status"
                             );
                         }
+                        if wait.is_some_and(|token| token.is_cancelled()) {
+                            steered = true;
+                            break;
+                        }
                         let (guard, _) = ready
                             .wait_timeout(flag, deadline - now)
                             .unwrap_or_else(|e| e.into_inner());
@@ -1493,7 +1519,7 @@ impl Tool for Process {
                     }
                 }
                 let waited = began.elapsed().as_secs();
-                let out = {
+                let mut out = {
                     let reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
                     let e = lookup(&reg, &id, &scope)?;
                     let buf = e.out.lock().unwrap_or_else(|e| e.into_inner());
@@ -1524,6 +1550,9 @@ impl Tool for Process {
                         )
                     }
                 };
+                if steered {
+                    out.push_str("\nWait yielded to user steering. Use the same process id to resume observing it.");
+                }
                 Ok(crate::agent::result_format::finish_log(
                     "process", args, out,
                 ))
@@ -2255,6 +2284,16 @@ mod tests {
                 panel_log.contains("hello-bg"),
                 "completed panel log lost: {panel_log}"
             );
+
+            let sandbox = REGISTRY.lock().unwrap()[&id].sandbox.clone();
+            let until = Instant::now() + Duration::from_secs(2);
+            while sandbox.upgrade().is_some() {
+                assert!(
+                    Instant::now() < until,
+                    "completed row retained sandbox worker capacity"
+                );
+                std::thread::yield_now();
+            }
 
             forget(&id);
         });

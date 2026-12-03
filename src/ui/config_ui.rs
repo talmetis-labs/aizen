@@ -4313,7 +4313,7 @@ fn config_edit_display(cfg: &mut cli_config::CliConfig) -> Result<()> {
         Some(crate::core::types::ImagePreference::Photo) => 3,
     };
     tui::note_line("Image mode controls representation, not pins or disclosure consent.");
-    tui::note_line("Auto preserves text/UI/unknown inputs; Photo allows smaller lossy previews.");
+    tui::note_line("Auto compresses large image batches. Photo also allows smaller previews for single images.");
     tui::note_line(
         "Exact requirements and AIZEN_IMAGE_SEND_MODE=original still require originals.",
     );
@@ -4322,7 +4322,7 @@ fn config_edit_display(cfg: &mut cli_config::CliConfig) -> Result<()> {
         .report(false)
         .items(&[
             "Compatibility — keep the existing balanced policy",
-            "Auto — preserve text/UI and unknown originals",
+            "Auto — compress large image batches",
             "Original — no transforms",
             "Photo — permit smaller JPEG previews",
         ])

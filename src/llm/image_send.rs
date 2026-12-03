@@ -1,5 +1,5 @@
 //! Ephemeral user-image previews. Never call this for typed tool images or token estimates.
-//! Source/history bytes stay untouched; all refusals retain the exact input URL.
+//! Previews are created for provider requests. Attachment and history bytes stay untouched.
 
 use crate::core::tool_media::{base64_decode_bounded, base64_decoded_len};
 use image::{codecs::jpeg::JpegEncoder, imageops::FilterType, ExtendedColorType, RgbImage};
@@ -8,6 +8,8 @@ use std::io::{Cursor, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
+
+pub(super) mod batch;
 
 const MAX_ENCODED: usize = 8 * 1024 * 1024;
 const MAX_DECODED: usize = 64 * 1024 * 1024;
@@ -42,7 +44,7 @@ pub(crate) fn image_test_lock() -> std::sync::MutexGuard<'static, ()> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ImageSendPolicy {
     Original,
-    /// Unknown content is pixel-sensitive until an explicit compressible/photo hint is supplied.
+    /// Preserve individual images and prepare bounded previews for large multi-image requests.
     Auto,
     #[default]
     Balanced,
@@ -118,6 +120,7 @@ impl Drop for ImageMemoryLease {
 pub enum ImageTransform {
     Original,
     Jpeg { quality: u8, resized: bool },
+    PngPreview,
 }
 /// Per-send optimizer accounting. Retained for the optimizer's own tests and callers that want the
 /// numbers programmatically — it is deliberately NOT rendered as a per-request transcript line any
@@ -212,7 +215,7 @@ fn identity(bytes: &[u8]) -> [u8; 32] {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CacheKey {
     source: [u8; 32],
-    policy: ImageSendPolicy,
+    batch: Option<batch::Size>,
     version: u8,
 }
 #[derive(Clone)]
@@ -289,7 +292,7 @@ pub fn user_image_preparation_needed(data_url: &str, policy: ImageSendPolicy) ->
     }
     let key = CacheKey {
         source: identity(data_url.as_bytes()),
-        policy,
+        batch: None,
         version: CODEC_VERSION,
     };
     CACHE
@@ -311,7 +314,7 @@ pub fn cached_user_image(data_url: &str, policy: ImageSendPolicy) -> ImageSendRe
     if policy == ImageSendPolicy::Balanced {
         let key = CacheKey {
             source: source_identity,
-            policy,
+            batch: None,
             version: CODEC_VERSION,
         };
         if let Ok(mut cache) = CACHE.get_or_init(Mutex::default).try_lock() {
@@ -365,7 +368,7 @@ fn optimize_with_cache<'a>(
     };
     let key = CacheKey {
         source: source_identity,
-        policy,
+        batch: None,
         version: CODEC_VERSION,
     };
     // Claim a key and release the global lock BEFORE decoding/encoding. A concurrent caller
@@ -1052,7 +1055,7 @@ mod tests {
         for i in 0..10u8 {
             let key = CacheKey {
                 source: [i; 32],
-                policy: ImageSendPolicy::Balanced,
+                batch: None,
                 version: CODEC_VERSION,
             };
             let image = Arc::new(ImageDerivative {
@@ -1070,7 +1073,7 @@ mod tests {
         assert!(cache
             .get(CacheKey {
                 source: [0; 32],
-                policy: ImageSendPolicy::Balanced,
+                batch: None,
                 version: CODEC_VERSION
             })
             .is_none());
@@ -1085,7 +1088,7 @@ mod tests {
         for i in 0..9u8 {
             let key = CacheKey {
                 source: [i; 32],
-                policy: ImageSendPolicy::Balanced,
+                batch: None,
                 version: CODEC_VERSION,
             };
             let image = Arc::new(ImageDerivative {

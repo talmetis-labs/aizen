@@ -393,6 +393,15 @@ impl Sandboxed<std::process::Command> {
         (std::process::Child, crate::core::proctree::Containment),
         crate::core::proctree::ContainedSpawnError<std::process::Child>,
     > {
+        let ctx = crate::core::exec_ctx::current();
+        let steered = || {
+            ctx.as_ref()
+                .and_then(|c| c.process_wait())
+                .is_some_and(|wait| wait.is_cancelled())
+                && !crate::core::cancel::current().is_some_and(|turn| turn.is_cancelled())
+        };
+        const YIELDED: &str =
+            "process start yielded to user steering before spawn; no process was started";
         if let Some(request) = self.worker_request.take() {
             match request.reserve() {
                 Ok((lease, env)) => {
@@ -401,11 +410,18 @@ impl Sandboxed<std::process::Command> {
                 }
                 Err(error) => {
                     self.finish(Outcome::SpawnFailed);
+                    if error == super::test_jobs::WorkWaitError::Cancelled && steered() {
+                        return Err(worker_spawn_error(YIELDED.to_owned()));
+                    }
                     return Err(worker_spawn_error(format!(
                         "test worker admission failed: {error:?}"
                     )));
                 }
             }
+        }
+        if steered() {
+            self.finish(Outcome::SpawnFailed);
+            return Err(worker_spawn_error(YIELDED.to_owned()));
         }
         self.check_protected_spawn::<std::process::Child>()?;
         let result = crate::core::proctree::spawn_contained_std_until(

@@ -65,14 +65,19 @@ pub fn build_request_body_with_policy(
     instructions: Option<&str>,
     policy: crate::llm::media::VisionPolicy,
 ) -> Value {
+    let (projected, receipt) = crate::llm::media::project_messages_for_send(
+        messages,
+        policy,
+        None,
+        crate::llm::media::request_send_policy(),
+    );
+    crate::llm::media::stage_image_delivery(receipt);
     build_request_body_projected(
         model,
-        messages,
+        &projected.messages,
         tools,
         session_id,
         instructions,
-        policy,
-        None,
         None,
     )
 }
@@ -84,18 +89,8 @@ fn build_request_body_projected(
     tools: &[ToolDef],
     session_id: &str,
     instructions: Option<&str>,
-    policy: crate::llm::media::VisionPolicy,
     effort_override: Option<Option<String>>,
-    destination: Option<&str>,
 ) -> Value {
-    let (projected, receipt) = crate::llm::media::project_messages_for_send(
-        messages,
-        policy,
-        destination,
-        crate::llm::media::request_send_policy(),
-    );
-    crate::llm::media::stage_image_delivery(receipt);
-    let messages = &projected.messages;
     let (base_model, suffix_effort) = codex_models::strip_effort_suffix(model);
     let mut input: Vec<Value> = Vec::new();
     let mut sys_bits: Vec<String> = Vec::new();
@@ -498,19 +493,15 @@ async fn stream_turn_at_projected(
     let mut access_account = auth.bearer().await?;
     let (base_model, _) = codex_models::strip_effort_suffix(model);
     let destination = crate::llm::media::destination_key(url, base_model);
-    let _request_memory =
-        crate::llm::media::request_memory_lease(messages, policy, Some(&destination))?;
-    crate::llm::media::validate_reference_vision(policy)?;
-    crate::llm::media::prepare_user_images(messages, policy, Some(&destination)).await?;
+    let (wire_messages, _request_memory) =
+        crate::llm::media::prepare_wire_messages(messages, policy, &destination).await?;
     let body = build_request_body_projected(
         model,
-        messages,
+        &wire_messages,
         tools,
         session_id,
         None,
-        policy,
         effort_override,
-        Some(&destination),
     );
 
     let wire = serde_json::to_vec(&body)?;
