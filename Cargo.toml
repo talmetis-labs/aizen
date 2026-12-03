@@ -46,10 +46,7 @@ dialoguer = { version = "0.11", default-features = false, features = ["password"
 # Colored banner output (dialoguer's companion; already in the tree → no extra binary cost).
 # Enables Windows VT + honors NO_COLOR / non-TTY automatically.
 console = "0.15"
-# Pure-Rust PNG decode/encode. Used unconditionally now: the feature cards are baked as PNG and
-# re-encoded to sixel at the terminal's exact pixel size at runtime (cover-crop fullscreen), which
-# must work on every sixel-capable platform (incl. Linux), not just Windows/macOS. Also backs the
-# clipboard image encode in `image_input`. Pure-Rust → single static binary preserved.
+# PNG support for image input and clipboard images.
 png = "0.17"
 # Bounded user-reference JPEG previews; codecs and resize are pure Rust. Keep defaults off.
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp"] }

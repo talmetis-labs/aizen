@@ -80,27 +80,6 @@ const RESIZE_SETTLE: Duration = Duration::from_millis(400);
 const FRAME_MIN_INTERVAL: Duration = Duration::from_millis(30);
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
-/// Milliseconds since process start at which transcript output last landed (a block pushed,
-/// assistant text appended, a tool row updated). The idle screensaver reads it: a user READING
-/// a long answer is idle on the keyboard but the screen is not stale.
-static LAST_OUTPUT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-fn process_epoch() -> Instant {
-    static EPOCH: OnceLock<Instant> = OnceLock::new();
-    *EPOCH.get_or_init(Instant::now)
-}
-
-/// Record that transcript output just landed.
-fn note_output() {
-    let ms = process_epoch().elapsed().as_millis() as u64;
-    LAST_OUTPUT_MS.store(ms, Ordering::Relaxed);
-}
-
-/// How long the transcript has been quiet — no block, no streamed text, no tool update.
-pub(super) fn output_quiet_for() -> Duration {
-    let now = process_epoch().elapsed().as_millis() as u64;
-    Duration::from_millis(now.saturating_sub(LAST_OUTPUT_MS.load(Ordering::Relaxed)))
-}
 static COLS: AtomicU16 = AtomicU16::new(80);
 static ROWS: AtomicU16 = AtomicU16::new(24);
 
@@ -541,15 +520,6 @@ struct AppState {
     /// plain click outside the range / Esc.
     selection: Option<SelectionRange>,
     cache: RenderCache,
-    /// When `Some(idx)`, the idle screensaver is up: the render thread cover-encodes card `idx` to its
-    /// current pixel size, blits that sixel over the whole alt-screen, and skips the normal ratatui
-    /// frame until it's cleared (`None`) — at which point the transcript is force-repainted. Set/cleared
-    /// by `Command::Screensaver`.
-    screensaver: Option<usize>,
-    /// Cache of the last cover-encoded screensaver sixel, keyed by `(card_idx, px_w, px_h)`. The encode
-    /// is ~tens of ms, so we reuse it across idle repaints and only re-encode when the card or the
-    /// terminal's pixel geometry changes (e.g. a window resize while the screensaver is up).
-    screensaver_cache: Option<(usize, u32, u32, String)>,
     /// Ultimate mode ON → the input box (prompt arrow + framing rules) recolours to the reserved gold,
     /// tying it to the `✦ ultimate` chip. Pushed via `Command::Ultimate` (never read from disk in the
     /// draw path — `cli_config::load()` hits the filesystem and this runs at ~9fps).
@@ -627,8 +597,6 @@ impl AppState {
             subagents_expanded: false,
             selection: None,
             cache: RenderCache::default(),
-            screensaver: None,
-            screensaver_cache: None,
             ultimate: false,
             work_verb: String::new(),
             work_caption: String::new(),
@@ -653,7 +621,6 @@ impl AppState {
     }
 
     fn push_block(&mut self, kind: BlockKind, payload: Payload, complete: bool) -> u64 {
-        note_output();
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         self.blocks.push(UiBlock {
@@ -678,7 +645,6 @@ impl AppState {
 
     /// A plain-text block (generic emit / intro). Convenience over [`push_block`] + [`Payload::Text`].
     fn push_text(&mut self, kind: BlockKind, content: String, complete: bool) -> u64 {
-        note_output();
         self.push_block(kind, Payload::Text(content), complete)
     }
 
@@ -724,7 +690,6 @@ impl AppState {
     /// the same line instead of appending a second row). A result for an unknown seq (e.g. after
     /// pruning) just pushes a fresh completed row.
     fn apply_tool_event(&mut self, ev: ToolEvent) {
-        note_output();
         if let Some(block) = self.blocks.iter_mut().find(|b| {
             b.kind == BlockKind::Tool && matches!(&b.payload, Payload::Tool(t) if t.seq == ev.seq)
         }) {
@@ -765,7 +730,6 @@ impl AppState {
     /// (rev bumped so the render cache misses) instead of stacking one tool row per spawn. The
     /// expand/collapse flag is UI-owned: a snapshot never resets what the user opened with Ctrl-E.
     fn apply_subagents(&mut self, p: SubAgentsPayload) {
-        note_output();
         SUBAGENTS_PANEL_SEEN.store(true, Ordering::Relaxed);
         if let Some(id) = self.subagents_id {
             if let Some(block) = self.blocks.iter_mut().find(|b| b.id == id) {
@@ -856,11 +820,6 @@ enum Command {
     /// (used by scrollbar thumb drag).
     ScrollTo(usize),
     ScrollEnd,
-    /// Idle screensaver / startup card: `Some(idx)` fills the alt-screen with feature card `idx`
-    /// (encoded to the terminal's exact pixel size at draw time, cover-cropped — a raw DCS can't ride
-    /// through the ratatui widget model, so it's blitted directly); `None` clears it and forces a full
-    /// transcript repaint. Driven by the input thread (startup + 15s idle timer).
-    Screensaver(Option<usize>),
     /// Set or replace the live mouse selection (rendered reversed).
     SetSelection(SelectionRange),
     /// Drop the current selection highlight.
@@ -882,88 +841,6 @@ enum Command {
     Shutdown(Sender<()>),
 }
 
-/// The terminal's pixel dimensions, for encoding a card that fills the whole screen. Prefers the
-/// terminal's reported pixel size; when a terminal doesn't report pixels (`width`/`height` = 0) it
-/// falls back to the cell grid times a typical ~8×18 px monospace cell, so the fill is still full-size
-/// (just at an assumed cell aspect) rather than degenerate.
-fn terminal_pixels() -> (u32, u32) {
-    match crossterm::terminal::window_size() {
-        Ok(ws) if ws.width > 0 && ws.height > 0 => (ws.width as u32, ws.height as u32),
-        _ => {
-            let cols = COLS.load(Ordering::Relaxed) as u32;
-            let rows = ROWS.load(Ordering::Relaxed) as u32;
-            (cols * 8, rows * 18)
-        }
-    }
-}
-
-/// Cover-encode card `idx` to the terminal's pixel size (reusing the cached sixel when the card and
-/// geometry are unchanged) and blit it fullscreen over the alt-screen, bypassing ratatui. Clears the
-/// screen first so the transcript underneath is gone, homes the cursor, writes the DCS, then flushes.
-/// Called only from the render thread (the sole owner of the alt-screen `Stdout`), so there is no
-/// contention with `terminal.draw`. Best-effort: a degenerate size or an encode failure just leaves
-/// the cleared screen (the next keystroke restores the transcript).
-fn blit_screensaver(session: &mut TerminalSession, state: &mut AppState, idx: usize) {
-    use crossterm::cursor::MoveTo;
-    use crossterm::terminal::{Clear, ClearType};
-    let (pw, ph) = terminal_pixels();
-    let cols = COLS.load(Ordering::Relaxed).max(1);
-    let rows = ROWS.load(Ordering::Relaxed).max(1);
-    // Pixels-per-cell (integer). We encode to a WHOLE number of cells and place the sixel at a cell
-    // origin, so it lands exactly where the terminal expects a character — no sub-cell drift.
-    let cell_w = (pw / cols as u32).max(1);
-    let cell_h = (ph / rows as u32).max(1);
-    // Reserve a symmetric margin: 2 columns and 2 rows total (1 cell all around). This (a) centers the
-    // image so any pixel-reporting slop splits evenly instead of piling up bottom-right, and (b) keeps
-    // the sixel off the last row, which would otherwise scroll the alt-screen. The card is cover-cropped
-    // so shrinking by one cell each edge is imperceptible.
-    let grid_cols = (cols.saturating_sub(2)).max(1);
-    let grid_rows = (rows.saturating_sub(2)).max(1);
-    let enc_w = grid_cols as u32 * cell_w;
-    let enc_h = grid_rows as u32 * cell_h;
-    let col_off = (cols - grid_cols) / 2;
-    let row_off = (rows - grid_rows) / 2;
-    // Reuse the cached encode unless the card or the encoded geometry changed (resize while idle).
-    let hit = matches!(&state.screensaver_cache, Some((ci, cw, ch, _)) if *ci == idx && *cw == enc_w && *ch == enc_h);
-    if !hit {
-        if let Some(sixel) = crate::ui::cards::render_cover_sixel(idx, enc_w, enc_h) {
-            state.screensaver_cache = Some((idx, enc_w, enc_h, sixel));
-        } else {
-            state.screensaver_cache = None;
-        }
-    }
-    let Some((_, _, _, sixel)) = &state.screensaver_cache else {
-        // Encode failed — clear so we don't leave a stale transcript half-under a missing image.
-        let out = session.terminal.backend_mut();
-        let _ = execute!(out, Clear(ClearType::All), Hide);
-        let _ = out.flush();
-        return;
-    };
-    // Reuse the backend's own writer so we share its flushed state (no second Stdout handle racing).
-    let out = session.terminal.backend_mut();
-    // Clear removes the transcript; `Hide` re-hides the cursor (the last `terminal.draw` before the
-    // screensaver came up positioned + showed it for the input line, so it would blink over the image);
-    // `MoveTo` homes to the centred cell origin. The next keystroke force-redraws and restores both.
-    let _ = execute!(out, Clear(ClearType::All), Hide, MoveTo(col_off, row_off));
-    let _ = out.write_all(sixel.as_bytes());
-    // Caption: the feature's name, dim + centred on the reserved bottom margin row (the sixel stops
-    // one row short of it, so this never overlaps the image or scrolls the alt-screen). Skipped when
-    // the title can't fit the width. Purely decorative — a failed write just leaves the bare image.
-    if let Some(title) = crate::ui::cards::card_title(idx) {
-        let len = title.chars().count() as u16;
-        if len < cols {
-            let cap_col = (cols - len) / 2;
-            let cap_row = rows.saturating_sub(1);
-            let _ = execute!(out, MoveTo(cap_col, cap_row));
-            // Dim (SGR 2) so the caption reads as a subtle label, not a headline; reset after.
-            let _ = out.write_all(b"\x1b[2m");
-            let _ = out.write_all(title.as_bytes());
-            let _ = out.write_all(b"\x1b[0m");
-        }
-    }
-    let _ = out.flush();
-}
-
 fn render_loop(rx: Receiver<Command>, ready: Sender<bool>, intro: String, status: String) {
     let mut session = match TerminalSession::enter() {
         Ok(s) => Some(s),
@@ -976,10 +853,6 @@ fn render_loop(rx: Receiver<Command>, ready: Sender<bool>, intro: String, status
     let _ = ready.send(true);
     let mut shutdown_ack: Option<Sender<()>> = None;
     let mut dirty = true;
-    // Tracks whether the screensaver sixel is currently painted over the alt-screen. When it flips
-    // off we must force ratatui to redraw every cell (the DCS blit wrote outside the frame model, so
-    // ratatui's diff still believes the old transcript is on screen and would paint nothing).
-    let mut screensaver_shown = false;
     // Tracks the working flag across ticks so we can re-assert terminal modes the instant a turn ends.
     // A tool that spawned a child (shell / MCP / LSP server) may have let it reset our console input
     // mode on Windows — clearing ENABLE_MOUSE_INPUT, which silently kills mouse capture so the wheel
@@ -1200,83 +1073,67 @@ fn render_loop(rx: Receiver<Command>, ready: Sender<bool>, intro: String, status
                         resize_settle = Some(Instant::now());
                     }
                 }
-                if let Some(idx) = state.screensaver {
-                    // Screensaver up: cover-encode the card to the terminal's pixel size and blit it
-                    // fullscreen, bypassing the ratatui frame (a DCS can't ride through the widget
-                    // model). Clear first so the transcript underneath is gone, then blit.
-                    blit_screensaver(s, &mut state, idx);
-                    screensaver_shown = true;
-                } else {
-                    // Leaving the screensaver: the DCS wrote outside ratatui's cell buffer, so its
-                    // diff still thinks the old transcript is on screen. Force a full redraw so the
-                    // transcript is restored from scratch (no replay — blocks live in AppState).
-                    if screensaver_shown {
-                        let _ = s.terminal.clear();
-                        screensaver_shown = false;
-                    }
-                    // Ctrl-L asked for a hard redraw: something wrote to the terminal behind our back
-                    // (a stray raw print, a child process, a terminal-side glitch), so ratatui's cell
-                    // diff is comparing against a screen that no longer exists and would repaint only
-                    // the cells IT changed — leaving the foreign text embedded in later frames. Clear
-                    // wipes the real screen and drops the diff baseline, so the next `draw` repaints
-                    // every cell from `state.blocks`. Nothing is replayed: the transcript lives in
-                    // AppState, not in the terminal.
-                    if force_clear {
-                        let _ = s.terminal.clear();
-                        force_clear = false;
-                    }
-                    let _ = s.terminal.draw(|frame| draw(frame, &mut state));
-                    // Inject OSC 8 hyperlinks AFTER terminal.draw() — post-draw so ratatui's cell
-                    // diff never sees the escape sequences and can't overwrite them next frame.
-                    // Pattern is identical to the screensaver sixel blitter (`blit_screensaver`).
-                    // Cheap presence gate first: most streamed frames carry no link at all, and the
-                    // scan ends in a filesystem probe per path candidate — running it per frame
-                    // during a burst is pure cost. `://` (URLs) or a path separator (file links)
-                    // are the only two shapes `scan_row_shapes` can match, so a row without either
-                    // contributes nothing and the whole pass is skipped.
-                    let link_hint = {
+                // Ctrl-L asked for a hard redraw: something wrote to the terminal behind our back
+                // (a stray raw print, a child process, a terminal-side glitch), so ratatui's cell
+                // diff is comparing against a screen that no longer exists and would repaint only
+                // the cells IT changed — leaving the foreign text embedded in later frames. Clear
+                // wipes the real screen and drops the diff baseline, so the next `draw` repaints
+                // every cell from `state.blocks`. Nothing is replayed: the transcript lives in
+                // AppState, not in the terminal.
+                if force_clear {
+                    let _ = s.terminal.clear();
+                    force_clear = false;
+                }
+                let _ = s.terminal.draw(|frame| draw(frame, &mut state));
+                // Inject OSC 8 hyperlinks AFTER terminal.draw() — post-draw so ratatui's cell
+                // diff never sees the escape sequences and can't overwrite them next frame.
+                // Cheap presence gate first: most streamed frames carry no link at all, and the
+                // scan ends in a filesystem probe per path candidate — running it per frame
+                // during a burst is pure cost. `://` (URLs) or a path separator (file links)
+                // are the only two shapes `scan_row_shapes` can match, so a row without either
+                // contributes nothing and the whole pass is skipped.
+                let link_hint = {
+                    let g = transcript_geom_slot()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    g.plain_rows
+                        .iter()
+                        .any(|r| r.contains("://") || r.contains('/') || r.contains('\\'))
+                };
+                if link_hint {
+                    // Snapshot everything the injector needs and DROP the geometry lock before
+                    // running it: injection stats every path candidate on the filesystem, and
+                    // this lock is what mouse hit-tests on the input thread read — holding it
+                    // across the probes stalled clicks behind slow stat calls.
+                    let occluders = last_occluders();
+                    let caret = last_caret();
+                    let (ctx, sgr_rows, plain_rows, paths) = {
                         let g = transcript_geom_slot()
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
-                        g.plain_rows
-                            .iter()
-                            .any(|r| r.contains("://") || r.contains('/') || r.contains('\\'))
-                    };
-                    if link_hint {
-                        // Snapshot everything the injector needs and DROP the geometry lock before
-                        // running it: injection stats every path candidate on the filesystem, and
-                        // this lock is what mouse hit-tests on the input thread read — holding it
-                        // across the probes stalled clicks behind slow stat calls.
-                        let occluders = last_occluders();
-                        let caret = last_caret();
-                        let (ctx, sgr_rows, plain_rows, paths) = {
-                            let g = transcript_geom_slot()
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            let ctx = crate::ui::links::InjectCtx {
-                                start: g.start,
-                                visible: g.visible,
-                                area: g.area,
-                                occluders,
-                                caret,
-                                rows_offset: g.rows_offset,
-                            };
-                            (
-                                ctx,
-                                g.sgr_rows.clone(),
-                                g.plain_rows.clone(),
-                                g.paths.clone(),
-                            )
+                        let ctx = crate::ui::links::InjectCtx {
+                            start: g.start,
+                            visible: g.visible,
+                            area: g.area,
+                            occluders,
+                            caret,
+                            rows_offset: g.rows_offset,
                         };
-                        let out = s.terminal.backend_mut();
-                        crate::ui::links::inject_hyperlinks_with_paths(
-                            out,
-                            &sgr_rows,
-                            &plain_rows,
-                            &ctx,
-                            &paths,
-                        );
-                    }
+                        (
+                            ctx,
+                            g.sgr_rows.clone(),
+                            g.plain_rows.clone(),
+                            g.paths.clone(),
+                        )
+                    };
+                    let out = s.terminal.backend_mut();
+                    crate::ui::links::inject_hyperlinks_with_paths(
+                        out,
+                        &sgr_rows,
+                        &plain_rows,
+                        &ctx,
+                        &paths,
+                    );
                 }
             }
             dirty = false;
@@ -1432,7 +1289,6 @@ fn apply_command(state: &mut AppState, cmd: Command) {
                 state.scroll_from_tail = 0;
             }
         }
-        Command::Screensaver(card) => state.screensaver = card,
         Command::SetSelection(sel) => state.selection = Some(sel),
         Command::ClearSelection => {
             state.selection = None;

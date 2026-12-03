@@ -22,7 +22,8 @@ SPEC.loader.exec_module(packager)
 class MetadataTests(unittest.TestCase):
     def test_adoption_capability_is_versioned(self):
         self.assertIn("legacy_adoption_v1", packager.CAPABILITIES)
-        self.assertNotIn("legacy_adoption_v2", packager.CAPABILITIES)
+        self.assertIn("legacy_adoption_v2", packager.CAPABILITIES)
+        self.assertNotIn("legacy_adoption_v3", packager.CAPABILITIES)
 
     def test_valid_versions(self):
         for value in ("0.1.0", "4294967295.0.1", "1.2.3-alpha.1+fixture.01", "1.2.3+001"):

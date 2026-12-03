@@ -304,16 +304,7 @@ pub(crate) fn logo_is_sixel() -> bool {
     // set in every child terminal it opens. The variable therefore proves what the ANCESTOR
     // was, never what is actually parsing our bytes.
     //
-    // Cost of getting this wrong is not a cosmetic glitch. The screensaver blits a
-    // fullscreen sixel sized to the viewport: measured on this box, ~0.55 MB at 640x360,
-    // 1.9 MB at 1264x684, and 3.0 MB at 1912x1044 — one DCS string, written in a single
-    // `write_all` + flush. Windows Terminal parses that natively. VS Code's terminal is
-    // xterm.js (JavaScript, in the renderer process) with NO sixel support, so it walks the
-    // whole payload through its escape-sequence state machine looking for the terminating
-    // ST, on the UI thread, and discards it. That is the freeze — and because the render
-    // thread owns the alt-screen `Stdout`, a stalled writer blocks every later frame behind
-    // it. Nothing to do with the network: what looks like "requests are slow" is streamed
-    // output queued behind a terminal still chewing on megabytes of graphics it cannot draw.
+    // An unsupported terminal may stall while parsing a sixel payload.
     if is_sixel_denied() {
         return false;
     }

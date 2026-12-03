@@ -445,12 +445,6 @@ pub(crate) fn scroll_end() {
     send(Command::ScrollEnd);
 }
 
-/// Raise (`Some(idx)`) or clear (`None`) the idle screensaver. The render thread cover-encodes card
-/// `idx` to its own pixel size and blits it fullscreen, restoring the transcript on clear.
-pub(crate) fn screensaver(card: Option<usize>) {
-    send(Command::Screensaver(card));
-}
-
 #[allow(dead_code)]
 fn set_focus(focused: bool) {
     send(Command::Focus(focused));
