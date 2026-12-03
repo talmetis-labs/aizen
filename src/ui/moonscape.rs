@@ -5,8 +5,7 @@
 //! and a `[■■■□] Loading modules…` bar. Depth is faked with a 5-step brightness ramp (far = faint,
 //! near = bright).
 //!
-//! `aizen art` renders one frame to stdout; the same [`frame`] builder is what the idle screensaver
-//! can drive later by advancing `phase`.
+//! `aizen art` renders one frame to stdout.
 //!
 //! On sixel-capable terminals (Windows Terminal, WezTerm, iTerm2, foot, …) `aizen art` instead
 //! blits [`MOON_SIXEL`] — a real raster of the source moonscape, quantised to a few silver greys and
@@ -321,7 +320,7 @@ fn astronaut(c: &mut Canvas, cx: f64, feet_y: f64, ah: f64) {
 }
 
 /// Build one full frame (braille rows + the loading bar) for a `cols`×`rows` terminal. `phase`
-/// advances the dune motion (0 = still); the screensaver can animate by increasing it.
+/// advances the dune motion (0 = still).
 pub fn frame(cols: usize, rows: usize, phase: f64) -> String {
     let cols = cols.clamp(48, 160);
     let art_rows = rows.saturating_sub(3).clamp(16, 44);

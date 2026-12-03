@@ -2,8 +2,8 @@
 //!
 //! After each `terminal.draw()` call, `inject_hyperlinks` walks the visible transcript rows,
 //! detects URLs (`https?://…`) and file paths (`src/foo.rs`, `C:\…`, `/abs/path`), then writes
-//! OSC 8 escape sequences directly via `backend_mut()` — bypassing ratatui's cell model entirely,
-//! exactly like the screensaver sixel blitter. ratatui's cell diff never sees the OSC 8 bytes so
+//! OSC 8 escape sequences directly via `backend_mut()` — bypassing ratatui's cell model entirely.
+//! ratatui's cell diff never sees the OSC 8 bytes so
 //! they are never overwritten mid-session; a `terminal.clear()` (Ctrl-L) wipes them, but the next
 //! draw + inject restores them.
 //!
@@ -746,8 +746,7 @@ pub struct InjectCtx {
 /// `sgr_rows` are the raw rendered strings (with SGR colour codes) for the full transcript;
 /// `plain_rows` is the same content with SGR stripped. Both are indexed absolutely.
 ///
-/// We use `MoveTo` + `Print` (raw crossterm) via `backend_mut()` — exactly like the screensaver
-/// blitter — so ratatui's cell model is never disturbed.
+/// We use `MoveTo` + `Print` (raw crossterm) via `backend_mut()` so ratatui's cell model is never disturbed.
 #[cfg(test)]
 pub fn inject_hyperlinks<W: std::io::Write>(
     out: &mut W,

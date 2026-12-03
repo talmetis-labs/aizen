@@ -7500,7 +7500,6 @@ fn emit_prepared_tool_result(
         &display,
     );
     if ok {
-        crate::ui::cards::note_tool_activity(name);
         if is_edit_tool(name) {
             emit_edit_diff(&target, out);
         }
@@ -7578,12 +7577,6 @@ fn emit_tool_result_as(
             dispatch,
         );
         return;
-    }
-    // Point the idle screensaver's context card at the feature this tool illustrates (a sub-agent
-    // spawn → "Delegate", a web_search → "Researches the web", …). Only on success — a failed call
-    // didn't really exercise the feature. A no-op for tools with no card.
-    if ok {
-        crate::ui::cards::note_tool_activity(name);
     }
     let target = tool_target(name, args);
     if is_delegate_tool(name) && crate::ui::tui::retained_running() {

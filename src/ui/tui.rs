@@ -155,14 +155,6 @@ fn normalize_paste_text(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-/// Idle seconds before the screensaver card is raised (retained backend only). Reset by any key or
-/// mouse event; gated on !working and no open menu/overlay so it never fires mid-task or over a menu.
-const IDLE_SCREENSAVER_SECS: u64 = 15;
-/// The screensaver also needs the TRANSCRIPT quiet this long: a user reading a long diff is
-/// idle on the keyboard for more than 15 s, and covering what they are reading is the audit's
-/// U10.
-const OUTPUT_QUIET_SECS: u64 = 60;
-
 /// Shared list + selection while the overlay is open (owned by the menu input thread).
 static MODEL_MENU: OnceLock<Mutex<ModelMenuState>> = OnceLock::new();
 
@@ -1291,7 +1283,6 @@ fn ask_approval_scoped(
     #[cfg(test)]
     tests::approval_publication_probe(prompt.owner.id());
     emit_line(prompt_line);
-    crate::ui::cards::note_approval();
     if prompt.menu {
         repaint_force();
     }
@@ -3950,31 +3941,11 @@ fn input_loop(
     // Anchor of a left-drag that started INSIDE the input box (draft char index), so the drag extends
     // the same selection it began. `None` when no such drag is in flight; cleared on release.
     let mut dragging_draft: Option<usize> = None;
-    // Idle screensaver state (retained only). After IDLE_SCREENSAVER secs with no key/mouse activity
-    // — and only when idle, not working, and no menu/overlay is open — the render thread blits one
-    // static feature card over the alt-screen. The next input event clears it (and is swallowed, so
-    // the wake key never edits the draft). `last_activity` is the wall-clock of the last event.
-    let mut last_activity = Instant::now();
-    let mut screensaver_up = false;
     // When the last Ctrl-C copied something instead of quitting. Ctrl-C now means "copy" whenever
     // there IS something to copy, so quitting needs a second press — and this timestamp is what makes
     // the second press mean quit rather than copying the same text again. It expires
     // (`CTRL_C_QUIT_WINDOW`) so a Ctrl-C minutes later is a fresh copy, not a surprise exit.
     let mut ctrl_c_armed: Option<Instant> = None;
-
-    // Startup card: show ONE rotating feature card over the landing screen the moment the sticky TUI
-    // is up (retained only — the blit is a raw sixel the alt-screen renderer can't carry any other
-    // way). It rides the SAME blit path as the idle screensaver, so the first keystroke tears it down
-    // and is swallowed (revealing the landing splash underneath). `next_startup_card` advances a
-    // persisted counter so each launch shows the next card. Skipped when sixel isn't supported (the
-    // card would be escape-code garbage) — the text splash already stands on its own there.
-    if retained::is_active() && crate::ui::splash::logo_is_sixel() {
-        if let Some(idx) = crate::ui::cards::next_startup_card() {
-            retained::screensaver(Some(idx));
-            screensaver_up = true;
-            last_activity = Instant::now();
-        }
-    }
 
     loop {
         // STAND DOWN while a `dialoguer` menu owns stdin. This is the whole fix for the input freeze:
@@ -4004,7 +3975,6 @@ fn input_loop(
             while event::poll(Duration::from_millis(0)).unwrap_or(false) {
                 let _ = event::read();
             }
-            last_activity = Instant::now();
         }
         // Raw mode is required for crossterm's event reader (no line buffering / echo). Re-assert it
         // every iteration: it's idempotent, and a slash command that parked us for a `dialoguer` menu
@@ -4017,11 +3987,6 @@ fn input_loop(
         // scrolls the transcript; left-drag selects text (copy-on-release via arboard); the right
         // gutter scrollbar is draggable. Shift+Enter inserts a literal newline into the draft.
         let key = loop {
-            // Poll (not a bare blocking read) so the idle clock is checked on a ~1s cadence: after
-            // IDLE_SCREENSAVER_SECS of no input — and only when quiescent (retained, not working, no
-            // menu/overlay/approval up) — the render thread blits one static card. A busy turn or an
-            // open menu never triggers it. When there IS input the read below returns immediately.
-            //
             // While a paste burst skipped per-char repaints, poll on the coalesce window instead of
             // 1s: the first idle tick after the burst flushes one repaint so the full paste shows
             // without the user having to type another key (space, arrow, …).
@@ -4042,28 +4007,6 @@ fn input_loop(
                     pending_paste_repaint = false;
                     repaint();
                 }
-                if !screensaver_up
-                    && retained::is_active()
-                    // Same sixel gate as the startup card above. Without it this path fires every
-                    // 15 idle seconds on a terminal that cannot decode sixel — the startup blit was
-                    // gated but this one was not, so the freeze came back on a timer.
-                    && crate::ui::splash::logo_is_sixel()
-                    && !WORKING.load(Ordering::Relaxed)
-                    && !APPROVAL_PENDING.load(Ordering::Relaxed)
-                    && !ask_panel_active()
-                    && !model_menu_active()
-                    && !sessions_menu_active()
-                    && !text_overlay_active()
-                    && !jobs_menu_active()
-                    && !RETAINED_INFO_OVERLAY.load(Ordering::Relaxed)
-                    && last_activity.elapsed() >= Duration::from_secs(IDLE_SCREENSAVER_SECS)
-                    && retained::output_quiet_for() >= Duration::from_secs(OUTPUT_QUIET_SECS)
-                {
-                    if let Some(idx) = crate::ui::cards::screensaver_card() {
-                        retained::screensaver(Some(idx));
-                        screensaver_up = true;
-                    }
-                }
                 continue;
             }
             let ev = match event::read() {
@@ -4073,15 +4016,6 @@ fn input_loop(
                     return;
                 }
             };
-            // Any real event is activity: reset the idle clock, and if the screensaver is up, tear it
-            // down and SWALLOW this event so the wake keystroke never also edits the draft (mirrors the
-            // RETAINED_INFO_OVERLAY key-swallow below).
-            last_activity = Instant::now();
-            if screensaver_up {
-                retained::screensaver(None);
-                screensaver_up = false;
-                continue;
-            }
             // Bracketed paste (when the terminal supports it): one event, whole string, one repaint.
             // Falls through to the key-burst / clipboard path below on hosts that still synthesize
             // pastes as key events or offer no paste channel at all (classic conhost/CMD).
