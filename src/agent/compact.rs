@@ -388,6 +388,24 @@ pub fn splice_compacted_keeping(
     let logical_root = history
         .iter()
         .rposition(|message| message.role == "user" && message.user_turn_id.is_some());
+    // Keep the newest course correction attached to the active request. An older turn's steer
+    // belongs in the prose summary, and a correction already in the tail needs no copy.
+    let latest_steer = logical_root.and_then(|root| {
+        history
+            .iter()
+            .enumerate()
+            .skip(root + 1)
+            .rev()
+            .find_map(|(index, message)| {
+                (message.role == "user"
+                    && message.user_turn_id.is_none()
+                    && message
+                        .content
+                        .as_deref()
+                        .is_some_and(|text| text.starts_with(crate::core::steer::PREFIX)))
+                .then_some(index)
+            })
+    });
     for (mi, message) in history[..cut].iter().enumerate().skip(lead) {
         let has_active = message.images.iter().enumerate().any(|(ii, url)| {
             !message
@@ -397,6 +415,7 @@ pub fn splice_compacted_keeping(
         });
         if keep_verbatim == Some(mi)
             || logical_root == Some(mi)
+            || latest_steer == Some(mi)
             || active_groups.contains(&mi)
             || (message.role == "user" && has_active)
         {
@@ -950,6 +969,40 @@ mod tests {
         assert!(!serde_json::to_string(&h)
             .unwrap()
             .contains(current_id.as_ref().unwrap().as_str()));
+    }
+
+    #[test]
+    fn compaction_reseats_only_the_latest_steer_of_the_current_turn() {
+        let request = |text| {
+            let mut message = user(text);
+            message.user_turn_id = Some(crate::core::types::UserTurnId::new().unwrap());
+            message
+        };
+        let steer = |text: &str| user(&crate::core::steer::format_injection(&[text.into()]));
+        let mut history = vec![
+            Message::system("frozen"),
+            request("old request"),
+            steer("old scope"),
+            request("current request"),
+            steer("superseded instruction"),
+            steer("click only in the selected tab"),
+            asst("working"),
+            user("retry"),
+        ];
+        splice_compacted(&mut history, 7, "summary").unwrap();
+        let cut = history.len() - 1;
+        splice_compacted(&mut history, cut, "summary again").unwrap();
+        let steers: Vec<_> = history
+            .iter()
+            .filter_map(|message| {
+                message
+                    .content
+                    .as_deref()
+                    .filter(|text| text.starts_with(crate::core::steer::PREFIX))
+            })
+            .collect();
+        assert_eq!(steers.len(), 1);
+        assert!(steers[0].contains("click only in the selected tab"));
     }
 
     #[tokio::test]

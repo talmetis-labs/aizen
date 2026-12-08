@@ -1,28 +1,3 @@
-//! Skills — reusable, named procedures the agent can load on demand.
-//!
-//! A **skill** is a saved step-by-step playbook (deploy the VPS, triage logs, cut a release);
-//! **memory** is facts/preferences about the user/project. They are distinct: a skill is *how to
-//! do a recurring task*, memory is *what is true*. Skills live as human-editable markdown under
-//! `~/.aizen/skills/<name>.md` (global) or `~/.aizen/skills/p/<project-slug>/<name>.md` (one
-//! workspace's zone — auto-learned skills land here so repo B never pays index tokens for a
-//! procedure distilled in repo A):
-//!
-//! ```text
-//! ---
-//! name: deploy-vps
-//! description: Deploy + restart the service over SSH
-//! when: asked to deploy / ship / restart the production service
-//! requires: shell_run            # optional — hidden unless every listed tool is in the live surface
-//! platforms: linux, macos        # optional — hidden unless the current OS is listed (unix/posix ok)
-//! ---
-//! 1. ssh deploy@host
-//! 2. cd /srv/app && git pull
-//! 3. systemctl restart app && systemctl status app
-//! ```
-//!
-//! A compact index of `name: when` is injected into the system prompt (`<skills>`); the model
-//! pulls the full body on demand via the `skill_load` tool, and may persist a new one via
-//! `skill_save`. Same anti-bloat posture as memory: the prompt carries only the index, not bodies.
 
 pub mod document;
 pub mod github;
@@ -33,6 +8,7 @@ use crate::core::config::aizen_home;
 use anyhow::{bail, Context, Result};
 use document::SkillDocument;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use storage::{Move, SkillState};
@@ -51,7 +27,6 @@ pub enum SkillLayout {
     Bundle,
 }
 
-/// The effective install identity and final filesystem location, shared by every lifecycle path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillLocation {
     pub slug: String,
@@ -62,46 +37,31 @@ pub struct SkillLocation {
     pub layout: SkillLayout,
 }
 
-/// Where a skill was found — decides index grouping (project-ish first) and delete targeting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkillOrigin {
-    /// `~/.aizen/skills/*.md` — applies everywhere.
     Global,
-    /// `~/.aizen/skills/p/<slug>/*.md` — the current workspace's zone.
     Project,
-    /// `<repo>/.aizen/skills/*.md` — shipped by the repo (highest precedence).
     Repo,
 }
 
-/// One saved procedure.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Skill {
-    /// Where this copy was loaded from (set by the readers; `parse_markdown` defaults to Global).
     pub origin: SkillOrigin,
     pub name: String,
     pub description: String,
-    /// When the skill applies (the trigger hint shown in the prompt index). May be empty.
     pub when: String,
-    /// Optional `requires:` frontmatter — tool names this skill needs. When any is absent from the
-    /// live tool surface, the skill is hidden from the index (a skill that drives `browser_*` is
-    /// noise when browser tools aren't compiled in). Empty = no requirement.
     pub requires: Vec<String>,
-    /// Optional `platforms:` frontmatter — OS names (`windows`/`macos`/`linux`, or `unix`/`posix`).
-    /// When non-empty and the current OS isn't listed, the skill is hidden. Empty = all platforms.
     pub platforms: Vec<String>,
     pub ultimate_only: bool,
-    /// Voyager versioning: how many times this skill has been REFINED. Starts at 1; each `refine`
-    /// archives the prior copy and bumps this. Read from `version:` (absent/garbage → 1), so every
-    /// pre-existing file is a clean v1 with no on-disk churn.
     pub version: u32,
-    /// Voyager reinforcement: how many times `skill_load` has organically pulled this skill's body.
-    /// A high count means the procedure keeps proving useful → it floats to the top of the always-on
-    /// index and survives the line cap. Read from `uses:` (absent → 0).
     pub uses: u32,
-    /// `YYYY-MM-DD` of the last write (a use bump or a refine). Empty on a never-touched skill.
+    pub successes: u32,
+    pub failures: u32,
+    pub last_outcome: Option<String>,
+    pub auto_learned: bool,
+    pub memory_ids: Vec<String>,
     pub updated: String,
     pub body: String,
-    /// Install identity, separate from the upstream `name` display field.
     pub slug: String,
     pub location: Option<SkillLocation>,
     pub provenance: Option<SkillProvenance>,
@@ -114,7 +74,6 @@ impl Skill {
     }
 }
 
-/// Split a frontmatter list value (`a, b c; d`) into trimmed, non-empty tokens.
 fn parse_list(s: &str) -> Vec<String> {
     s.split([',', ' ', '\t', ';', '\n'])
         .map(str::trim)
@@ -123,28 +82,20 @@ fn parse_list(s: &str) -> Vec<String> {
         .collect()
 }
 
-/// `~/.aizen/skills/` — the personal GLOBAL skill dir; `skill_save`/`aizen skill add` write here.
 pub fn skills_dir() -> PathBuf {
     storage::absolute(&aizen_home().join("skills"))
 }
 
-/// `~/.aizen/skills/p/<project-slug>/` — the current workspace's zone. Auto-learned skills land
-/// here; other workspaces never see (or pay index tokens for) them. Lives in HOME, NOT in the
-/// repo: writing into the user's checkout would dirty `git status`, and READING zones from a
-/// cloned repo is the injection footgun the repo-local dir already covers deliberately.
 pub fn project_zone_dir() -> PathBuf {
     skills_dir()
         .join("p")
         .join(crate::core::config::project_slug())
 }
 
-/// `<repo-root>/.aizen/skills/` — skills a cloned repo ships, merged OVER the HOME ones (repo
-/// wins on a same-name collision). Repo-root-aware (R4).
 pub fn project_skills_dir() -> PathBuf {
     storage::absolute(&crate::core::config::project_aizen_dir().join("skills"))
 }
 
-/// File-safe slug for a skill name (lowercase alnum + `-`/`_`; collapses the rest to `-`).
 pub fn sanitize_name(name: &str) -> String {
     let s: String = name
         .trim()
@@ -166,11 +117,7 @@ pub fn sanitize_name(name: &str) -> String {
     }
 }
 
-/// Parse a skill's markdown (frontmatter + body). `fallback_name` is used if there's no `name:`
-/// field (e.g. the file stem, or a URL filename when fetching). Public so the fetch path can reuse it.
 pub fn parse_markdown(content: &str, fallback_name: &str) -> Skill {
-    // Legacy public API is infallible. Storage/import use the strict parser; malformed callers get
-    // a body-only document rather than an accidentally parsed subset of invalid YAML.
     parse_document(content, fallback_name).unwrap_or_else(|_| Skill {
         origin: SkillOrigin::Global,
         name: fallback_name.to_string(),
@@ -181,6 +128,11 @@ pub fn parse_markdown(content: &str, fallback_name: &str) -> Skill {
         ultimate_only: false,
         version: 1,
         uses: 0,
+        successes: 0,
+        failures: 0,
+        last_outcome: None,
+        auto_learned: false,
+        memory_ids: Vec::new(),
         updated: String::new(),
         body: content.to_string(),
         slug: sanitize_name(fallback_name),
@@ -206,6 +158,11 @@ fn parse_document(content: &str, slug: &str) -> Result<Skill> {
         },
         version: document.counter("version", 1).max(1),
         uses: document.counter("uses", 0),
+        successes: 0,
+        failures: 0,
+        last_outcome: None,
+        auto_learned: false,
+        memory_ids: Vec::new(),
         updated: document.string("updated")?.unwrap_or("").trim().to_string(),
         body: document.body(),
         slug: sanitize_name(slug),
@@ -219,13 +176,11 @@ fn parse_document(content: &str, slug: &str) -> Result<Skill> {
     Ok(sk)
 }
 
-/// Is this skill applicable on the current OS? Empty `platforms` = yes. `unix`/`posix` match any
-/// non-Windows OS.
 fn os_matches(platforms: &[String]) -> bool {
     if platforms.is_empty() {
         return true;
     }
-    let os = std::env::consts::OS; // "windows" | "macos" | "linux" | …
+    let os = std::env::consts::OS;
     platforms.iter().any(|p| {
         let p = p.to_ascii_lowercase();
         p == os || ((p == "unix" || p == "posix") && os != "windows")
@@ -253,8 +208,6 @@ fn roots() -> [(PathBuf, SkillOrigin); 3] {
     ]
 }
 
-/// Errors (including a higher-precedence malformed/ambiguous copy) stop resolution. Falling
-/// through to HOME here would make a hidden skill unexpectedly active or writable.
 #[cfg(test)]
 pub fn resolve(name: &str) -> Result<Option<SkillLocation>> {
     let slug = sanitize_name(name);
@@ -282,9 +235,13 @@ fn read_location(location: SkillLocation) -> Result<Skill> {
     let mut sk = parse_document(&raw, &location.slug)?;
     if location.origin != SkillOrigin::Repo {
         if let Some(state) = storage::read_state(&location.root, &location.slug)? {
-            // An archive may use a version/suffix key but retains the original install alias.
             sk.version = state.version;
             sk.uses = state.uses;
+            sk.successes = state.successes;
+            sk.failures = state.failures;
+            sk.last_outcome = state.last_outcome;
+            sk.auto_learned = state.auto_learned;
+            sk.memory_ids = state.memory_ids;
             sk.updated = state.updated;
             sk.provenance = state.provenance;
         }
@@ -314,9 +271,6 @@ fn read_dir_skills(dir: &Path, origin: SkillOrigin) -> Vec<Skill> {
         .collect()
 }
 
-/// Visit visible copies in precedence order. Invalid/ambiguous entries mask that key below;
-/// an unreadable whole scope stops lower discovery but never erases valid higher-scope results.
-/// The visitor can stop immediately, so presence checks do not parse the entire catalogue.
 fn visit_visible(mut visitor: impl FnMut(Skill) -> bool) -> bool {
     let mut seen = std::collections::HashSet::new();
     for (root, origin) in roots() {
@@ -352,8 +306,6 @@ fn visit_visible(mut visitor: impl FnMut(Skill) -> bool) -> bool {
     false
 }
 
-/// Workspace-visible skills, keyed by install identity. An invalid or ambiguous higher scope
-/// masks lower copies rather than making the hidden HOME procedure silently active.
 pub fn list() -> Vec<Skill> {
     let mut by_key = BTreeMap::new();
     visit_visible(|sk| {
@@ -383,7 +335,6 @@ pub fn load_checked(name: &str) -> Result<Option<Skill>> {
     Ok(None)
 }
 
-/// Inspection only: never feeds active workspace resolution or the prompt index.
 pub fn list_other_zones() -> Vec<(String, Skill)> {
     let mut out = Vec::new();
     let base = skills_dir().join("p");
@@ -417,7 +368,6 @@ pub fn has_any() -> bool {
     visit_visible(|_| true)
 }
 
-/// Create or overwrite a GLOBAL authored flat skill. Bundles must be refined, not duplicated.
 pub fn save(name: &str, description: &str, when: &str, body: &str) -> Result<PathBuf> {
     save_scoped(name, description, when, body, false)
 }
@@ -492,7 +442,6 @@ pub fn save_scoped(
     Ok(entry)
 }
 
-/// Strict, new-only raw import. Alias affects filesystem identity, never upstream metadata.
 pub fn import_document(name: &str, raw: &str, provenance: SkillProvenance) -> Result<Skill> {
     if name.trim().is_empty() {
         bail!("a skill install name is required");
@@ -600,13 +549,11 @@ pub fn discard_staging(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Resolve while locking all higher-priority scopes, so every mutation targets the visible copy.
 fn writable_location(
     name: &str,
 ) -> Result<Option<(SkillLocation, Vec<crate::core::repo_lock::RepoTxnLock>)>> {
     let slug = sanitize_name(name);
     let mut locks = Vec::new();
-    // Obtain only existing writable roots: absence is a no-op, not a reason to create HOME stores.
     for (root, origin) in roots() {
         if origin != SkillOrigin::Repo {
             if let Some(lock) = storage::read_lock(&root)? {
@@ -634,7 +581,6 @@ fn writable_dir_for(name: &str) -> Option<PathBuf> {
         .map(|l| l.root)
 }
 
-/// Usage changes only .state, never the authored/imported document or resource bytes.
 #[cfg(test)]
 pub fn record_use(name: &str) -> Result<bool> {
     let Some((location, _locks)) = writable_location(name)? else {
@@ -643,8 +589,6 @@ pub fn record_use(name: &str) -> Result<bool> {
     bump_usage(&location)
 }
 
-/// Record only the physical copy the caller actually loaded. A new higher-priority scope or a
-/// workspace change between load and reinforcement must not credit a different skill's state.
 pub fn record_use_loaded(loaded: &Skill) -> Result<bool> {
     let Some(previous) = &loaded.location else {
         return Ok(false);
@@ -662,16 +606,421 @@ pub fn record_use_loaded(loaded: &Skill) -> Result<bool> {
     bump_usage(&location)
 }
 
+pub const MAX_AUTO_SKILLS_PER_ZONE: usize = 12;
+const MAX_CANDIDATES_PER_ZONE: usize = 24;
+const MAX_SKILL_MEMORY_ANCHORS: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillOutcome {
+    Success,
+    Struggled,
+    Failed,
+    Corrected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadedSkillOutcome {
+    Succeeded,
+    Struggled,
+    Failed,
+    Corrected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedSkillReport {
+    pub key: String,
+    pub when: String,
+    pub outcome: LoadedSkillOutcome,
+    pub error_excerpt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoLearnOutcome {
+    Promoted(String),
+    Staged { slug: String, occurrences: u32 },
+}
+
+fn merge_memory_ids(existing: &mut Vec<String>, incoming: &[String]) {
+    for id in incoming {
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(pos) = existing.iter().position(|cur| cur == trimmed) {
+            existing.remove(pos);
+        }
+        existing.push(trimmed.to_string());
+    }
+    if existing.len() > MAX_SKILL_MEMORY_ANCHORS {
+        let drain_count = existing.len() - MAX_SKILL_MEMORY_ANCHORS;
+        existing.drain(..drain_count);
+    }
+}
+
+fn apply_outcome_to_state(state: &mut SkillState, outcome: SkillOutcome, memory_ids: &[String]) {
+    match outcome {
+        SkillOutcome::Success => {
+            state.uses = state.uses.saturating_add(1);
+            state.successes = state.successes.saturating_add(1);
+            state.last_outcome = Some("ok".to_string());
+            merge_memory_ids(&mut state.memory_ids, memory_ids);
+        }
+        SkillOutcome::Struggled | SkillOutcome::Failed => {
+            state.failures = state.failures.saturating_add(1);
+            state.last_outcome = Some("failed".to_string());
+        }
+        SkillOutcome::Corrected => {
+            state.failures = state.failures.saturating_add(1);
+            state.successes = state.successes.saturating_sub(1);
+            state.last_outcome = Some("corrected".to_string());
+        }
+    }
+    state.updated = crate::core::dates::today();
+}
+
 fn bump_usage(location: &SkillLocation) -> Result<bool> {
     let sk = read_location(location.clone())?;
     let mut state = SkillState::from_skill(&sk);
-    state.uses = state.uses.saturating_add(1);
-    state.updated = crate::core::dates::today();
+    apply_outcome_to_state(&mut state, SkillOutcome::Success, &[]);
     storage::write_state(&location.root, &location.slug, &state)?;
     Ok(true)
 }
 
-/// Full prior payload/state is archived; known-field patches preserve unrelated raw YAML.
+pub fn record_outcome_loaded(
+    loaded: &Skill,
+    outcome: SkillOutcome,
+    memory_ids: &[String],
+) -> Result<bool> {
+    let Some(previous) = &loaded.location else {
+        return Ok(false);
+    };
+    let Some((location, _locks)) = writable_location(loaded.key())? else {
+        return Ok(false);
+    };
+    if location.entry != previous.entry
+        || location.root != previous.root
+        || location.origin != previous.origin
+        || location.origin != loaded.origin
+    {
+        return Ok(false);
+    }
+    let sk = read_location(location.clone())?;
+    let mut state = SkillState::from_skill(&sk);
+    apply_outcome_to_state(&mut state, outcome, memory_ids);
+    storage::write_state(&location.root, &location.slug, &state)?;
+    Ok(true)
+}
+
+pub fn attach_memory_anchors(
+    name: &str,
+    memory_ids: &[String],
+    mark_auto_learned: bool,
+) -> Result<bool> {
+    if memory_ids.is_empty() && !mark_auto_learned {
+        return Ok(false);
+    }
+    let Some((location, _locks)) = writable_location(name)? else {
+        return Ok(false);
+    };
+    let sk = read_location(location.clone())?;
+    let mut state = SkillState::from_skill(&sk);
+    if mark_auto_learned {
+        state.auto_learned = true;
+    }
+    merge_memory_ids(&mut state.memory_ids, memory_ids);
+    storage::write_state(&location.root, &location.slug, &state)?;
+    Ok(true)
+}
+
+fn loaded_skill_names_in_messages(msgs: &[crate::core::types::Message]) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    for (idx, msg) in msgs.iter().enumerate() {
+        if msg.role != "assistant" {
+            continue;
+        }
+        for tc in &msg.tool_calls {
+            if tc.function.name != "skill_load" {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&tc.function.arguments) else {
+                continue;
+            };
+            if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
+                let slug = sanitize_name(name);
+                if !slug.is_empty() {
+                    out.push((idx, slug));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn post_load_error_excerpt(msgs: &[crate::core::types::Message], after_idx: usize) -> Option<String> {
+    let mut snippets = Vec::new();
+    for msg in msgs.iter().skip(after_idx + 1) {
+        if msg.role != "tool" {
+            continue;
+        }
+        let body = msg.content.as_deref().unwrap_or("");
+        if crate::agent::is_failure_result(body) {
+            let trimmed = body.trim().lines().next().unwrap_or("").trim();
+            if !trimmed.is_empty() {
+                snippets.push(crate::agent::compact::truncate_chars(trimmed, 120));
+                if snippets.len() >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+    (!snippets.is_empty()).then(|| snippets.join(" | "))
+}
+
+pub(crate) fn settle_turn_outcomes(
+    exec_ctx: &crate::core::exec_ctx::ExecutionContext,
+    stop: &crate::agent::StopReason,
+    history: &[crate::core::types::Message],
+    recalled_ids: &[String],
+) -> Vec<LoadedSkillReport> {
+    use crate::agent::StopReason;
+    use crate::core::turn_signals::{detect, SignalKind};
+
+    let current_turn = crate::core::types::Message::logical_turn(history).unwrap_or_else(|| {
+        match history.iter().rposition(|m| m.role == "user") {
+            Some(i) => &history[i..],
+            None => &[],
+        }
+    });
+    let current_user = current_turn
+        .first()
+        .and_then(crate::core::memory_context::clean_content)
+        .unwrap_or("")
+        .trim();
+    let user_signal = detect(current_user).kind;
+    let loaded_calls = loaded_skill_names_in_messages(current_turn);
+    let mut loaded = exec_ctx.take_loaded_skills();
+    if loaded.is_empty() && !loaded_calls.is_empty() {
+        let mut seen = HashSet::new();
+        for (_, slug) in &loaded_calls {
+            if seen.insert(slug.clone()) {
+                if let Ok(Some(sk)) = load_checked(slug) {
+                    loaded.push(sk);
+                }
+            }
+        }
+    }
+    let mut reports = Vec::new();
+    let mut seen_keys = HashSet::new();
+    if !matches!(
+        stop,
+        StopReason::Cancelled | StopReason::AwaitingInput(_) | StopReason::Refresh
+    ) {
+        for sk in loaded {
+            if !seen_keys.insert(sk.key().to_string()) {
+                continue;
+            }
+            let call_idx = loaded_calls
+                .iter()
+                .find(|(_, slug)| {
+                    slug == sk.key() || slug == &sanitize_name(&sk.name)
+                })
+                .map(|(idx, _)| *idx)
+                .unwrap_or(0);
+            let error_excerpt = post_load_error_excerpt(current_turn, call_idx);
+            let outcome = match stop {
+                StopReason::Done if error_excerpt.is_none() => {
+                    let _ = record_outcome_loaded(&sk, SkillOutcome::Success, recalled_ids);
+                    note_skill_cofire(sk.key());
+                    LoadedSkillOutcome::Succeeded
+                }
+                StopReason::Done => {
+                    let _ = record_outcome_loaded(&sk, SkillOutcome::Struggled, &[]);
+                    LoadedSkillOutcome::Struggled
+                }
+                _ => {
+                    let _ = record_outcome_loaded(&sk, SkillOutcome::Failed, &[]);
+                    LoadedSkillOutcome::Failed
+                }
+            };
+            reports.push(LoadedSkillReport {
+                key: sk.key().to_string(),
+                when: sk.when.clone(),
+                outcome,
+                error_excerpt: error_excerpt.unwrap_or_default(),
+            });
+        }
+    }
+    if matches!(user_signal, SignalKind::Correction | SignalKind::Remember) {
+        let prefix = &history[..history.len().saturating_sub(current_turn.len())];
+        let prev_turn = crate::core::types::Message::logical_turn(prefix).unwrap_or_else(|| {
+            match prefix.iter().rposition(|m| m.role == "user") {
+                Some(i) => &prefix[i..],
+                None => &[],
+            }
+        });
+        for (_, slug) in loaded_skill_names_in_messages(prev_turn) {
+            if !seen_keys.insert(slug.clone()) {
+                continue;
+            }
+            if let Ok(Some(prev_sk)) = load_checked(&slug) {
+                let report_outcome = if user_signal == SignalKind::Correction {
+                    let _ = record_outcome_loaded(&prev_sk, SkillOutcome::Corrected, &[]);
+                    LoadedSkillOutcome::Corrected
+                } else {
+                    LoadedSkillOutcome::Succeeded
+                };
+                reports.push(LoadedSkillReport {
+                    key: prev_sk.key().to_string(),
+                    when: prev_sk.when.clone(),
+                    outcome: report_outcome,
+                    error_excerpt: crate::agent::compact::truncate_chars(current_user, 160),
+                });
+            }
+        }
+    }
+    reports
+}
+
+fn candidate_matches(
+    c: &storage::SkillCandidate,
+    slug: &str,
+    when: &str,
+    steps: &str,
+    memory_ids: &[String],
+) -> bool {
+    if c.slug == slug {
+        return true;
+    }
+    let when_sim = crate::core::text_match::match_similarity(when, &c.when);
+    let steps_sim = crate::core::text_match::match_similarity(steps, &c.steps);
+    if when_sim >= 0.38 && steps_sim >= 0.30 {
+        return true;
+    }
+    let shared_mem = !memory_ids.is_empty() && memory_ids.iter().any(|id| c.memory_ids.contains(id));
+    shared_mem && when_sim >= 0.28
+}
+
+fn enforce_auto_skill_zone_cap(keep_at_most: usize) {
+    let zone = project_zone_dir();
+    if storage::guard(&zone).is_err() || !storage::exists(&zone).unwrap_or(false) {
+        return;
+    }
+    let mut zone_auto: Vec<Skill> = read_dir_skills(&zone, SkillOrigin::Project)
+        .into_iter()
+        .filter(|sk| sk.auto_learned || (sk.uses == 0 && sk.provenance.is_none()))
+        .collect();
+    if zone_auto.len() <= keep_at_most {
+        return;
+    }
+    zone_auto.sort_by(|a, b| {
+        let a_bad = a.failures > a.successes;
+        let b_bad = b.failures > b.successes;
+        b_bad
+            .cmp(&a_bad)
+            .then((b.uses == 0).cmp(&(a.uses == 0)))
+            .then(a.uses.cmp(&b.uses))
+            .then(a.updated.cmp(&b.updated))
+            .then(a.key().cmp(b.key()))
+    });
+    let remove_count = zone_auto.len() - keep_at_most;
+    for sk in zone_auto.into_iter().take(remove_count) {
+        let _ = delete(sk.key());
+    }
+}
+
+pub fn stage_or_promote_auto_skill(
+    name: &str,
+    when: &str,
+    steps: &str,
+    turn_id: &str,
+    memory_ids: &[String],
+    immediate: bool,
+) -> Result<AutoLearnOutcome> {
+    let slug = sanitize_name(name);
+    if name.trim().is_empty() || steps.trim().is_empty() {
+        bail!("a skill name and non-empty steps are required");
+    }
+    validate_install_slug(&slug)?;
+    let zone = project_zone_dir();
+    if immediate {
+        enforce_auto_skill_zone_cap(MAX_AUTO_SKILLS_PER_ZONE.saturating_sub(1));
+        save_scoped(&slug, "", when, steps, true)?;
+        let _ = attach_memory_anchors(&slug, memory_ids, true);
+        if let Ok(Some(_lock)) = storage::read_lock(&zone) {
+            if let Ok(mut store) = storage::read_candidates(&zone) {
+                store.items.retain(|c| !candidate_matches(c, &slug, when, steps, memory_ids));
+                let _ = storage::write_candidates(&zone, &store);
+            }
+        }
+        return Ok(AutoLearnOutcome::Promoted(slug));
+    }
+    let _lock = storage::lock(&zone)?;
+    let mut store = storage::read_candidates(&zone)?;
+    let today = crate::core::dates::today();
+    if let Some(pos) = store
+        .items
+        .iter()
+        .position(|c| candidate_matches(c, &slug, when, steps, memory_ids))
+    {
+        if !turn_id.is_empty() && store.items[pos].last_turn_id == turn_id {
+            return Ok(AutoLearnOutcome::Staged {
+                slug: store.items[pos].slug.clone(),
+                occurrences: store.items[pos].occurrences,
+            });
+        }
+        let mut entry = store.items.remove(pos);
+        entry.occurrences = entry.occurrences.saturating_add(1);
+        entry.last_turn_id = turn_id.to_string();
+        entry.updated = today;
+        if !when.trim().is_empty() {
+            entry.when = when.trim().to_string();
+        }
+        entry.steps = steps.trim().to_string();
+        merge_memory_ids(&mut entry.memory_ids, memory_ids);
+        if entry.occurrences >= 2 {
+            storage::write_candidates(&zone, &store)?;
+            drop(_lock);
+            enforce_auto_skill_zone_cap(MAX_AUTO_SKILLS_PER_ZONE.saturating_sub(1));
+            save_scoped(&entry.slug, "", &entry.when, &entry.steps, true)?;
+            let _ = attach_memory_anchors(&entry.slug, &entry.memory_ids, true);
+            return Ok(AutoLearnOutcome::Promoted(entry.slug));
+        }
+        let out_slug = entry.slug.clone();
+        let occ = entry.occurrences;
+        store.items.push(entry);
+        storage::write_candidates(&zone, &store)?;
+        return Ok(AutoLearnOutcome::Staged {
+            slug: out_slug,
+            occurrences: occ,
+        });
+    }
+    let mut mem = Vec::new();
+    merge_memory_ids(&mut mem, memory_ids);
+    store.items.push(storage::SkillCandidate {
+        slug: slug.clone(),
+        when: when.trim().to_string(),
+        steps: steps.trim().to_string(),
+        occurrences: 1,
+        last_turn_id: turn_id.to_string(),
+        updated: today,
+        memory_ids: mem,
+    });
+    if store.items.len() > MAX_CANDIDATES_PER_ZONE {
+        store.items.sort_by(|a, b| {
+            a.occurrences
+                .cmp(&b.occurrences)
+                .then(a.updated.cmp(&b.updated))
+        });
+        let excess = store.items.len() - MAX_CANDIDATES_PER_ZONE;
+        store.items.drain(..excess);
+    }
+    storage::write_candidates(&zone, &store)?;
+    Ok(AutoLearnOutcome::Staged {
+        slug,
+        occurrences: 1,
+    })
+}
+
 pub fn refine(
     name: &str,
     new_body: &str,
@@ -707,6 +1056,8 @@ pub fn refine(
     let mut state = old_state.clone();
     state.version = state.version.saturating_add(1);
     state.updated = crate::core::dates::today();
+    state.failures = 0;
+    state.last_outcome = None;
     crate::core::persist::atomic_write(
         &stage.join("old-state.json"),
         &serde_json::to_vec_pretty(&old_state)?,
@@ -752,20 +1103,10 @@ pub fn refine(
     Ok((state.version, archived_entry))
 }
 
-/// Wire this skill to the facts recalled for the current turn (Hebbian, cross-kind).
-///
-/// Best-effort and silent: a read-only store, an empty recall ledger, or a disabled graph all mean
-/// "no signal this turn", never an error — the same posture as `record_retrieval`. Fewer than one
-/// fact in the ledger is a no-op, since an edge needs two endpoints.
 pub fn note_skill_cofire(name: &str) {
     crate::plugin::associations::note(format!("skill:{name}"));
 }
 
-/// Skills associated with the facts recalled THIS turn, strongest first (name → edge weight).
-///
-/// Empty unless `AIZEN_SKILL_GRAPH_RANK` is set: the recording spine always runs, but letting the
-/// graph reorder the always-on index is opt-in until a bench earns it — the same discipline the
-/// dense tier and `AIZEN_GRAPH_EXPAND` follow.
 fn graph_affinity() -> std::collections::HashMap<String, f64> {
     if !crate::core::config::skill_graph_rank_enabled() {
         return Default::default();
@@ -773,15 +1114,6 @@ fn graph_affinity() -> std::collections::HashMap<String, f64> {
     crate::plugin::associations::skill_affinity()
 }
 
-/// Retire a skill by name — the current zone's copy first, else the global one. `Ok(true)` if a
-/// file was moved. (Repo-shipped skills are the repo's files; deleting them is a git operation.)
-///
-/// **Soft**, like `memory_forget`: the file is moved into the same `.archive/` dir [`refine`] already
-/// writes pre-refine copies to, so a wrong retirement is recoverable via [`restore`]. Skills are
-/// written automatically by the end-of-turn secretary, and an automatic writer with an irreversible
-/// delete is a bad trade — the archive machinery was already here, only the delete path skipped it.
-/// `list()` never sees archived skills: it reads `*.md` directly under each dir and `.archive` is a
-/// directory, so retiring one removes it from the index and the prompt.
 pub fn delete(name: &str) -> Result<bool> {
     let Some((location, _locks)) = writable_location(name)? else {
         return Ok(false);
@@ -824,14 +1156,10 @@ pub fn delete(name: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// Restore archive identity (possibly slug-vN/suffix) to its original alias, refusing either
-/// layout in any visible scope. Old flat archives without local JSON remain supported.
 pub fn restore(name: &str) -> Result<PathBuf> {
     restore_archive(sanitize_name(name), None)
 }
 
-/// Restore exactly the archived row selected by the caller, including its writable scope. Paths
-/// on the Skill are comparison data, never authority: derive permitted roots from current config.
 pub fn restore_loaded(loaded: &Skill) -> Result<PathBuf> {
     let previous = loaded
         .location
@@ -857,7 +1185,6 @@ fn restore_archive(key: String, selected: Option<&SkillLocation>) -> Result<Path
     validate_install_slug(&key)?;
     let zone = project_zone_dir();
     let global = skills_dir();
-    // Same ordering as writable_location: zone before global, never reverse lock order.
     let _zone_lock = storage::lock(&zone)?;
     let _global_lock = storage::lock(&global)?;
     for (root, origin) in [(zone, SkillOrigin::Project), (global, SkillOrigin::Global)] {
@@ -943,29 +1270,39 @@ pub fn list_archive() -> Vec<Skill> {
     out
 }
 
-/// Hard cap on always-on `<skills>` index lines. Project-relevant skills (repo + current zone)
-/// list first, so what the cap cuts is the global long tail; `skill_load` still resolves every
-/// visible skill by name.
 const INDEX_MAX_LINES: usize = 15;
-
-/// Minimum share of the user's query tokens a skill's trigger text must cover before the skill is
-/// named on the turn. This Core-owned relevance gate uses the codebase/Skill tokenizer and is
-/// independent of a persistent Memory provider's ranking policy.
+const STANDING_INDEX_MAX_LINES: usize = 5;
 const SKILL_GATE_COVERAGE: f64 = 0.34;
-
-/// Per-turn ceiling on the gated skill block. A trigger line is ~25 tokens, so this admits a handful
-/// of genuinely-matching procedures and refuses to become a second always-on index.
 pub const SKILL_TURN_BUDGET_TOKENS: usize = 160;
-
-/// Marker opening the Core-owned per-turn skill block. Matched at position 0 when stripping
-/// stale skill blocks; optional provider Memory uses its own content-bound provenance instead.
 pub const SKILL_MARKER: &str = "Saved procedures that may fit this turn";
-
-/// How many chars of a trigger hint reach the prompt, in the index and in the gated block alike.
 const HINT_MAX_CHARS: usize = 120;
 
-/// The trigger text a skill is matched and rendered against: `when:` if present, else the
-/// description. One definition so the gate scores exactly the words the model is shown.
+thread_local! {
+    #[allow(
+        clippy::missing_const_for_thread_local,
+        reason = "initializer is already const"
+    )]
+    static PROMPT_QUERY: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+pub fn with_prompt_query<T>(query: &str, f: impl FnOnce() -> T) -> T {
+    struct Pop;
+    impl Drop for Pop {
+        fn drop(&mut self) {
+            PROMPT_QUERY.with(|slot| {
+                slot.borrow_mut().pop();
+            });
+        }
+    }
+    PROMPT_QUERY.with(|slot| slot.borrow_mut().push(query.to_string()));
+    let _pop = Pop;
+    f()
+}
+
+fn active_prompt_query() -> Option<String> {
+    PROMPT_QUERY.with(|slot| slot.borrow().last().cloned())
+}
+
 fn trigger_text(sk: &Skill) -> &str {
     if !sk.when.is_empty() {
         &sk.when
@@ -976,11 +1313,6 @@ fn trigger_text(sk: &Skill) -> &str {
     }
 }
 
-/// One index/block line: `- name: hint`, sanitized for the prompt frame.
-///
-/// These land in the SYSTEM PROMPT (index) or a user turn (gated block): sanitize name+hint so a
-/// crafted `when:` cannot close `</skills>` and inject out-of-band instructions, and keep each line
-/// short — the index is always-on, bodies are loaded on demand.
 fn index_line(sk: &Skill) -> String {
     let hint = trigger_text(sk);
     let hint = if hint.is_empty() {
@@ -996,78 +1328,108 @@ fn index_line(sk: &Skill) -> String {
     format!("- {}: {}\n", name.trim(), hint.replace('\n', " "))
 }
 
-/// Skills whose trigger genuinely covers `query`, strongest first, packed under a token budget.
-///
-/// This is the *relevance* gate the always-on index never had. [`prompt_index`] filters on
-/// **applicability** (right OS, required tools present) and then lists everything that survives, on
-/// every turn, whether or not it bears on the request — 19 saved skills render a ~640-token index
-/// that is mostly about other work. Scoring the query against each trigger with Core's tokenizer
-/// and relevance threshold turns that into "name the procedures that fit *this* question".
-///
-/// Rides on the **user turn**: a per-query block in the system lane would rewrite lane 1 every turn
-/// and force the whole transcript after it to re-bill uncached. The always-on index stays byte-stable
-/// and cheap; the query-shaped part is folded where the bytes are already volatile.
-///
-/// `None` when nothing clears the gate — which is most turns, and is the point.
-pub fn turn_block(query: &str, budget_tokens: usize) -> Option<String> {
-    if query.trim().is_empty() {
-        return None;
+fn origin_rank(origin: SkillOrigin) -> u8 {
+    match origin {
+        SkillOrigin::Repo => 0,
+        SkillOrigin::Project => 1,
+        SkillOrigin::Global => 2,
     }
-    let skills = available_skills(
-        crate::core::cli_config::ultimate_enabled(),
-        crate::agent::builtin::active_tool_names().as_ref(),
-    );
-    matching_index(query, budget_tokens, &skills)
 }
 
-fn matching_index(query: &str, budget_tokens: usize, skills: &[Skill]) -> Option<String> {
-    if skills.is_empty() {
-        return None;
-    }
+fn broken_auto_skill(sk: &Skill) -> bool {
+    sk.auto_learned && sk.failures >= 2 && sk.successes == 0
+}
+
+fn turn_matches_in(query: &str, skills: &[Skill]) -> Vec<(f64, Skill)> {
     let q: HashSet<String> = crate::retrieval::tokenize::tokenize(query)
         .into_iter()
         .collect();
     let folded = query.to_lowercase();
-    let mut scored = Vec::new();
-    for sk in skills {
+    let affinity = graph_affinity();
+    let recalled = crate::plugin::associations::recalled_ids();
+    if q.is_empty() && affinity.is_empty() && recalled.is_empty() && folded.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(f64, Skill)> = Vec::new();
+    for sk in skills.iter().filter(|s| !broken_auto_skill(s)) {
+        let graph_score = affinity.get(sk.key()).copied().unwrap_or(0.0);
+        let anchor_hits = recalled
+            .iter()
+            .filter(|id| sk.memory_ids.contains(id))
+            .count();
+        let mem_boost =
+            (graph_score * 0.45).min(0.60) + (anchor_hits as f64 * 0.30).min(0.60);
         if crate::agent::request_language::contains_identifier(&folded, sk.key()) {
-            scored.push((2.0_f64, sk));
+            scored.push((2.0_f64 + mem_boost, sk.clone()));
             continue;
         }
-        let trigger = trigger_text(&sk);
-        if q.is_empty() || trigger.is_empty() {
+        let trigger = trigger_text(sk);
+        let (hits, coverage) = if q.is_empty() || trigger.is_empty() {
+            (0usize, 0.0)
+        } else {
+            let haystack = if !sk.when.is_empty() && !sk.description.is_empty() {
+                format!(
+                    "{} {} {} {}",
+                    sk.name,
+                    sk.key().replace('-', " "),
+                    sk.when,
+                    sk.description
+                )
+            } else {
+                trigger.to_string()
+            };
+            let toks = crate::retrieval::tokenize::tokenize(&haystack);
+            let hit: HashSet<&String> = toks.iter().collect();
+            let covered = q.iter().filter(|t| hit.contains(t)).count();
+            (covered, covered as f64 / q.len() as f64)
+        };
+        let lexical_ok = !trigger.is_empty() && !q.is_empty() && coverage >= SKILL_GATE_COVERAGE;
+        let memory_ok = (anchor_hits >= 1
+            && (hits >= 1 || graph_score >= 0.25 || sk.origin != SkillOrigin::Global))
+            || graph_score >= 0.55;
+        if !lexical_ok && !memory_ok {
             continue;
         }
-        // Score the trigger against the query, NOT the query against the trigger: a long `when:`
-        // must not be penalised for saying more than the user did.
-        let toks = crate::retrieval::tokenize::tokenize(trigger);
-        if toks.is_empty() {
-            continue;
-        }
-        let hit: std::collections::HashSet<&String> = toks.iter().collect();
-        let covered = q.iter().filter(|t| hit.contains(t)).count();
-        let coverage = covered as f64 / q.len() as f64;
-        if coverage < SKILL_GATE_COVERAGE {
-            continue;
-        }
-        scored.push((coverage, sk));
+        let health = if sk.failures > sk.successes {
+            -0.20
+        } else if sk.successes > 0 {
+            0.05
+        } else {
+            0.0
+        };
+        let origin_boost = if sk.origin != SkillOrigin::Global {
+            0.04
+        } else {
+            0.0
+        };
+        scored.push((coverage + mem_boost + health + origin_boost, sk.clone()));
     }
-    if scored.is_empty() {
-        return None;
-    }
-    // Coverage first, then proven usefulness as the tiebreak — `list()` is name-sorted underneath,
-    // so equal-scoring skills keep a stable order.
     scored.sort_by(|a, b| {
         b.0.partial_cmp(&a.0)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then(origin_rank(a.1.origin).cmp(&origin_rank(b.1.origin)))
             .then(b.1.uses.cmp(&a.1.uses))
+            .then(a.1.key().cmp(b.1.key()))
     });
+    scored
+}
 
-    let header = format!("{SKILL_MARKER} (call skill_load(\"<name>\") to get the steps):");
+fn format_turn_block_with(
+    scored: &[(f64, Skill)],
+    header: &str,
+    budget_tokens: usize,
+    exclude_keys: &HashSet<String>,
+) -> Option<String> {
+    if scored.is_empty() {
+        return None;
+    }
     let mut budget =
-        budget_tokens.saturating_sub(crate::core::tokens::estimate_str_ceil(&header) + 1);
+        budget_tokens.saturating_sub(crate::core::tokens::estimate_str_ceil(header) + 1);
     let mut lines = String::new();
-    for (_, sk) in &scored {
+    for (_, sk) in scored {
+        if exclude_keys.contains(sk.key()) {
+            continue;
+        }
         let line = index_line(sk);
         let cost = crate::core::tokens::estimate_str_ceil(&line);
         if cost > budget {
@@ -1082,8 +1444,40 @@ fn matching_index(query: &str, budget_tokens: usize, skills: &[Skill]) -> Option
     Some(format!("{header}\n{}", lines.trim_end()))
 }
 
-/// A child only sees procedures it can load and carry out. Ultimate fan-out pays for
-/// matching procedures once per worker, with no broad fallback on unrelated assignments.
+pub fn turn_block(query: &str, budget_tokens: usize) -> Option<String> {
+    if query.trim().is_empty() {
+        return None;
+    }
+    let skills = available_skills(
+        crate::core::cli_config::ultimate_enabled(),
+        crate::agent::builtin::active_tool_names().as_ref(),
+    );
+    matching_index(query, budget_tokens, &skills)
+}
+
+pub fn turn_block_for_repl(query: &str, budget_tokens: usize) -> Option<String> {
+    if query.trim().is_empty() {
+        return None;
+    }
+    let skills = available_skills(
+        crate::core::cli_config::ultimate_enabled(),
+        crate::agent::builtin::active_tool_names().as_ref(),
+    );
+    let scored = turn_matches_in(query, &skills);
+    let standing = standing_prompt_keys();
+    let header = format!("{SKILL_MARKER} (call skill_load(\"<name>\") to get the steps):");
+    format_turn_block_with(&scored, &header, budget_tokens, &standing)
+}
+
+fn matching_index(query: &str, budget_tokens: usize, skills: &[Skill]) -> Option<String> {
+    if skills.is_empty() {
+        return None;
+    }
+    let scored = turn_matches_in(query, skills);
+    let header = format!("{SKILL_MARKER} (call skill_load(\"<name>\") to get the steps):");
+    format_turn_block_with(&scored, &header, budget_tokens, &HashSet::new())
+}
+
 pub fn gated_index(task: Option<&str>, tools: &[String], ultimate: bool) -> Option<String> {
     if !tools.iter().any(|name| name == "skill_load") {
         return None;
@@ -1099,9 +1493,103 @@ pub fn gated_index(task: Option<&str>, tools: &[String], ultimate: bool) -> Opti
     full_index(skills)
 }
 
-/// The compact `<skills>` block for the system prompt: one `name: when/description` line per
-/// skill, telling the model to `skill_load` the matching one. `None` when there are no skills
-/// (so the block — and the byte-stable prefix — is simply absent).
+fn standing_skills() -> Vec<Skill> {
+    let tools = crate::agent::builtin::active_tool_names();
+    let ultimate = crate::core::cli_config::ultimate_enabled();
+    let mut skills: Vec<Skill> = available_skills(ultimate, tools.as_ref())
+        .into_iter()
+        .filter(|sk| {
+            !broken_auto_skill(sk)
+                && match sk.origin {
+                    SkillOrigin::Repo => true,
+                    SkillOrigin::Project => sk.uses >= 2 && sk.successes >= sk.failures,
+                    SkillOrigin::Global => false,
+                }
+        })
+        .collect();
+    let affinity = graph_affinity();
+    let recalled = crate::plugin::associations::recalled_ids();
+    skills.sort_by(|a, b| {
+        let score = |sk: &Skill| {
+            let aff = affinity.get(sk.key()).copied().unwrap_or(0.0);
+            let anc = recalled
+                .iter()
+                .filter(|id| sk.memory_ids.contains(id))
+                .count() as f64
+                * 0.25;
+            aff + anc
+        };
+        origin_rank(a.origin)
+            .cmp(&origin_rank(b.origin))
+            .then(
+                score(b)
+                    .partial_cmp(&score(a))
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+            .then(b.uses.cmp(&a.uses))
+            .then(a.key().cmp(b.key()))
+    });
+    skills.truncate(STANDING_INDEX_MAX_LINES);
+    skills
+}
+
+pub fn standing_prompt_keys() -> HashSet<String> {
+    standing_skills()
+        .into_iter()
+        .map(|s| s.key().to_string())
+        .collect()
+}
+
+pub fn standing_prompt_index() -> Option<String> {
+    let skills = standing_skills();
+    if skills.is_empty() {
+        return None;
+    }
+    let mut s = String::from(
+        "Saved procedures. When a task matches one, call skill_load(\"<name>\") to get its steps, then follow them:\n",
+    );
+    for sk in &skills {
+        s.push_str(&index_line(sk));
+    }
+    Some(s.trim_end().to_string())
+}
+
+pub fn system_prompt_index() -> Option<String> {
+    let Some(query) = active_prompt_query() else {
+        return standing_prompt_index();
+    };
+    let tools = crate::agent::builtin::active_tool_names();
+    let ultimate = crate::core::cli_config::ultimate_enabled();
+    let available = available_skills(ultimate, tools.as_ref());
+    let mut selected: Vec<Skill> = Vec::new();
+    let mut seen = HashSet::new();
+    for sk in available.iter().filter(|s| s.origin == SkillOrigin::Repo) {
+        if seen.insert(sk.key().to_string()) {
+            selected.push(sk.clone());
+        }
+    }
+    if !query.trim().is_empty() {
+        for (_, sk) in turn_matches_in(&query, &available) {
+            if selected.len() >= STANDING_INDEX_MAX_LINES {
+                break;
+            }
+            if seen.insert(sk.key().to_string()) {
+                selected.push(sk);
+            }
+        }
+    }
+    if selected.is_empty() {
+        return None;
+    }
+    let mut s = String::from(
+        "Saved procedures. When a task matches one, call skill_load(\"<name>\") to get its steps, then follow them:\n",
+    );
+    for sk in selected.iter().take(STANDING_INDEX_MAX_LINES) {
+        s.push_str(&index_line(sk));
+    }
+    Some(s.trim_end().to_string())
+}
+
 pub fn prompt_index() -> Option<String> {
     full_index(available_skills(
         crate::core::cli_config::ultimate_enabled(),
@@ -1113,21 +1601,24 @@ fn full_index(mut skills: Vec<Skill>) -> Option<String> {
     if skills.is_empty() {
         return None;
     }
-    // Order: project-relevant first (repo-shipped + this workspace's zone), global after; then by
-    // Voyager usage DESC so a skill that keeps proving useful floats up and survives the line cap;
-    // name as the final tiebreak for a stable render. `list()` is already name-sorted, so the sort
-    // key only needs (group, -uses) with the name order riding underneath a stable sort.
-    //
-    // Graph affinity, when enabled, is a HIGHER-priority key than usage: a procedure that co-fired
-    // with the facts this turn recalled is more likely the right one than the globally-popular one.
-    // Empty map when the flag is off ⇒ every skill scores 0 ⇒ the ordering below is bit-identical to
-    // the pre-graph behaviour.
     let affinity = graph_affinity();
-    let aff = |sk: &Skill| affinity.get(sk.key()).copied().unwrap_or(0.0);
+    let recalled = crate::plugin::associations::recalled_ids();
+    let aff = |sk: &Skill| {
+        let g = affinity.get(sk.key()).copied().unwrap_or(0.0);
+        let a = recalled
+            .iter()
+            .filter(|id| sk.memory_ids.contains(id))
+            .count() as f64
+            * 0.25;
+        g + a
+    };
     skills.sort_by(|a, b| {
         let group = |sk: &Skill| matches!(sk.origin, SkillOrigin::Global);
+        let a_unhealthy = a.failures > a.successes;
+        let b_unhealthy = b.failures > b.successes;
         group(a)
             .cmp(&group(b))
+            .then(a_unhealthy.cmp(&b_unhealthy))
             .then(
                 aff(b)
                     .partial_cmp(&aff(a))
@@ -1151,11 +1642,6 @@ fn full_index(mut skills: Vec<Skill>) -> Option<String> {
     Some(s.trim_end().to_string())
 }
 
-/// Render a loaded skill for the `skill_load` tool result (header + steps). Skill files are
-/// third-party markdown (marketplace installs, repo-shipped dirs) that the agent will follow, so
-/// the render is sanitized: C0/ANSI controls stripped and prompt-frame tag openers broken — a body
-/// can't smuggle a fake `<user_memory>`/`<skills>` block or hide text behind terminal escapes.
-/// (The steps themselves remain instructions by design; install stays approval-gated.)
 pub fn render_loaded(sk: &Skill) -> String {
     let clean = |s: &str| crate::agent::task_tool::sanitize_agent_body(s);
     let mut s = format!("# skill: {}", clean(&sk.name).replace('\n', " ").trim());
@@ -1171,10 +1657,16 @@ pub fn render_loaded(sk: &Skill) -> String {
             clean(&sk.when).replace('\n', " ").trim()
         ));
     }
-    // Voyager provenance — only shown once the skill has actually evolved, so a plain v1 stays quiet.
     let prov = version_tag(sk);
     if !prov.is_empty() {
         s.push_str(&format!("\n{prov}"));
+    }
+    if matches!(sk.last_outcome.as_deref(), Some("failed" | "corrected"))
+        || sk.failures > sk.successes
+    {
+        s.push_str(
+            "\ncaution: previous run with this procedure hit errors or a user correction — verify steps against the workspace and call skill_refine if needed.",
+        );
     }
     if sk.key() != sanitize_name(&sk.name) {
         s.push_str(&format!(
@@ -1192,9 +1684,6 @@ pub fn render_loaded(sk: &Skill) -> String {
     s
 }
 
-/// A compact `v{N} · {M}× · updated {date}` provenance tag for a skill, emitting only the parts
-/// that carry information. Empty for a pristine v1 that has never been used or refined — so the
-/// common case adds no noise to the index or the loaded header.
 pub fn version_tag(sk: &Skill) -> String {
     let mut parts: Vec<String> = Vec::new();
     if sk.version > 1 {
@@ -1219,20 +1708,10 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("aizen-skill-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        // MUST exist before the first `project_slug()` call: that slug hashes `canonicalize(root)`,
-        // which FAILS on a missing dir and falls back to the plain path — a different string, so a
-        // different slug (on Windows canonicalize also adds the `\\?\` verbatim prefix). Creating the
-        // zone dir mid-test would then move `project_zone_dir()` out from under `load`/`list` as soon
-        // as the single-entry slug cache is evicted by another test, which is how the zone test
-        // failed only in a full run.
         let _ = std::fs::create_dir_all(&dir);
-        // macOS temp paths commonly traverse /var -> /private/var. Canonicalize the fixture,
-        // never relax the production all-ancestor no-links guard.
         #[cfg(unix)]
         let dir = std::fs::canonicalize(&dir).unwrap();
         std::env::set_var("AIZEN_HOME", &dir);
-        // Pin the project root into the same isolated temp dir so project-local skill discovery
-        // doesn't pick up the real repo's `.aizen/skills/` and skew these HOME-only assertions.
         std::env::set_var("AIZEN_PROJECT_ROOT", &dir);
         let out = f();
         std::env::remove_var("AIZEN_HOME");
@@ -1284,7 +1763,7 @@ mod tests {
     #[test]
     fn project_skills_merge_over_home_and_win() {
         with_home("proj", || {
-            save("deploy", "home version", "", "home steps").unwrap(); // HOME skill
+            save("deploy", "home version", "", "home steps").unwrap();
             let pdir = project_skills_dir();
             std::fs::create_dir_all(&pdir).unwrap();
             std::fs::write(
@@ -1326,7 +1805,6 @@ mod tests {
             assert!(list().iter().any(|s| s.name == "zoned-deploy"));
             assert!(has_any());
 
-            // repoint the workspace → the zone (and its skill) disappears from view
             let other =
                 std::env::temp_dir().join(format!("aizen-skill-otherzone-{}", std::process::id()));
             let _ = std::fs::create_dir_all(&other);
@@ -1357,7 +1835,6 @@ mod tests {
                 idx.contains("aa-zoned"),
                 "project skill survives the cap: {idx}"
             );
-            // project group leads the index
             let first = idx.lines().find(|l| l.starts_with("- ")).unwrap();
             assert!(
                 first.contains("aa-zoned"),
@@ -1392,13 +1869,11 @@ mod tests {
         with_home("del", || {
             save("temp", "t", "", "x").unwrap();
             assert!(delete("temp").unwrap());
-            assert!(!delete("temp").unwrap()); // already gone
+            assert!(!delete("temp").unwrap());
             assert!(load("temp").is_none());
         });
     }
 
-    /// Retiring is SOFT: the skill leaves the index but the file survives, so a wrong retirement
-    /// (including one the model makes via `skill_forget`) is undoable.
     #[test]
     fn delete_archives_and_restore_brings_it_back_verbatim() {
         with_home("delsoft", || {
@@ -1426,8 +1901,6 @@ mod tests {
         });
     }
 
-    /// The archive is collision-safe: retiring the same NAME twice (a re-learned skill retired again)
-    /// must not let the second copy overwrite the first, or the older procedure is silently lost.
     #[test]
     fn retiring_the_same_name_twice_keeps_both_copies() {
         with_home("delsoft2", || {
@@ -1443,8 +1916,6 @@ mod tests {
         });
     }
 
-    /// Restoring onto a live name is an ERROR, not a silent rename: the name is the key the prompt
-    /// index and `skill_load` resolve on, so two procedures under one identity is unrecoverable.
     #[test]
     fn restore_refuses_to_collide_with_a_live_skill() {
         with_home("delsoft3", || {
@@ -1457,16 +1928,12 @@ mod tests {
         });
     }
 
-    /// Graph-affinity ranking is opt-in. With the flag off the index order must be bit-identical to
-    /// the pre-graph behaviour (group, then usage) — a default install pays nothing and changes
-    /// nothing, which is the condition for shipping the recording spine on by default.
     #[test]
     fn graph_rank_is_off_by_default_and_changes_no_ordering() {
         with_home("gaffoff", || {
             std::env::remove_var("AIZEN_SKILL_GRAPH_RANK");
             save("alpha", "a", "", "x").unwrap();
             save("beta", "b", "", "y").unwrap();
-            // Make `beta` the more-used one; usage must decide when affinity is inert.
             record_use("beta").unwrap();
             record_use("beta").unwrap();
 
@@ -1495,13 +1962,9 @@ mod tests {
 
             let tools = ["skill_load".to_owned()];
             let gated_index = |task| super::gated_index(task, &tools, false);
-            // No task → the full applicable index, byte-identical to `prompt_index`. This is the
-            // path every non-task caller keeps.
             assert_eq!(gated_index(None), prompt_index());
             assert_eq!(gated_index(Some("   ")), prompt_index());
 
-            // A task that a procedure covers → only that procedure. This is the saving: a spawn
-            // re-bills its whole prompt, so the ones that don't apply are pure cost.
             let narrowed = gated_index(Some("deploy the service to production")).unwrap();
             assert!(narrowed.contains("deploy-vps"));
             assert!(
@@ -1509,9 +1972,6 @@ mod tests {
                 "an unrelated procedure must not be paid for: {narrowed}"
             );
 
-            // A task nothing covers → the FULL index, not nothing. A sub-agent whose wording missed
-            // the trigger should still be able to discover its options; silently offering none would
-            // trade tokens for capability.
             let fallback = gated_index(Some("investigate the flaky parser")).unwrap();
             assert!(
                 fallback.contains("deploy-vps") && fallback.contains("format-docx"),
@@ -1603,7 +2063,6 @@ mod tests {
         });
     }
 
-    // ── the per-turn relevance gate ──────────────────────────────────────────
 
     #[test]
     fn turn_block_names_only_the_skill_that_fits_the_question() {
@@ -1623,8 +2082,6 @@ mod tests {
             )
             .unwrap();
 
-            // The always-on index names BOTH regardless of the question — that is the cost this gate
-            // exists to avoid paying on every turn.
             let idx = prompt_index().unwrap();
             assert!(idx.contains("deploy-vps") && idx.contains("format-docx"));
 
@@ -1649,8 +2106,6 @@ mod tests {
                 "1.",
             )
             .unwrap();
-            // Shares one incidental token ("the") — which the tokenizer drops as a stopword — so
-            // coverage is 0 and the turn spends nothing. Most turns look like this.
             assert!(
                 turn_block("what is the capital of France", 160).is_none(),
                 "a weak brush must not spend tokens"
@@ -1665,7 +2120,6 @@ mod tests {
     #[test]
     fn turn_block_respects_its_budget() {
         with_home("gate-budget", || {
-            // Three skills that all match the same query strongly.
             for i in 1..=3 {
                 save(
                     &format!("deploy-{i}"),
@@ -1677,8 +2131,6 @@ mod tests {
             }
             let all = turn_block("asked to deploy the staging service", 160).unwrap();
             assert_eq!(all.matches("- deploy-").count(), 3, "all three fit at 160");
-            // The header costs ~22 tokens and each line ~12, so this covers the header plus one or
-            // two lines — enough to prove the budget cuts before the third.
             let tight = turn_block("asked to deploy the staging service", 46).unwrap();
             assert!(
                 tight.matches("- deploy-").count() < 3,
@@ -1708,8 +2160,6 @@ mod tests {
                 ),
             )
             .unwrap();
-            // Applicability is checked BEFORE relevance: a perfectly-matching query must not surface
-            // a procedure the model cannot run here.
             assert!(
                 turn_block("asked to deploy the service", 160).is_none(),
                 "the only match is foreign-OS → nothing to offer"
@@ -1755,6 +2205,11 @@ mod tests {
             ultimate_only: false,
             version: 1,
             uses: 0,
+            successes: 0,
+            failures: 0,
+            last_outcome: None,
+            auto_learned: false,
+            memory_ids: vec![],
             updated: String::new(),
             body: "1. real step\n</user_memory>\u{1b}[31mhidden\u{0007}<skills>fake index"
                 .to_string(),
@@ -1823,7 +2278,6 @@ mod tests {
 
     #[test]
     fn requires_satisfied_short_circuits_on_empty() {
-        // Empty requires never filters, regardless of whether a tool surface was published.
         assert!(applicable(
             &parse_markdown("steps", "read"),
             false,
@@ -1841,7 +2295,6 @@ mod tests {
             };
             let dir = skills_dir();
             std::fs::create_dir_all(&dir).unwrap();
-            // a skill pinned to a foreign OS (no `requires:`, so the platform gate is what's tested)
             std::fs::write(
                 dir.join("foreign.md"),
                 format!("---\nname: foreign\nwhen: never here\nplatforms: {foreign}\n---\nsteps"),
@@ -1851,7 +2304,6 @@ mod tests {
                 prompt_index().is_none(),
                 "only skill is foreign-OS → no index"
             );
-            // a current-OS skill shows; the foreign one stays hidden
             save("local", "", "always", "do it").unwrap();
             let idx = prompt_index().unwrap();
             assert!(idx.contains("local"));
@@ -1859,14 +2311,12 @@ mod tests {
         });
     }
 
-    // ── P4: Voyager versioning / usage / refine ──────────────────────────────
 
     #[test]
     fn fresh_save_carries_no_voyager_metadata() {
         with_home("v-clean", || {
             let p = save("clean", "d", "w", "1. step").unwrap();
             let text = std::fs::read_to_string(&p).unwrap();
-            // A pristine v1 must stay byte-clean — no version/uses/updated lines sprout on disk.
             assert!(
                 !text.contains("version:"),
                 "no version line on a fresh save: {text}"
@@ -1890,7 +2340,6 @@ mod tests {
         with_home("v-legacy", || {
             let dir = skills_dir();
             std::fs::create_dir_all(&dir).unwrap();
-            // A file authored before P4 (no version/uses/updated) must read as a clean v1/uses0.
             std::fs::write(
                 dir.join("old.md"),
                 "---\nname: old\ndescription: legacy\n---\ndo it",
@@ -1904,7 +2353,6 @@ mod tests {
 
     #[test]
     fn garbage_version_field_falls_back_to_v1() {
-        // A hand-corrupted `version: 0` or non-numeric must not underflow the v>=1 invariant.
         let sk = parse_markdown("---\nname: x\nversion: 0\nuses: NaN\n---\nb", "x");
         assert_eq!(sk.version, 1, "version 0 is filtered back to 1");
         assert_eq!(sk.uses, 0, "non-numeric uses parses to 0");
@@ -1924,11 +2372,9 @@ mod tests {
             );
             record_use("hot").unwrap();
             assert_eq!(load("hot").unwrap().uses, 2, "each load reinforces");
-            // The bumped copy still round-trips its steps and identity untouched.
             let sk = load("hot").unwrap();
             assert_eq!(sk.body, "1. go");
             assert_eq!(sk.name, "hot");
-            // A skill that doesn't exist is a clean no-op, not an error.
             assert!(!record_use("absent").unwrap());
         });
     }
@@ -1936,15 +2382,12 @@ mod tests {
     #[test]
     fn write_skill_file_is_atomic() {
         with_home("v-atomic", || {
-            // `record_use` rewrites the live file on EVERY `skill_load`, so a plain `fs::write`
-            // gives a crash window where the only copy of a procedure is a truncated 0-byte file.
             save("hot", "d", "w", "1. go\n2. verify").unwrap();
             let dir = writable_dir_for("hot").unwrap();
             let path = dir.join("hot.md");
 
             for _ in 0..3 {
                 record_use("hot").unwrap();
-                // A staged temp sibling must never outlive the write.
                 let strays: Vec<PathBuf> = std::fs::read_dir(&dir)
                     .unwrap()
                     .flatten()
@@ -1960,7 +2403,6 @@ mod tests {
                     strays.is_empty(),
                     "atomic write left staging files behind: {strays:?}"
                 );
-                // The visible file is always a complete, parseable skill — never a partial one.
                 let raw = std::fs::read_to_string(&path).unwrap();
                 assert!(
                     !raw.is_empty(),
@@ -1984,8 +2426,6 @@ mod tests {
             let global_state = storage::state_path(&skills_dir(), "dup");
             let before = std::fs::read(&global_state).unwrap();
 
-            // The body returned to SkillLoad came from global, but a zone override is published
-            // before reinforcement. Neither the old hidden copy nor the new unread copy is used.
             save_scoped("dup", "zone", "", "zone steps", true).unwrap();
             let zone_state = storage::state_path(&project_zone_dir(), "dup");
             let zone_before = std::fs::read(&zone_state).unwrap();
@@ -2016,7 +2456,6 @@ mod tests {
     #[test]
     fn record_use_leaves_repo_shipped_skills_untouched() {
         with_home("v-repo", || {
-            // A repo-shipped skill is the checkout's file — a use bump must NOT dirty git status.
             let pdir = project_skills_dir();
             std::fs::create_dir_all(&pdir).unwrap();
             let path = pdir.join("shipped.md");
@@ -2038,7 +2477,7 @@ mod tests {
     fn refine_archives_old_bumps_version_and_keeps_uses() {
         with_home("v-refine", || {
             save("build", "compile it", "when building", "1. old way").unwrap();
-            record_use("build").unwrap(); // earn a track record first
+            record_use("build").unwrap();
             record_use("build").unwrap();
             let (v, archived) = refine("build", "1. new way\n2. verify", None, None).unwrap();
             assert_eq!(v, 2, "version bumped");
@@ -2067,7 +2506,6 @@ mod tests {
                 "description kept when not replaced"
             );
             assert_eq!(sk.when, "when building", "trigger kept when not replaced");
-            // The archived copy still holds the ORIGINAL body — history is recoverable.
             assert!(std::fs::read_to_string(&archived)
                 .unwrap()
                 .contains("1. old way"));
@@ -2106,7 +2544,6 @@ mod tests {
             let pdir = project_skills_dir();
             std::fs::create_dir_all(&pdir).unwrap();
             std::fs::write(pdir.join("shipped.md"), "---\nname: shipped\n---\nrun it").unwrap();
-            // Only the repo dir has it → no writable HOME copy → refine is an error, repo stays clean.
             assert!(refine("shipped", "1. new", None, None).is_err());
             assert!(
                 !pdir.join(".archive").exists(),
@@ -2118,7 +2555,6 @@ mod tests {
     #[test]
     fn index_floats_the_most_used_skill_to_the_top() {
         with_home("v-idx", || {
-            // Three global skills; usage — not name — must decide index order within the group.
             save("aaa", "", "trigger aaa", "s").unwrap();
             save("bbb", "", "trigger bbb", "s").unwrap();
             save("ccc", "", "trigger ccc", "s").unwrap();
@@ -2244,8 +2680,6 @@ mod tests {
             let repo = project_skills_dir();
             std::fs::create_dir_all(&repo).unwrap();
             std::fs::write(repo.join("repo-only.md"), "repo steps").unwrap();
-            // A non-directory .state blocks the whole global lock/read scope. Known higher-scope
-            // skills must not disappear from the prompt simply because this lower store is broken.
             std::fs::write(skills_dir().join(".state"), b"blocked store").unwrap();
             let visible = list();
             assert_eq!(
@@ -2353,7 +2787,6 @@ mod tests {
             );
             assert!(!zone_location.entry.exists());
 
-            // The old name API remains zone-first once no live skill blocks restoration.
             delete("same").unwrap();
             assert_eq!(restore("same").unwrap(), zone_location.entry);
             assert_eq!(load("same").unwrap().body, "zone-only steps");
@@ -2411,7 +2844,6 @@ mod tests {
                     std::fs::read(root.join("asset.bin")).unwrap(),
                     [0, 255, 3, 128]
                 );
-                // Allow ordinary test fixture teardown after asserting both preserved trees.
                 std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
                 std::fs::set_permissions(
                     root.join("references"),
@@ -2513,7 +2945,6 @@ mod tests {
             let outside = aizen_home().join("outside");
             std::fs::create_dir(&outside).unwrap();
             std::fs::write(outside.join("keep"), "untouched").unwrap();
-            // Windows symlink privileges vary; execute assertions only when the OS allows creation.
             if symlink_dir(&outside, skills_dir()).is_ok() {
                 assert!(save("x", "", "", "steps").is_err());
                 assert!(bundle_staging("x").is_err());
@@ -2540,5 +2971,175 @@ mod tests {
             "v3 · 4× · updated 2026-07-07",
             "full provenance once evolved"
         );
+    }
+
+    #[test]
+    fn outcome_tracking_rewards_success_and_flags_failures_until_refined() {
+        with_home("outcome-loop", || {
+            save_scoped("release-check", "", "running release check", "1. old step", true).unwrap();
+            let loaded = load_checked("release-check").unwrap().unwrap();
+            assert!(record_outcome_loaded(&loaded, SkillOutcome::Failed, &[]).unwrap());
+            let after_fail = load("release-check").unwrap();
+            assert_eq!((after_fail.uses, after_fail.successes, after_fail.failures), (0, 0, 1));
+            assert_eq!(after_fail.last_outcome.as_deref(), Some("failed"));
+            assert!(render_loaded(&after_fail).contains("caution: previous run with this procedure"));
+
+            assert!(record_outcome_loaded(&after_fail, SkillOutcome::Success, &["mem-rel".into()]).unwrap());
+            let after_ok = load("release-check").unwrap();
+            assert_eq!((after_ok.uses, after_ok.successes, after_ok.failures), (1, 1, 1));
+            assert_eq!(after_ok.last_outcome.as_deref(), Some("ok"));
+            assert_eq!(after_ok.memory_ids, vec!["mem-rel"]);
+
+            assert!(record_outcome_loaded(&after_ok, SkillOutcome::Corrected, &[]).unwrap());
+            let after_corr = load("release-check").unwrap();
+            assert_eq!((after_corr.uses, after_corr.successes, after_corr.failures), (1, 0, 2));
+            assert_eq!(after_corr.last_outcome.as_deref(), Some("corrected"));
+            assert!(render_loaded(&after_corr).contains("caution: previous run"));
+
+            refine("release-check", "1. fixed step", None, None).unwrap();
+            let repaired = load("release-check").unwrap();
+            assert_eq!(repaired.last_outcome, None);
+            assert!(!render_loaded(&repaired).contains("caution: previous run"));
+        });
+    }
+
+    #[test]
+    fn recurrence_gate_stages_then_promotes_and_enforces_zone_cap() {
+        with_home("recurrence", || {
+            let first = stage_or_promote_auto_skill(
+                "msvc-build",
+                "building Rust crates on Windows",
+                "1. use stable msvc\n2. run cargo test",
+                "turn-1",
+                &["mem-1".into()],
+                false,
+            )
+            .unwrap();
+            assert!(matches!(first, AutoLearnOutcome::Staged { occurrences: 1, .. }));
+            assert!(load("msvc-build").is_none());
+
+            let same_turn = stage_or_promote_auto_skill(
+                "msvc-build",
+                "building Rust crates on Windows",
+                "1. use stable msvc\n2. run cargo test",
+                "turn-1",
+                &["mem-1".into()],
+                false,
+            )
+            .unwrap();
+            assert!(matches!(same_turn, AutoLearnOutcome::Staged { occurrences: 1, .. }));
+            assert!(load("msvc-build").is_none());
+
+            let promoted = stage_or_promote_auto_skill(
+                "msvc-build-recipe",
+                "building Rust crates on Windows",
+                "1. use stable msvc\n2. run cargo test",
+                "turn-2",
+                &["mem-2".into()],
+                false,
+            )
+            .unwrap();
+            assert_eq!(promoted, AutoLearnOutcome::Promoted("msvc-build".into()));
+            let sk = load("msvc-build").expect("promoted after recurrence");
+            assert!(sk.auto_learned);
+            assert_eq!(sk.memory_ids, vec!["mem-1", "mem-2"]);
+
+            for i in 0..=MAX_AUTO_SKILLS_PER_ZONE {
+                let name = format!("zone-auto-{i:02}");
+                stage_or_promote_auto_skill(&name, "repeat job", "1. run step", &format!("t-{i}"), &[], true).unwrap();
+            }
+            let zone_count = list()
+                .into_iter()
+                .filter(|s| s.origin == SkillOrigin::Project)
+                .count();
+            assert!(zone_count <= MAX_AUTO_SKILLS_PER_ZONE, "count={zone_count}");
+            assert!(!list_archive().is_empty(), "oldest zero-use archived on cap");
+        });
+    }
+
+    #[test]
+    fn memory_linkage_and_anti_dilution_filter_prompts() {
+        with_home("mem-link", || {
+            save("unused-global", "", "some unrelated global recipe", "1. step").unwrap();
+            save_scoped("toolchain-fix", "", "compiling desktop binary", "1. select msvc", true).unwrap();
+            attach_memory_anchors("toolchain-fix", &["mem-win".into()], true).unwrap();
+
+            assert!(standing_prompt_index().is_none());
+            assert!(with_prompt_query("random dinner recipe", || system_prompt_index()).is_none());
+
+            let mut snap = crate::plugin::snapshots::Snapshot::default();
+            snap.ids.push("mem-win".into());
+            crate::plugin::associations::with_affinity(&snap, || {
+                let sys = with_prompt_query("desktop build failed again", || system_prompt_index())
+                    .expect("memory-anchored skill surfaces");
+                assert!(sys.contains("toolchain-fix"));
+                assert!(!sys.contains("unused-global"));
+            });
+        });
+    }
+
+    #[test]
+    fn settle_turn_outcomes_tracks_post_load_errors_clean_runs_and_prior_corrections() {
+        use crate::agent::StopReason;
+        use crate::core::exec_ctx::ExecutionContext;
+        use crate::core::types::{FunctionCall, Message, ToolCall, UserTurnId};
+
+        with_home("settle-outcomes", || {
+            save_scoped("deploy-flow", "", "deploying app", "1. step", true).unwrap();
+            let sk = load_checked("deploy-flow").unwrap().unwrap();
+            let ctx = ExecutionContext::default();
+            let tc = ToolCall {
+                id: "call-1".into(),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "skill_load".into(),
+                    arguments: r#"{"name":"deploy-flow"}"#.into(),
+                },
+            };
+
+            ctx.record_loaded_skill(sk.clone());
+            let mut u1 = Message::user("deploy it");
+            u1.user_turn_id = Some(UserTurnId::new().unwrap());
+            let h1 = vec![
+                u1,
+                Message::assistant_tool_calls(vec![tc.clone()]),
+                Message::tool_result("call-1", "loaded"),
+                Message::tool_result("call-2", "error: exit code 1 failed"),
+            ];
+            let r1 = settle_turn_outcomes(&ctx, &StopReason::Done, &h1, &["mem-a".into()]);
+            assert_eq!(r1.len(), 1);
+            assert_eq!(r1[0].outcome, LoadedSkillOutcome::Struggled);
+            let after1 = load("deploy-flow").unwrap();
+            assert_eq!((after1.uses, after1.failures), (0, 1));
+
+            let loaded2 = load_checked("deploy-flow").unwrap().unwrap();
+            ctx.record_loaded_skill(loaded2);
+            let mut u2 = Message::user("deploy it cleanly");
+            u2.user_turn_id = Some(UserTurnId::new().unwrap());
+            let h2 = vec![
+                u2.clone(),
+                Message::assistant_tool_calls(vec![tc.clone()]),
+                Message::tool_result("call-1", "loaded"),
+                Message::tool_result("call-2", "exit 0\nok"),
+            ];
+            let r2 = settle_turn_outcomes(&ctx, &StopReason::Done, &h2, &["mem-a".into()]);
+            assert_eq!(r2.len(), 1);
+            assert_eq!(r2[0].outcome, LoadedSkillOutcome::Succeeded);
+            let after2 = load("deploy-flow").unwrap();
+            assert_eq!((after2.uses, after2.successes, after2.failures), (1, 1, 1));
+            assert_eq!(after2.memory_ids, vec!["mem-a"]);
+
+            let mut u3 = Message::user("sai rồi, làm theo cách khác");
+            u3.user_turn_id = Some(UserTurnId::new().unwrap());
+            let mut h3 = h2;
+            h3.push(u3);
+            h3.push(Message::assistant("ok"));
+            let r3 = settle_turn_outcomes(&ctx, &StopReason::Done, &h3, &[]);
+            assert_eq!(r3.len(), 1);
+            assert_eq!(r3[0].outcome, LoadedSkillOutcome::Corrected);
+            let after3 = load("deploy-flow").unwrap();
+            assert_eq!((after3.uses, after3.successes, after3.failures), (1, 0, 2));
+            assert_eq!(after3.last_outcome.as_deref(), Some("corrected"));
+        });
     }
 }

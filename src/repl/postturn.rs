@@ -1,10 +1,3 @@
-//! Everything that happens AFTER a turn's last token: the secretary pass, passive memory
-//! learning, persona evolution, and the `/compact` entry point. Auto-compaction is not here: it
-//! runs inside the turn, between the agent's steps (`compact_at_pct` — one trigger, armed by the
-//! `/config` threshold, for the REPL and the one-shot alike).
-//!
-//! All of it is best-effort and bounded — a failed or slow learning pass must leave the conversation
-//! exactly as the turn left it, which is why the whole block runs under one overall timeout.
 
 use crate::agent;
 use crate::core::endpoint::{http_client, resolve_endpoint};
@@ -22,10 +15,6 @@ use anyhow::Result;
 use console::style;
 use types::Message;
 
-/// A short background chore (secretary, persona reflection or reconcile judgement) gets a shorter
-/// per-call cap than a sub-agent. Compaction has a separate whole-operation deadline because it may
-/// need several bounded transcript portions. `AIZEN_CHORE_CALL_SECS` overrides either default;
-/// the sub-agent ceiling still bounds it.
 const CHORE_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub(crate) fn chore_call_timeout() -> std::time::Duration {
@@ -38,8 +27,6 @@ pub(crate) fn chore_call_timeout() -> std::time::Duration {
         .min(crate::agent::task_tool::subagent_call_timeout())
 }
 
-/// The most recent logical user turn, including synthetic continuations. Legacy unstamped
-/// history keeps its last-user fallback for Core identity learning only.
 pub(crate) fn last_turn_slice(history: &[Message]) -> &[Message] {
     Message::logical_turn(history).unwrap_or_else(|| {
         match history.iter().rposition(|m| m.role == "user") {
@@ -49,17 +36,6 @@ pub(crate) fn last_turn_slice(history: &[Message]) -> &[Message] {
     })
 }
 
-/// Wrap a background / chore model call in a per-call wall-clock deadline
-/// ([`chore_call_timeout`], default 60s, `AIZEN_CHORE_CALL_SECS`).
-///
-/// Every one of these is a NON-streaming `chat_with_tools` call — end-of-turn secretary,
-/// persona reflection, memory reconcile, the oracle reviewer and persona distill.
-/// None is streamed, so the streaming path's inter-event stall watchdog never applies; the shared
-/// client carries no total-request ceiling (removed so a long *streamed* turn isn't cut — see
-/// `http_client`); and `read_timeout` resets on every byte, so a gateway that keepalive-drips without
-/// ever finishing the body parks the background task (or, for the by-hand ones, the CLI) forever. A
-/// flat per-call cap is exactly right here — one call, one answer, no legitimate multi-minute stream.
-/// On timeout it returns an ordinary `Err`, which every caller already treats as best-effort.
 pub(crate) async fn chore_chat(
     http: &reqwest::Client,
     base: &str,
@@ -83,24 +59,25 @@ pub(crate) async fn chore_chat(
     }
 }
 
-/// Is the `summarizer` role pointed at its OWN endpoint, or does it fall through to the main model?
-///
-/// Decides the secretary's input ceiling. When it falls through, every chore call bills the model
-/// the user is actually coding with — on a large-context model that is the difference between a
-/// chore and a real cost — so the transcript is capped much harder.
 fn summarizer_is_dedicated(base: &str, key: &str, model: &str) -> bool {
     let ep = summarizer_endpoint(base, key, model);
     ep.model != model || ep.base_url != base
 }
 
-/// The local stores still resolve through the process workspace. Capture that ownership before
-/// running/queueing a turn and fail closed if a concurrent lane or later directory change differs.
-/// This does not install a process-global cwd/persona override around an async model call.
+#[derive(Clone, Default)]
+pub(crate) struct TurnSkillEvidence {
+    pub(crate) turn_id: String,
+    pub(crate) recalled_memory_ids: Vec<String>,
+    pub(crate) recalled_summary: String,
+    pub(crate) loaded_reports: Vec<skill::LoadedSkillReport>,
+}
+
 pub(crate) struct LocalLearningContext {
     execution: crate::core::exec_ctx::ExecutionContext,
     workspace: Option<std::path::PathBuf>,
     project: Option<std::path::PathBuf>,
     persona: Option<persona::Persona>,
+    evidence: std::sync::Arc<std::sync::Mutex<TurnSkillEvidence>>,
 }
 
 impl LocalLearningContext {
@@ -110,7 +87,6 @@ impl LocalLearningContext {
         Self::capture_in_context(workspace, persona, &execution)
     }
 
-    /// Capture the driver's original policy before the turn ends or a background task is spawned.
     pub(crate) fn capture_in_context(
         workspace: &std::path::Path,
         persona: Option<persona::Persona>,
@@ -123,7 +99,52 @@ impl LocalLearningContext {
                 crate::core::config::project_root().canonicalize().ok()
             }),
             persona,
+            evidence: std::sync::Arc::new(std::sync::Mutex::new(TurnSkillEvidence::default())),
         }
+    }
+
+    pub(crate) fn settle_turn_skills(
+        &self,
+        execution: &crate::core::exec_ctx::ExecutionContext,
+        stop: &agent::StopReason,
+        history: &[Message],
+        snapshot: &crate::plugin::snapshots::Snapshot,
+    ) -> Vec<skill::LoadedSkillReport> {
+        let reports = skill::settle_turn_outcomes(execution, stop, history, &snapshot.ids);
+        let summary = summarize_recalled_memory(&snapshot.standing, &snapshot.recall);
+        let turn_id = snapshot
+            .context
+            .as_ref()
+            .map(|c| c.turn_id.clone())
+            .unwrap_or_else(|| {
+                format!(
+                    "t-{}-{}",
+                    std::process::id(),
+                    crate::core::persist::unique_sequence()
+                )
+            });
+        let mut guard = self.evidence.lock().unwrap_or_else(|e| e.into_inner());
+        guard.turn_id = turn_id;
+        guard.recalled_memory_ids = snapshot.ids.clone();
+        guard.recalled_summary = summary;
+        guard.loaded_reports = reports.clone();
+        reports
+    }
+
+    pub(crate) fn has_failed_loaded_skills(&self) -> bool {
+        self.evidence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .loaded_reports
+            .iter()
+            .any(|r| {
+                matches!(
+                    r.outcome,
+                    skill::LoadedSkillOutcome::Struggled
+                        | skill::LoadedSkillOutcome::Failed
+                        | skill::LoadedSkillOutcome::Corrected
+                )
+            })
     }
 
     fn owns_current_workspace(&self) -> bool {
@@ -160,8 +181,17 @@ impl LocalLearningContext {
         http: &reqwest::Client,
         endpoint: &cli_config::ResolvedEndpoint,
     ) {
-        if matches!(stop, agent::StopReason::Done) {
-            self.run(
+        let done = matches!(stop, agent::StopReason::Done);
+        let repair_failed = self.has_failed_loaded_skills()
+            && !matches!(
+                stop,
+                agent::StopReason::Cancelled
+                    | agent::StopReason::AwaitingInput(_)
+                    | agent::StopReason::Refresh
+            );
+        if done || repair_failed {
+            self.run_inner(
+                done,
                 history,
                 http,
                 &endpoint.base_url,
@@ -172,10 +202,34 @@ impl LocalLearningContext {
         }
     }
 
-    /// One overall budget for the serial secretary/reflection pair. One-shot surfaces await this
-    /// beside provider learning, not behind it, and no local task survives their process exit.
     pub(crate) async fn run(
         &self,
+        history: &[Message],
+        http: &reqwest::Client,
+        base: &str,
+        key: &str,
+        model: &str,
+    ) {
+        self.run_inner(true, history, http, base, key, model).await;
+    }
+
+    pub(crate) async fn run_repair_only(
+        &self,
+        history: &[Message],
+        http: &reqwest::Client,
+        base: &str,
+        key: &str,
+        model: &str,
+    ) {
+        if self.has_failed_loaded_skills() {
+            self.run_inner(false, history, http, base, key, model)
+                .await;
+        }
+    }
+
+    async fn run_inner(
+        &self,
+        allow_new_or_persona: bool,
         history: &[Message],
         http: &reqwest::Client,
         base: &str,
@@ -189,8 +243,9 @@ impl LocalLearningContext {
             return;
         }
         if tokio::time::timeout(CHORE_CALL_TIMEOUT, async {
-            maybe_run_secretary(history, http, base, key, model, self).await;
-            if self.owns_current_workspace() {
+            maybe_run_secretary(allow_new_or_persona, history, http, base, key, model, self)
+                .await;
+            if allow_new_or_persona && self.owns_current_workspace() {
                 maybe_evolve_persona(http, base, key, model, self).await;
             }
         })
@@ -202,8 +257,153 @@ impl LocalLearningContext {
     }
 }
 
-/// Core Skill/Persona extraction is independent of Memory flags and provider availability.
+fn summarize_recalled_memory(standing: &str, recall: &str) -> String {
+    let mut lines = Vec::new();
+    for src in [standing, recall] {
+        for raw in src.lines() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with("Recalled memory")
+                || trimmed.starts_with("<session_memory")
+                || trimmed.starts_with("</")
+            {
+                continue;
+            }
+            let cleaned = if let Some(rest) = trimmed.strip_prefix("[m") {
+                rest.split_once(']')
+                    .map(|(_, after)| after.trim())
+                    .unwrap_or(trimmed)
+            } else if let Some(rest) = trimmed.strip_prefix("- ") {
+                rest.trim()
+            } else {
+                trimmed
+            };
+            let cleaned = crate::agent::task_tool::sanitize_agent_body(cleaned);
+            let cleaned = cleaned.trim();
+            if cleaned.len() >= 6 {
+                lines.push(format!(
+                    "- {}",
+                    crate::agent::compact::truncate_chars(cleaned, 140)
+                ));
+                if lines.len() >= 5 {
+                    return lines.join("\n");
+                }
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+fn turn_mutating_or_verify_calls(turn: &[Message]) -> usize {
+    turn.iter()
+        .filter(|m| m.role == "assistant")
+        .flat_map(|m| m.tool_calls.iter())
+        .filter(|tc| {
+            matches!(
+                tc.function.name.as_str(),
+                "file_edit"
+                    | "file_write"
+                    | "file_move"
+                    | "multi_edit"
+                    | "apply_patch"
+                    | "native_write"
+                    | "shell_run"
+                    | "shell"
+                    | "bash"
+                    | "process"
+                    | "process_start"
+                    | "task"
+                    | "workflow"
+                    | "skill_refine"
+            ) || tc.function.name.starts_with("computer_")
+                || tc.function.name.starts_with("browser_")
+        })
+        .count()
+}
+
+fn turn_tool_error_count(turn: &[Message]) -> usize {
+    turn.iter()
+        .filter(|m| m.role == "tool")
+        .filter(|m| agent::is_failure_result(m.content.as_deref().unwrap_or("")))
+        .count()
+}
+
+fn recent_two_turns_slice(history: &[Message]) -> &[Message] {
+    let current = last_turn_slice(history);
+    let prefix_len = history.len().saturating_sub(current.len());
+    if prefix_len == 0 {
+        return current;
+    }
+    let prev = last_turn_slice(&history[..prefix_len]);
+    let start = prefix_len.saturating_sub(prev.len());
+    &history[start..]
+}
+
+fn build_skill_learning_context(
+    skills: &[skill::Skill],
+    evidence: &TurnSkillEvidence,
+) -> String {
+    let mut parts = Vec::new();
+    if !evidence.loaded_reports.is_empty() {
+        let mut s = String::from("Loaded skills this task:\n");
+        for r in &evidence.loaded_reports {
+            let status = match r.outcome {
+                skill::LoadedSkillOutcome::Succeeded => "succeeded",
+                skill::LoadedSkillOutcome::Struggled => "had_tool_errors_after_load",
+                skill::LoadedSkillOutcome::Failed => "failed_verification",
+                skill::LoadedSkillOutcome::Corrected => "corrected_by_user",
+            };
+            if r.error_excerpt.is_empty() {
+                s.push_str(&format!("- {} ({status})\n", r.key));
+            } else {
+                s.push_str(&format!("- {} ({status}): {}\n", r.key, r.error_excerpt));
+            }
+        }
+        parts.push(s.trim_end().to_string());
+    }
+    let mut ordered: Vec<&skill::Skill> = skills.iter().collect();
+    ordered.sort_by(|a, b| {
+        let rank = |o: skill::SkillOrigin| match o {
+            skill::SkillOrigin::Repo => 0u8,
+            skill::SkillOrigin::Project => 1,
+            skill::SkillOrigin::Global => 2,
+        };
+        rank(a.origin)
+            .cmp(&rank(b.origin))
+            .then(b.failures.cmp(&a.failures))
+            .then(b.uses.cmp(&a.uses))
+            .then(a.key().cmp(b.key()))
+    });
+    if !ordered.is_empty() {
+        let mut s = String::from("Existing skills (prefer refine/retire by exact key over new duplicates):\n");
+        for sk in ordered.into_iter().take(12) {
+            let hint = if !sk.when.is_empty() {
+                sk.when.as_str()
+            } else {
+                sk.description.as_str()
+            };
+            let hint = crate::agent::compact::truncate_chars(hint.trim(), 70);
+            s.push_str(&format!(
+                "- {} [u={}, f={}]: {}\n",
+                sk.key(),
+                sk.uses,
+                sk.failures,
+                hint
+            ));
+        }
+        parts.push(s.trim_end().to_string());
+    }
+    if !evidence.recalled_summary.is_empty() {
+        parts.push(format!(
+            "Workspace memory (keep procedures consistent with these; never save static facts as skills):\n{}",
+            evidence.recalled_summary
+        ));
+    }
+    parts.join("\n\n")
+}
+
 pub(crate) async fn maybe_run_secretary(
+    allow_new_or_persona: bool,
     history: &[Message],
     http: &reqwest::Client,
     base: &str,
@@ -217,11 +417,18 @@ pub(crate) async fn maybe_run_secretary(
     let Ok(_admitted) = agent::hooks::admit_automation(&learning.execution) else {
         return;
     };
-    let flags = learning.flags();
-    let active_persona = learning
-        .persona
-        .as_ref()
-        .filter(|expected| persona_still_current(expected));
+    let mut flags = learning.flags();
+    if !allow_new_or_persona {
+        flags.persona_evolve = false;
+    }
+    let active_persona = if allow_new_or_persona {
+        learning
+            .persona
+            .as_ref()
+            .filter(|expected| persona_still_current(expected))
+    } else {
+        None
+    };
     if !flags.enabled() {
         return;
     }
@@ -236,6 +443,8 @@ pub(crate) async fn maybe_run_secretary(
         .filter(|m| m.role == "assistant")
         .map(|m| m.tool_calls.len())
         .sum();
+    let mutating_calls = turn_mutating_or_verify_calls(turn);
+    let error_count = turn_tool_error_count(turn);
     let authored_persona = turn_signals::turn_authored_persona(turn.iter().map(|m| {
         (
             m.role.as_str(),
@@ -244,13 +453,72 @@ pub(crate) async fn maybe_run_secretary(
         )
     }));
     let recovered = turn_recovered_from_dead_end(turn);
+    let evidence = learning
+        .evidence
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let has_failed_skill = evidence.loaded_reports.iter().any(|r| {
+        matches!(
+            r.outcome,
+            skill::LoadedSkillOutcome::Struggled
+                | skill::LoadedSkillOutcome::Failed
+                | skill::LoadedSkillOutcome::Corrected
+        )
+    });
+    let mut skill_mode = secretary::classify_skill_learning(
+        flags.skills && auto_skill_learn_enabled(),
+        user_text,
+        tool_calls,
+        mutating_calls,
+        recovered,
+        error_count,
+        authored_persona,
+        has_failed_skill,
+    );
+    if !allow_new_or_persona && skill_mode != secretary::SkillLearnMode::Repair {
+        skill_mode = secretary::SkillLearnMode::None;
+    }
     let reason =
         secretary::should_extract(flags, user_text, tool_calls, recovered, authored_persona);
-    if !reason.fires() {
+    let persona_wants = allow_new_or_persona
+        && flags.persona_evolve
+        && flags.persona_active
+        && reason.fires();
+    if !skill_mode.fires() && !persona_wants {
         return;
     }
-    let cap = secretary::input_cap(reason, summarizer_is_dedicated(base, key, model));
-    let input = secretary::build_input(user_text, &render_transcript(turn), cap);
+    let all_skills = if skill_mode.fires() {
+        skill::list()
+    } else {
+        Vec::new()
+    };
+    let skill_context = if skill_mode.fires() {
+        build_skill_learning_context(&all_skills, &evidence)
+    } else {
+        String::new()
+    };
+    let transcript_slice = if skill_mode == secretary::SkillLearnMode::Repair
+        || reason == secretary::GateReason::Signal
+    {
+        recent_two_turns_slice(history)
+    } else {
+        turn
+    };
+    let gate_for_cap = if skill_mode == secretary::SkillLearnMode::Repair && !reason.fires() {
+        secretary::GateReason::Recovery
+    } else if skill_mode == secretary::SkillLearnMode::Candidate && !reason.fires() {
+        secretary::GateReason::Work
+    } else {
+        reason
+    };
+    let cap = secretary::input_cap(gate_for_cap, summarizer_is_dedicated(base, key, model));
+    let input = secretary::build_input_with_context(
+        user_text,
+        &skill_context,
+        &render_transcript(transcript_slice),
+        cap,
+    );
     let ep = summarizer_endpoint(base, key, model);
     let messages = [
         Message::system(secretary::system_prompt()),
@@ -265,40 +533,103 @@ pub(crate) async fn maybe_run_secretary(
     if output.is_empty() || !learning.owns_current_workspace() {
         return;
     }
-    // Never redirect a completed turn's experience into a persona selected during the model call.
-    if let (Some(proposal), Some(expected)) = (output.episode.as_ref(), active_persona) {
-        record_persona_episode(expected, proposal);
+    if allow_new_or_persona {
+        if let (Some(proposal), Some(expected)) = (output.episode.as_ref(), active_persona) {
+            record_persona_episode(expected, proposal);
+        }
     }
-    if let Some(proposal) = output.skill.as_ref().filter(|_| auto_skill_learn_enabled()) {
-        let all_skills = skill::list();
-        let target =
-            auto_learn_skill_target(&all_skills, &proposal.name, &proposal.when, &proposal.steps);
-        let done = match target {
-            Some((key, true)) => {
-                proposal.refine
-                    && skill::refine(key, &proposal.steps, None, Some(&proposal.when)).is_ok()
+    if let Some(proposal) = output
+        .skill
+        .as_ref()
+        .filter(|_| skill_mode.fires() && auto_skill_learn_enabled())
+    {
+        let mut target =
+            auto_learn_skill_target(&all_skills, &proposal.name, &proposal.when, &proposal.steps)
+                .map(|(k, _)| k.to_string());
+        if target.is_none() && skill_mode == secretary::SkillLearnMode::Repair {
+            let failed_loaded: Vec<&skill::LoadedSkillReport> = evidence
+                .loaded_reports
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r.outcome,
+                        skill::LoadedSkillOutcome::Struggled
+                            | skill::LoadedSkillOutcome::Failed
+                            | skill::LoadedSkillOutcome::Corrected
+                    )
+                })
+                .collect();
+            if failed_loaded.len() == 1 {
+                let rep = failed_loaded[0];
+                if all_skills.iter().any(|s| s.key() == rep.key)
+                    && (proposal.refine
+                        || proposal.retire
+                        || crate::core::text_match::match_similarity(&proposal.when, &rep.when)
+                            >= 0.20)
+                {
+                    target = Some(rep.key.clone());
+                }
             }
-            Some((key, false)) => {
-                skill::refine(key, &proposal.steps, None, Some(&proposal.when)).is_ok()
+        }
+        if proposal.retire {
+            if let Some(key) = target.as_deref() {
+                let removable = all_skills.iter().any(|sk| {
+                    sk.key() == key
+                        && (sk.origin == skill::SkillOrigin::Project || sk.auto_learned)
+                });
+                if removable && skill::delete(key).unwrap_or(false) {
+                    tui::emit_line(
+                        &style(format!(
+                            "{}retired skill '{key}' — /skills to view",
+                            icons::g(icons::learned())
+                        ))
+                        .color256(splash::ACCENT)
+                        .to_string(),
+                    );
+                }
             }
-            None => skill::save_scoped(&proposal.name, "", &proposal.when, &proposal.steps, true)
-                .is_ok(),
-        };
-        if done {
-            let label = if target.is_some() {
-                "refined"
-            } else {
-                "learned"
-            };
-            let name = target.map(|(key, _)| key).unwrap_or(&proposal.name);
-            tui::emit_line(
-                &style(format!(
-                    "{}{label} skill '{name}' — /skills to view",
-                    icons::g(icons::learned())
-                ))
-                .color256(splash::ACCENT)
-                .to_string(),
-            );
+            return;
+        }
+        if let Some(key) = target.as_deref() {
+            let new_when = (!proposal.when.trim().is_empty()).then_some(proposal.when.as_str());
+            if skill::refine(key, &proposal.steps, None, new_when).is_ok() {
+                let _ = skill::attach_memory_anchors(key, &evidence.recalled_memory_ids, false);
+                if allow_new_or_persona {
+                    skill::note_skill_cofire(key);
+                }
+                tui::emit_line(
+                    &style(format!(
+                        "{}refined skill '{key}' — /skills to view",
+                        icons::g(icons::learned())
+                    ))
+                    .color256(splash::ACCENT)
+                    .to_string(),
+                );
+            }
+            return;
+        }
+        if allow_new_or_persona {
+            let immediate = skill_mode == secretary::SkillLearnMode::Explicit;
+            if let Ok(skill::AutoLearnOutcome::Promoted(slug)) =
+                skill::stage_or_promote_auto_skill(
+                    &proposal.name,
+                    &proposal.when,
+                    &proposal.steps,
+                    &evidence.turn_id,
+                    &evidence.recalled_memory_ids,
+                    immediate,
+                )
+            {
+                skill::note_skill_cofire(&slug);
+                tui::emit_line(
+                    &style(format!(
+                        "{}learned skill '{slug}' — /skills to view",
+                        icons::g(icons::learned())
+                    ))
+                    .color256(splash::ACCENT)
+                    .to_string(),
+                );
+            }
         }
     }
 }
@@ -317,8 +648,6 @@ fn record_persona_episode(
     }
 }
 
-/// Return the install key and whether it is an exact identity match; upstream names are display
-/// metadata, so they must not choose the filesystem target of automatic refinement.
 fn auto_learn_skill_target<'a>(
     skills: &'a [skill::Skill],
     name: &str,
@@ -337,9 +666,6 @@ fn auto_learn_skill_target<'a>(
     secretary::auto_learn_skill_target(&views, &skill::sanitize_name(name), when, steps)
 }
 
-/// Did this turn RECOVER from a dead end — a tool result errored, then a LATER tool result in the
-/// same turn succeeded? That recovery is a hard-won procedure worth distilling even on a short turn.
-/// Tool errors are fed back as result strings starting with `error:` (the loop's convention).
 pub(crate) fn turn_recovered_from_dead_end(turn: &[Message]) -> bool {
     crate::core::turn_signals::recovered_from_dead_end(
         turn.iter()
@@ -348,21 +674,10 @@ pub(crate) fn turn_recovered_from_dead_end(turn: &[Message]) -> bool {
     )
 }
 
-/// The Core settings flag controls only persistent provider learning, never Skills or Persona.
 pub(crate) fn memory_auto_learn_enabled() -> bool {
     cli_config::load().memory_auto_learn.unwrap_or(true)
 }
 
-/// After a completed turn: if a persona is active, distill its accumulated episodes into durable
-/// character insights when enough formative weight has piled up.
-///
-/// This used to also RECORD the turn's episode from a regex gate. That half moved into
-/// [`maybe_run_secretary`], which already reads the finished turn — two writers meant one formative
-/// moment landed twice, once as the gate's templated body and once in the model's own words. What
-/// remains is the periodic tier: reflection is about the accumulation, not about this turn, so it
-/// needs no `history` at all.
-///
-/// Best-effort + visible — never disrupts the REPL.
 pub(crate) async fn maybe_evolve_persona(
     http: &reqwest::Client,
     base: &str,
@@ -386,7 +701,6 @@ pub(crate) async fn maybe_evolve_persona(
     }
 }
 
-/// The reflection call: synthesize recent episodes into 1-3 durable insights for this character.
 async fn run_persona_reflection(
     persona: &persona::Persona,
     slug: &str,
@@ -402,7 +716,6 @@ async fn run_persona_reflection(
     }
     let (sys, usr) =
         persona::reflect::build_reflection_prompt(&persona.name, &persona.role, &episodes);
-    // Chore-class synthesis call → billed to the summarizer role, like every other harness chore.
     let ep = summarizer_endpoint(base, key, model);
     let resp = match chore_chat(
         http,
@@ -415,7 +728,7 @@ async fn run_persona_reflection(
     .await
     {
         Ok(t) => t,
-        Err(_) => return, // best-effort; never disrupt the REPL
+        Err(_) => return,
     };
     if !learning.owns_current_workspace() || !persona_still_current(persona) {
         return;
@@ -433,8 +746,6 @@ async fn run_persona_reflection(
     for ins in &insights {
         if let Ok(id) = persona::self_mem::save_insight(slug, &ins.text, ins.importance) {
             saved += 1;
-            // Cross-kind Hebbian edge: an insight distilled while these facts were in play is
-            // associated with them. Best-effort — a graph write never affects the reflection.
             persona::self_mem::note_insight_cofire(slug, &id);
         }
     }
@@ -451,15 +762,10 @@ async fn run_persona_reflection(
     }
 }
 
-/// Render conversation messages into a compact transcript (delegates to the shared compaction core).
 pub(crate) fn render_transcript(msgs: &[Message]) -> String {
     agent::compact::render_transcript(msgs)
 }
 
-/// Summarize older turns to free context. Thin wrapper over [`agent::compact::compact_history`] that
-/// supplies the shared bounded, NON-streaming summarizer for this session's route. Returns
-/// (tokens_before, tokens_after). Same core the agent loop uses, so the REPL and `aizen serve` compact
-/// identically.
 pub(crate) async fn compact_history(
     history: &mut Vec<Message>,
     http: &reqwest::Client,
@@ -472,19 +778,15 @@ pub(crate) async fn compact_history(
         let ep = sum_ep.clone();
         async move { crate::llm::compact_summary::summarize(http, &ep, msgs).await }
     };
-    // The shared core strips recall before the model call; keep manual failures transactional too.
     let mut staged = history.clone();
     let out = agent::compact::compact_history(&mut staged, summarize, COMPACT_KEEP_TURNS).await;
     if out.is_ok() {
         *history = staged;
-        // The recorded real context size predates the cut — let the estimate carry the meter until
-        // the next model call reports usage for the compacted history.
         tui::clear_ctx_real_tokens();
     }
     out
 }
 
-/// Commit a manual compact before reporting success: other clients can only resume disk history.
 async fn compact_live_with<F, Fut>(
     history: &mut Vec<Message>,
     model: &str,
@@ -502,7 +804,6 @@ where
                 .map(|((_, meta, _), revision)| (slug, meta.unwrap_or_default(), revision))
         })
         .transpose()?;
-    // Allocate from the original first turn, not the tail that survives compaction.
     let name = saved
         .as_ref()
         .map(|(slug, _, _)| slug.clone())
@@ -520,7 +821,6 @@ where
     Ok(counts)
 }
 
-/// `/compact` — summarize, then durably replace the same saved session before returning success.
 pub(crate) async fn compact_now(
     history: &mut Vec<Message>,
     model_label: &str,
@@ -535,11 +835,6 @@ pub(crate) async fn compact_now(
     .await
 }
 
-/// `/clear` carry-over — distill the WHOLE current conversation into one dense seed note (routed
-/// through the summarizer role, like compaction) so a refresh starts a fresh thread that still
-/// REMEMBERS what the previous one was doing. Returns the distilled text; the caller rebuilds the
-/// thread and seeds it behind [`agent::compact::HANDOFF_MARKER_PREFIX`]. `Err` when there is nothing
-/// worth carrying or the model returns nothing — the caller then falls back to a plain wipe.
 pub(crate) async fn refresh_distill_now(history: &[Message]) -> Result<String> {
     let (base, key, model) = resolve_endpoint(None, None, None)?;
     let http = http_client()?;
@@ -690,7 +985,6 @@ mod learning_tests {
             .transition(ExecutionMode::Normal, None, |_| Ok(()))
             .unwrap();
         assert!(!learning.execution.permits_automation());
-        // Even after exit, no network request/secretary/store work may start for this old turn.
         let http = reqwest::Client::new();
         learning
             .run(

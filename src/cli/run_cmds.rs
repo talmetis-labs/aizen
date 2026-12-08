@@ -1,8 +1,3 @@
-//! The one-shot, non-interactive subcommands: `prompt-size`, `crawl`, `reach`, `models`, `chat`,
-//! `agent`, `workflow`.
-//!
-//! Each resolves an endpoint, does one job and exits — no REPL, no session file unless asked. They
-//! share the turn helpers with the interactive surfaces so behaviour cannot drift between them.
 
 use crate::agent::prompt_lanes::active_system_prompt_bundle;
 use crate::agent::{self, AgentConfig, StopReason};
@@ -20,9 +15,6 @@ use anyhow::{Context, Result};
 use console::style;
 use types::Message;
 
-/// `aizen prompt-size` — byte breakdown of the per-turn fixed overhead (system prompt + tool
-/// schemas). Offline: builds the same lanes and the same registry a real turn would, then measures
-/// them. No request is made, so it costs nothing and works without a configured key.
 pub(crate) fn run_prompt_size(
     model: Option<String>,
     show_tools: bool,
@@ -33,10 +25,6 @@ pub(crate) fn run_prompt_size(
         .or_else(|| cli_config::load().model)
         .unwrap_or_else(|| "gpt-4o".to_string());
 
-    // Same lanes a turn would send: static base + <environment> (stable) and the memory/persona/
-    // tool-routing blocks (dynamic). LSP is armed first so the registry advertises the symbolic-edit
-    // tools; the registry is built BEFORE the lanes because it publishes the tool surface the routing
-    // map is generated from — measuring the lanes first would under-report the real per-turn cost.
     arm_lsp_session();
     let registry = agent::builtin::default_registry_with_task(
         reqwest::Client::new(),
@@ -56,10 +44,7 @@ pub(crate) fn run_prompt_size(
     let prompt = stable + dynamic;
     let tools_bytes = tools_json.len();
     let total = prompt + tools_bytes;
-    // Rough: 4 bytes/token. The real count is tokenizer-specific — this is a budget, not a bill.
     let tok = |b: usize| b / 4;
-    // The LEAN surface: what a coding turn advertises when built-in deferral is on (the default for agent
-    // endpoints) — the rare tools move behind `tool_search`.
     let deferred = agent::builtin::deferred_builtins(None);
     let lean_tools_bytes: usize = defs
         .iter()
@@ -82,10 +67,6 @@ pub(crate) fn run_prompt_size(
         .collect();
     per_tool.sort_by_key(|b| std::cmp::Reverse(b.0));
 
-    // `--live`: the lanes as a prompt cache sees them. A second build of the same lanes must be
-    // byte-identical (else something in the build is nondeterministic), and neither lane may carry
-    // content that reads differently next turn — that is the prefix bust the HUD's `⛁ N% cached`
-    // chip later reports as a drop to the tool-schema floor.
     let audit = live.then(|| {
         let again = active_system_prompt_bundle(&model);
         let stable_rows = system_block_chars(&bundle.stable);
@@ -186,8 +167,6 @@ pub(crate) fn run_prompt_size(
                 if *chars == 0 {
                     continue;
                 }
-                // The dynamic lane's untagged remainder is the generated tool-routing map (plus
-                // the deferred-tools note); the stable lane's is the base prompt itself.
                 let label = match (lane, *label) {
                     ("dynamic", "base instructions") => "tool routing map",
                     _ => label,
@@ -275,7 +254,6 @@ pub(crate) async fn run_crawl(args: CrawlArgs) -> Result<()> {
     Ok(())
 }
 
-/// `aizen reach doctor [--json]` / `aizen reach status` — the web-access health check.
 pub(crate) async fn run_reach(cmd: ReachCmd) -> Result<()> {
     match cmd {
         ReachCmd::Status => {
@@ -299,8 +277,6 @@ pub(crate) async fn run_reach(cmd: ReachCmd) -> Result<()> {
     Ok(())
 }
 
-/// Run the agent loop once (non-streaming, quiet) and return its final text — used by `aizen serve`
-/// to answer a Telegram message.
 pub(crate) async fn run_agent_capture(
     http: &reqwest::Client,
     base_url: &str,
@@ -367,9 +343,6 @@ async fn run_agent_capture_scoped(
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| ".".to_string());
     let date = chrono::Local::now().format("%Y-%m-%d").to_string();
-    // Registry BEFORE prompt: building it publishes this session's live tool surface, which is what
-    // the prompt's tool-routing map is generated from. Assembling the prompt first would emit a
-    // routing map for whatever surface a previous run left published — or none at all on the first.
     let registry = agent::builtin::default_registry_with_task(
         http.clone(),
         base_url.to_string(),
@@ -377,10 +350,18 @@ async fn run_agent_capture_scoped(
         model.to_string(),
         approval_mode,
         context_window,
-        None, // cwd IS the project on the CLI path
+        None,
     )?;
     let system = crate::plugin::associations::with_affinity(&snapshot, || {
-        agent::build_top_level_system_prompt(&cwd, std::env::consts::OS, &date, model, Some(frozen))
+        crate::skills::with_prompt_query(task, || {
+            agent::build_top_level_system_prompt(
+                &cwd,
+                std::env::consts::OS,
+                &date,
+                model,
+                Some(frozen),
+            )
+        })
     });
     let cfg = AgentConfig {
         approval_mode,
@@ -440,6 +421,9 @@ async fn run_agent_capture_scoped(
     if let Ok(outcome) = &mut result {
         outcome.reconcile_task_completion(&cfg.exec_ctx, &cfg.cancel);
     }
+    if let Ok(outcome) = &result {
+        local_learning.settle_turn_skills(&cfg.exec_ctx, &outcome.stop, &history, &snapshot);
+    }
     agent::todo::current_context().finish_turn(
         result
             .as_ref()
@@ -466,9 +450,6 @@ async fn run_agent_capture_scoped(
         local_learning.run_completed(&outcome.stop, &history, http, &learning_endpoint),
     );
     provider_result?;
-    // A `clarify` yield in a captured (non-REPL) run — e.g. `aizen serve` — has no input box to loop
-    // back to, so surface the question as the reply itself. Over Telegram the owner just answers
-    // with their next message; for a plain capture caller it reads as the agent's question.
     if let StopReason::AwaitingInput(ask) = &outcome.stop {
         return Ok(format!("❓ {}", ask.display()));
     }
@@ -482,7 +463,6 @@ async fn run_agent_capture_scoped(
 
 pub(crate) async fn run_models(args: ModelsArgs) -> Result<()> {
     let (base_url, api_key) = resolve_base_key(args.base_url, args.api_key)?;
-    // Codex has no stable OpenAI-style /models; print the curated experimental catalog.
     if crate::llm::oauth_codex::is_codex_base_url(&base_url) {
         let current = cli_config::load().model;
         println!("ChatGPT Codex models (experimental catalog):");
@@ -560,8 +540,6 @@ pub(crate) async fn run_chat(args: ChatArgs) -> Result<()> {
 
 const MAX_TASK_FILE_BYTES: usize = 512 * 1024;
 
-/// Resolve once, before startup migrations/configuration or any stdin reader. The main dispatch
-/// calls this early; the command runner also checks it for direct callers. Never echoes task data.
 pub(crate) fn prepare_agent_task(args: &mut AgentArgs) -> Result<()> {
     anyhow::ensure!(
         args.task.is_some() != args.task_file.is_some(),
@@ -581,8 +559,6 @@ pub(crate) fn prepare_agent_task(args: &mut AgentArgs) -> Result<()> {
 
 fn read_agent_task_file(path: &std::path::Path) -> Result<String> {
     use std::io::Read;
-    // Check before open (directories/devices/FIFOs) and on the opened handle (replacement race).
-    // O_NONBLOCK prevents a regular-file-to-FIFO swap from hanging the Unix open.
     let metadata = std::fs::symlink_metadata(path).context("cannot inspect --task-file")?;
     anyhow::ensure!(metadata.is_file(), "--task-file must be a regular file");
     let mut options = std::fs::OpenOptions::new();
@@ -639,8 +615,6 @@ fn read_agent_resume_state(
     session_store::read_session_for_edit_with_state(slug)
 }
 
-/// Trusted CLI ingress only. No prompt rebuilding, provider access or auxiliary setup may precede
-/// this read/transition. The normal loader later restores the transcript under the committed policy.
 fn prepare_agent_control(
     args: &mut AgentArgs,
 ) -> Result<Option<crate::core::session_control::PlanTarget>> {
@@ -671,7 +645,6 @@ fn prepare_agent_control(
     let current = control.snapshot();
     let mut selected_existing = None;
     let (mode, target) = if let Some(path) = &args.plan {
-        // cwd is the CLI registry's root. Do not spawn Git merely to select a plan destination.
         let root = std::env::current_dir().context("reading plan workspace")?;
         let selected = crate::agent::plan_control::select_target(
             &root,
@@ -734,8 +707,6 @@ fn prepare_agent_control(
         published = Some(prepared.save(next)?);
         Ok(())
     })?;
-    // No new turn has been recorded yet. Pin its eventual transcript to the very envelope that
-    // carries the transition, not a second session or an ambient legacy pointer.
     args.resume = Some(slug.clone());
     args.save_session = true;
     let path = published.context("planning transition did not publish a session")?;
@@ -792,7 +763,6 @@ async fn run_agent_cmd_scoped(mut args: AgentArgs) -> Result<()> {
             args.desktop_computer_isolated,
         )?;
     }
-    // Validate before loading configuration, arming stdin, or making any provider request.
     if args.host_preview_diagnostics && args.output_format != "stream-json" {
         anyhow::bail!("--host-preview-diagnostics requires --output-format stream-json");
     }
@@ -808,8 +778,6 @@ async fn run_agent_cmd_scoped(mut args: AgentArgs) -> Result<()> {
             if args.host_preview_diagnostics {
                 crate::ui::events::enable_host_preview_diagnostics();
             }
-            // Pipes present independent requests concurrently; consoles queue presentation.
-            // Stream-json has one stdin owner in either case; the human REPL stays separate.
             crate::ui::events::note_stdin_piped(!std::io::IsTerminal::is_terminal(
                 &std::io::stdin(),
             ));
@@ -818,17 +786,12 @@ async fn run_agent_cmd_scoped(mut args: AgentArgs) -> Result<()> {
         _ => {}
     }
     let result = run_agent_inner(args).await;
-    // Whatever the turn never drained is a steer the user meant for it: surface the text as
-    // `steer_dropped` records so the driving app can resume-chain it into the next run, and log
-    // the same in text mode rather than dropping it silently.
     if crate::ui::events::streaming() && crate::core::steer::is_armed() {
         for s in crate::core::steer::disarm() {
             crate::ui::events::steer_leftover(&s);
         }
     }
     if let Err(e) = &result {
-        // Incomplete already emitted its authoritative result record. Returning an error gives the
-        // process a nonzero exit without replacing it with a second, generic error result.
         if !e.is::<IncompleteRun>() {
             crate::ui::events::preview_owner_exiting();
             crate::ui::events::error(&format!("{e:#}"));
@@ -848,7 +811,6 @@ impl std::fmt::Display for IncompleteRun {
 
 impl std::error::Error for IncompleteRun {}
 
-/// Preserve legacy exit-code behavior for all existing stops; only new Incomplete is nonzero.
 fn completion_exit(stop: &StopReason) -> Result<()> {
     if matches!(stop, StopReason::Incomplete) {
         Err(IncompleteRun.into())
@@ -857,8 +819,6 @@ fn completion_exit(stop: &StopReason) -> Result<()> {
     }
 }
 
-/// A status line of the one-shot's trace: stderr in text mode (stdout is the answer), a `trace`
-/// event on the JSON stream (stdout is the stream).
 fn status(line: &str) {
     if crate::ui::events::on() {
         crate::ui::events::trace(line);
@@ -867,7 +827,6 @@ fn status(line: &str) {
     }
 }
 
-/// The provider-reported tokens of one run: the cost meter's rows since `cursor`, summed.
 fn usage_since(cursor: (u64, u64)) -> serde_json::Value {
     let rows = client::cost_meter().rows_since(cursor.0, cursor.1);
     let sum = |f: fn(&types::UsageRow) -> u64| rows.iter().map(f).sum::<u64>();
@@ -880,6 +839,268 @@ fn usage_since(cursor: (u64, u64)) -> serde_json::Value {
     })
 }
 
+fn surface_wire_effort(
+    explicit_arg: Option<&str>,
+    surface_only: bool,
+    resolved: Option<String>,
+) -> Option<String> {
+    if surface_only && matches!(explicit_arg, None | Some("auto")) {
+        return Some("none".to_string());
+    }
+    resolved
+}
+
+fn fold_hint_token(token: &str) -> String {
+    use icu_normalizer::DecomposingNormalizer;
+    DecomposingNormalizer::new_nfkd()
+        .normalize(token)
+        .chars()
+        .filter(|c| !matches!(c, '\u{0300}'..='\u{036f}'))
+        .map(|c| match c {
+            'đ' | 'Đ' => 'd',
+            _ => c,
+        })
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn clean_hint_token(raw: &str) -> &str {
+    let s = raw.trim_matches(|c: char| {
+        matches!(
+            c,
+            '(' | ')' | '[' | ']' | '"' | '\'' | ',' | ';' | ':' | '!' | '?'
+        )
+    });
+    s.strip_suffix('.').unwrap_or(s)
+}
+
+fn is_known_surface_app(folded: &str) -> bool {
+    matches!(
+        folded,
+        "zalo"
+            | "chrome"
+            | "edge"
+            | "msedge"
+            | "notepad"
+            | "discord"
+            | "telegram"
+            | "slack"
+            | "calculator"
+            | "calc"
+            | "blender"
+            | "explorer"
+            | "firefox"
+            | "brave"
+            | "word"
+            | "excel"
+            | "paint"
+            | "mspaint"
+            | "teams"
+            | "zoom"
+            | "postman"
+            | "obsidian"
+            | "notion"
+            | "spotify"
+            | "vlc"
+            | "steam"
+    )
+}
+
+fn is_surface_hint_stopword(folded: &str) -> bool {
+    matches!(
+        folded,
+        "the"
+            | "a"
+            | "an"
+            | "this"
+            | "that"
+            | "my"
+            | "your"
+            | "our"
+            | "its"
+            | "it"
+            | "me"
+            | "please"
+            | "new"
+            | "tab"
+            | "window"
+            | "file"
+            | "folder"
+            | "page"
+            | "screen"
+            | "desktop"
+            | "app"
+            | "browser"
+            | "link"
+            | "url"
+            | "uri"
+            | "http"
+            | "https"
+            | "api"
+            | "cli"
+            | "gui"
+            | "ui"
+            | "ux"
+            | "pdf"
+            | "json"
+            | "yaml"
+            | "xml"
+            | "csv"
+            | "html"
+            | "css"
+            | "sql"
+            | "pr"
+            | "mr"
+            | "id"
+            | "os"
+            | "pc"
+            | "vm"
+            | "and"
+            | "or"
+            | "for"
+            | "to"
+            | "in"
+            | "on"
+            | "at"
+            | "with"
+            | "from"
+            | "into"
+            | "then"
+            | "now"
+            | "here"
+            | "there"
+            | "toi"
+            | "ban"
+            | "minh"
+            | "em"
+            | "anh"
+            | "chi"
+            | "cho"
+            | "giup"
+            | "gium"
+            | "dum"
+            | "voi"
+            | "va"
+            | "hoac"
+            | "de"
+            | "nhe"
+            | "nha"
+            | "di"
+            | "ngay"
+            | "nhanh"
+            | "ho"
+            | "cua"
+            | "nay"
+            | "do"
+            | "ung"
+            | "dung"
+            | "phan"
+            | "mem"
+    )
+}
+
+fn is_valid_surface_candidate(raw: &str, folded: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 40
+        && !raw.contains("://")
+        && !raw.contains('/')
+        && !raw.contains('\\')
+        && !raw.contains('@')
+        && !raw.contains('.')
+        && folded.chars().any(|c| c.is_ascii_alphanumeric())
+        && !is_surface_hint_stopword(folded)
+}
+
+fn extract_surface_target_hint(task: &str) -> Option<String> {
+    let tokens: Vec<&str> = task.split_whitespace().collect();
+    for (idx, raw_verb) in tokens.iter().enumerate() {
+        let clean_verb = clean_hint_token(raw_verb);
+        if !matches!(
+            fold_hint_token(clean_verb).as_str(),
+            "mo" | "vao" | "open" | "launch"
+        ) {
+            continue;
+        }
+        let mut pos = idx + 1;
+        if pos < tokens.len() {
+            let f1 = fold_hint_token(clean_hint_token(tokens[pos]));
+            if matches!(f1.as_str(), "the" | "app") {
+                pos += 1;
+            } else if pos + 1 < tokens.len() {
+                let f2 = fold_hint_token(clean_hint_token(tokens[pos + 1]));
+                if matches!((f1.as_str(), f2.as_str()), ("ung", "dung") | ("phan", "mem")) {
+                    pos += 2;
+                }
+            }
+        }
+        if pos >= tokens.len() {
+            continue;
+        }
+        let w1 = clean_hint_token(tokens[pos]);
+        let f1 = fold_hint_token(w1);
+        if !is_valid_surface_candidate(w1, &f1) {
+            continue;
+        }
+        let w1_cap = w1.chars().next().is_some_and(char::is_uppercase);
+        if !is_known_surface_app(&f1) && !w1_cap {
+            continue;
+        }
+        if pos + 1 < tokens.len() {
+            let w2 = clean_hint_token(tokens[pos + 1]);
+            let f2 = fold_hint_token(w2);
+            let w2_cap = w2.chars().next().is_some_and(char::is_uppercase);
+            if is_valid_surface_candidate(w2, &f2) && (w2_cap || (w1_cap && is_known_surface_app(&f2))) {
+                return Some(format!("{w1} {w2}"));
+            }
+        }
+        return Some(w1.to_string());
+    }
+    None
+}
+
+fn is_turn_zero_observe_assistant(message: &Message) -> bool {
+    message.role == "assistant"
+        && message.content.is_none()
+        && matches!(
+            message.tool_calls.as_slice(),
+            [call]
+                if call.id == agent::computer::TURN_ZERO_OBSERVE_ID
+                    && call.function.name == "computer_observe"
+        )
+}
+
+fn is_turn_zero_observe_tool(message: &Message) -> bool {
+    message.role == "tool"
+        && message.tool_call_id.as_deref() == Some(agent::computer::TURN_ZERO_OBSERVE_ID)
+}
+
+fn is_surface_turn_zero_slice(messages: &[Message]) -> bool {
+    let Some(index) = messages
+        .iter()
+        .rposition(|message| message.user_turn_id.is_some())
+    else {
+        return false;
+    };
+    let tail = &messages[index + 1..];
+    let mut i = 0usize;
+    let mut saw_turn_zero_pair = false;
+    while i < tail.len() {
+        if tail[i].role == "system" {
+            i += 1;
+        } else if !saw_turn_zero_pair
+            && i + 1 < tail.len()
+            && is_turn_zero_observe_assistant(&tail[i])
+            && is_turn_zero_observe_tool(&tail[i + 1])
+        {
+            saw_turn_zero_pair = true;
+            i += 2;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
 async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
     let _thread_lock = crate::assistants::bind_run(&mut args)?;
     let selected_plan = prepare_agent_control(&mut args)?;
@@ -888,10 +1109,6 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
         agent::goal::clear();
         agent::goal::arm(true);
     }
-    // Read before the endpoint is resolved, so a mistyped path costs a failed open rather than a
-    // billed request. Loud rather than skipped: this is the scripting and CI entry point, and an
-    // attachment that quietly vanished would produce a confident answer about an image the model
-    // never saw — the one failure mode a vision flag must not have.
     let requested_images = args.image.len();
     anyhow::ensure!(
         args.image_modes.is_empty() || args.image_modes.len() == requested_images,
@@ -916,18 +1133,18 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
             })
             .unwrap_or(usize::MAX)
     }))?;
+    let no_input_images = images.is_empty();
+    let explicit_model_or_base = args.model.is_some() || args.base_url.is_some();
     let (base_url, api_key, model) = resolve_endpoint(args.base_url, args.api_key, args.model)?;
     let http = http_client()?;
 
-    // Resolve effort once; headless uses the same routed-turn contract as both REPLs.
-    // An omitted flag inherits the configured wire tier, without arming a process-global override.
     let harness_effort = match args.effort.as_deref() {
-        Some("auto") => crate::ui::effort_ui::resolve_turn_effort(task.trim()),
+        Some("auto") => crate::ui::effort_ui::resolve_turn_effort_auto(task.trim()),
         Some(other) => Some(other.to_string()),
         None if cli_config::ultimate_enabled() => Some("max".to_string()),
         None => cli_config::load().reasoning_effort,
     };
-    let endpoint = cli_config::ResolvedEndpoint {
+    let mut endpoint = cli_config::ResolvedEndpoint {
         base_url,
         api_key,
         model,
@@ -938,7 +1155,6 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
     );
     let design = crate::repl::turn::new_session_design(owner);
     design.set_mode(args.design);
-    // Load the session before planning so the same scoped design state is used throughout this turn.
     let mut history = Vec::new();
     let room_turn = if let Some(binding) = crate::assistants::active() {
         binding.start_room_turn(task.trim(), &mut history)?
@@ -949,8 +1165,6 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
         let (n, saved_design, saved_task, _saved_control) =
             session_store::load_session_with_state(&mut history, slug, &endpoint.model)?;
         crate::agent::prompt_lanes::reset_per_session_state();
-        // A terminal task already exists in the saved transcript. Replaying its evidence
-        // into a fresh ordinary turn would publish the old card and dirty it during restore.
         saved_task.validate()?;
         if saved_task.active
             || agent::todo::current_context()
@@ -961,8 +1175,6 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
             agent::todo::restore(saved_task)?;
         }
         if let Some(state) = saved_design {
-            // A bound topic supplies the durable Memory identity. Old/copied design metadata
-            // may still be used for ordinary session switching, but cannot redirect a bot turn.
             if crate::assistants::active().is_none_or(|binding| binding.owner() == state.owner_id) {
                 design.restore_session(state)?;
             }
@@ -986,8 +1198,6 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
         harness_effort.clone(),
         design.clone(),
     );
-    // Freeze a NEW context only after restore/transition. Keep its lease through settlement so
-    // startup and the registry cannot race another ingress transition or widen an older context.
     let startup = resolved.execution_context().admit_policy()?;
     let automation = startup.permits_automation();
     if automation {
@@ -997,6 +1207,46 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
         automation || !args.reference_images,
         "--reference-images preprocessing is unavailable in plan-only mode; use ordinary --image inspection"
     );
+    anyhow::ensure!(
+        automation || args.desktop_computer.is_none(),
+        "--desktop-computer is unavailable in plan-only mode; exit Plan mode first"
+    );
+    let routing_task = agent::chat_input::routing_text(&task);
+    let request_shape = crate::core::turn_shape::classify(&routing_task);
+    crate::core::turn_shape::note_turn(request_shape);
+    let task_pending = || {
+        agent::todo::has_incomplete()
+            || resolved
+                .execution_context()
+                .task()
+                .is_some_and(|task| task.needs_check())
+    };
+    let surface_edits_code = agent::chat_input::edits_selected_surface_task(&routing_task);
+    let surface_only = automation
+        && args.desktop_computer.is_some()
+        && !surface_edits_code
+        && !args.goal
+        && !task_pending();
+    let direct_computer = surface_only && args.desktop_computer_direct && no_input_images;
+    let surface_workflow = surface_only && !direct_computer;
+    let light_turn = automation
+        && !args.goal
+        && args.desktop_computer.is_none()
+        && no_input_images
+        && crate::assistants::active().is_none()
+        && agent::chat_input::settled_history(&history)
+        && !task_pending();
+    if surface_only && !explicit_model_or_base && cli_config::role_configured("computer_use") {
+        let role_ep = cli_config::resolve_role("computer_use", &endpoint);
+        endpoint = cli_config::endpoint_for_model(&role_ep.model, &role_ep);
+        resolved = crate::repl::turn::ResolvedTurn::from_frozen(
+            endpoint.clone(),
+            harness_effort.clone(),
+            harness_effort.clone(),
+            design.clone(),
+            cli_config::config_with_session_vision(cli_config::load()),
+        );
+    }
     let image_preferences = if args.image_modes.is_empty() {
         vec![
             cli_config::load()
@@ -1020,8 +1270,6 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
             &resolved.endpoint.model,
         ) == crate::llm::media::VisionPolicy::Supported
     {
-        // Ordinary image inspection needs a reread handle, not a mandatory exact comparison.
-        // Vision defaults on; the resolved snapshot still honors an explicit disable.
         crate::repl::turn::prepare_current_references_with_preferences(
             &mut resolved,
             &images,
@@ -1030,20 +1278,11 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
     }
     resolved.freeze_vision_config();
     crate::repl::turn::validate_current_reference_route(&resolved)?;
-    let routing_task = agent::chat_input::routing_text(&task);
-    let request_shape = crate::core::turn_shape::classify(&routing_task);
-    crate::core::turn_shape::note_turn(request_shape);
-    let light_turn = automation
-        && !args.goal
-        && args.desktop_computer.is_none()
-        && images.is_empty()
-        && crate::assistants::active().is_none()
-        && agent::chat_input::settled_history(&history)
-        && !agent::todo::has_incomplete()
-        && !resolved
-            .execution_context()
-            .task()
-            .is_some_and(|task| task.needs_check());
+    resolved.wire_effort = surface_wire_effort(
+        args.effort.as_deref(),
+        surface_only,
+        resolved.wire_effort.take(),
+    );
     let settings = cli_config::load();
     let direct_reply = light_turn
         && settings.prompt_tier.is_none()
@@ -1055,19 +1294,43 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
     } else {
         None
     };
-    let skip_context_lookup = direct_reply || (focused_tools.is_some() && history.len() < 8);
-    let cli_approval = if args.yes {
+    let cli_approval = if args.yes || args.goal {
         ApprovalMode::Yolo
     } else {
         ApprovalMode::Ask
     };
     let cancel = crate::core::cancel::TurnCancel::new();
-    let usage_cursor = client::cost_meter().cursor();
     if crate::ui::events::streaming() {
         crate::core::steer::arm();
         crate::ui::events::start_stdin_reader();
     }
-    if automation && !direct_reply {
+    let should_prepare_intent = automation
+        && !direct_computer
+        && args.save_session
+        && (surface_workflow || no_input_images)
+        && !direct_reply
+        && !crate::assistants::active().is_some_and(|thread| thread.in_room());
+    let mut intent_audit = if should_prepare_intent && !(surface_only && no_input_images) {
+        agent::intent_profile::IntentAudit::prepare(
+            &std::env::current_dir()?,
+            None,
+            &routing_task,
+            resolved.execution_context(),
+            cancel.clone(),
+        )
+        .await?
+    } else {
+        None
+    };
+    let fast_intent = intent_audit
+        .as_ref()
+        .is_some_and(|audit| audit.skips_heavy_warmup());
+    let skip_context_lookup = surface_only
+        || direct_reply
+        || fast_intent
+        || (focused_tools.is_some() && history.len() < 8);
+    let usage_cursor = client::cost_meter().cursor();
+    if automation && !direct_reply && !surface_only && !fast_intent {
         crate::repl::turn::architect_phase(
             &http,
             &mut resolved,
@@ -1098,14 +1361,14 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| ".".to_string());
     let date = chrono::Local::now().format("%Y-%m-%d").to_string();
-    // The cursor was captured before architect planning so its paid calls belong to this run.
 
-    // Registry includes the `task` sub-agent tool in normal mode only. Planning construction
-    // consults the restored owner before any MCP discovery or delegated integration startup.
-    if automation && !direct_reply {
+    if automation
+        && !direct_reply
+        && !surface_only
+        && !intent_audit.as_ref().is_some_and(|audit| audit.skips_lsp())
+    {
         arm_lsp_session();
     }
-    // Built BEFORE the prompt: it publishes the live tool surface the routing map is generated from.
     let mut registry = agent::builtin::registry_with_task(
         http.clone(),
         base_url.clone(),
@@ -1113,14 +1376,12 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
         model.clone(),
         cli_approval,
         context_window,
-        None, // cwd IS the project on the CLI path
-        !direct_reply,
+        None,
+        !direct_reply && !surface_only,
     )?;
     if let Some(keep) = focused_tools.filter(|_| !args.goal) {
         agent::builtin::focus_turn(&mut registry, keep);
-    } else if args.desktop_computer.is_some()
-        && agent::chat_input::edits_selected_surface_task(&routing_task)
-    {
+    } else if args.desktop_computer.is_some() && surface_edits_code {
         agent::builtin::advertise_workspace_tools_for_surface(&mut registry);
     } else if !args.goal
         && light_turn
@@ -1154,13 +1415,9 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
         compact_at_pct: crate::compact_threshold_pct(),
         enable_lsp: automation && crate::agent::lsp::LSP.is_enabled(),
         nudge_role: agent::NudgeRole::for_base_url(&base_url),
-        // A machine-driven run (the desktop plugin, a script) can only correct course via a
-        // `steer` line on stdin, so under stream-json this loop drains the same mailbox the TUI
-        // feeds from its keyboard thread. Text mode keeps the flag off: no steer can arrive.
         enable_steering: crate::ui::events::streaming(),
         ..Default::default()
     };
-    // The stream-json control reader was armed before architect planning so child approvals work.
     resolved.configure(&mut cfg, args.max_iters.is_none());
     let architect_plan = resolved.architect_plan.as_ref();
     crate::core::memory_context::strip_history(&mut history);
@@ -1178,8 +1435,40 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
             .map(std::sync::Arc::new);
     }
 
-    // The model call, injected into the loop. http_ref/base/key/model are all Copy
-    // (&Client / &str), so the closure stays `Fn` across the loop's repeated calls.
+    let mut pre_obs = None;
+    if surface_only && no_input_images {
+        let target_hint = extract_surface_target_hint(&routing_task);
+        let pre_cfg = cfg.clone();
+        let intent_root = std::env::current_dir()?;
+        let intent_exec = resolved.execution_context();
+        let intent_cancel = cfg.cancel.clone();
+        let intent_task = routing_task.as_ref();
+        let intent_future = async {
+            if should_prepare_intent {
+                agent::intent_profile::IntentAudit::prepare(
+                    &intent_root,
+                    None,
+                    intent_task,
+                    intent_exec,
+                    intent_cancel,
+                )
+                .await
+            } else {
+                Ok(None)
+            }
+        };
+        let pre_observe_future = tokio::task::spawn_blocking(move || {
+            crate::core::cancel::with_current(pre_cfg.cancel.clone(), || {
+                crate::core::exec_ctx::with_current(pre_cfg.exec_ctx.clone(), || {
+                    agent::computer::pre_observe_turn_zero(&pre_cfg, target_hint.as_deref())
+                })
+            })
+        });
+        let (intent_res, pre_res) = tokio::join!(intent_future, pre_observe_future);
+        intent_audit = intent_res?;
+        pre_obs = pre_res.ok().flatten();
+    }
+
     let http_ref = &http;
     let base = base_url.as_str();
     let key = api_key.as_str();
@@ -1187,7 +1476,11 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
     let registry_ref = &registry;
     let cfg_ref = &cfg;
     let eager_on = eager_enabled();
-    let wire_effort = crate::repl::turn::explicit_wire_effort(&cfg);
+    let wire_effort = surface_wire_effort(
+        args.effort.as_deref(),
+        surface_only,
+        crate::repl::turn::explicit_wire_effort(&cfg),
+    );
     let image_config = cfg.image_config.clone().unwrap_or_else(|| {
         std::sync::Arc::new(cli_config::config_with_session_vision(cli_config::load()))
     });
@@ -1195,12 +1488,24 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
         crate::plugin::events::TurnModel::new(ep, wire_effort.clone(), &image_config);
     let streamed_text = std::sync::Mutex::new(None::<String>);
     let streamed_text_ref = &streamed_text;
-    let chat = move |mut msgs: Vec<Message>, defs: Vec<ToolDef>| {
+    let intent_projection = intent_audit.as_ref();
+    let narrow_surface_turn_zero = direct_computer
+        || (surface_workflow
+            && intent_audit
+                .as_ref()
+                .is_some_and(|audit| audit.prefers_surface_only_turn_zero()));
+    let chat = move |mut msgs: Vec<Message>, mut defs: Vec<ToolDef>| {
         if let Some(view) = &cfg_ref.assistant_context {
             view.apply(&mut msgs);
         }
         if let Some(design) = cfg_ref.exec_ctx.design() {
             crate::agent::design::prompt::seat_prompt(&mut msgs, &design);
+        }
+        if let Some(audit) = intent_projection {
+            audit.apply(&mut msgs);
+        }
+        if narrow_surface_turn_zero && is_surface_turn_zero_slice(&msgs) {
+            defs.retain(|tool| matches!(tool.function.name.as_str(), "computer_observe" | "computer_act"));
         }
         let image_config = image_config.clone();
         let wire_effort = wire_effort.clone();
@@ -1242,14 +1547,9 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
         }
     };
 
-    // The transcript is built here rather than inside `run_agent` so this path can still hold it
-    // afterwards: the loop appends every turn — the final answer included — to the vector it is
-    // handed, and `run_agent` is exactly these two opening messages plus that call.
-    // One user turn either way. With attachments it serializes as a parts array (text first, then
-    // one image_url part each) instead of a plain string, which is the only difference on the wire.
     let snapshot_key = cfg.exec_ctx.conversation().to_string();
     let user_turn_id = crate::core::types::UserTurnId::new()?;
-    let snapshot = if automation {
+    let snapshot = if automation && !surface_only {
         match crate::plugin::snapshots::prepare(
             &snapshot_key,
             &cfg.effective_root(),
@@ -1270,18 +1570,27 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
             }
         }
     } else {
+        if automation {
+            crate::plugin::runtime::check_effects()?;
+        }
         Default::default()
     };
-    let bundle = crate::plugin::associations::with_affinity(&snapshot, || {
-        agent::build_top_level_system_prompt_bundle(
-            &cwd,
-            std::env::consts::OS,
-            &date,
-            &model,
-            Some(&snapshot.standing),
-        )
-    });
-    let mut bundle = bundle;
+    let mut bundle = if surface_only {
+        let _persona_gate = crate::persona::suppress_for_turn(true);
+        agent::build_surface_system_prompt_bundle(&cwd, std::env::consts::OS, &date, &model)
+    } else {
+        crate::plugin::associations::with_affinity(&snapshot, || {
+            crate::skills::with_prompt_query(&routing_task, || {
+                agent::build_top_level_system_prompt_bundle(
+                    &cwd,
+                    std::env::consts::OS,
+                    &date,
+                    &model,
+                    Some(&snapshot.standing),
+                )
+            })
+        })
+    };
     if args.host_browser_preview {
         if let Some(port) = std::env::var("AIZEN_DESKTOP_PUBLISHED_PORT")
             .ok()
@@ -1307,7 +1616,7 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
     } else {
         format!("{}\n\n{}", snapshot.recall, message_task)
     };
-    let mut asked = if images.is_empty() {
+    let mut asked = if no_input_images {
         Message::user(&sent)
     } else {
         status(
@@ -1319,22 +1628,33 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
     };
     asked.image_preferences = image_preferences;
     asked.user_turn_id = Some(user_turn_id);
-    // `--resume SLUG` continues a saved conversation instead of starting one: the stored
-    // transcript is the history (its prompt lanes rebuilt for THIS project/model by
-    // `load_session`, the same contract as /resume), the new task is the next user turn, and the
-    // pinned slug makes --save-session write back into the same file — a front-end can chain
-    // runs into one continuous conversation. `load_session` is headless-safe: its cross-project
-    // warning is an `emit_line`, which is an emit-line record when the JSON stream is on and a
-    // terminal line otherwise.
     snapshot.seal_message(&mut asked);
     history.push(asked);
     resolved.seat_reference_markers(&mut history);
     if let Some(plan) = architect_plan {
         crate::agent::architect::attach_plan(&mut history, &plan.text, plan.path.as_deref());
     }
-    // A one-shot run is the canonical single-turn shape (one prompt, many tool steps): give it the
-    // same mid-loop compaction the REPL has, so a 60-step task summarizes its older steps instead
-    // of relying on tool-result clearing alone.
+    if let Some(obs) = pre_obs {
+        history.push(Message::assistant_tool_calls(vec![
+            crate::core::types::ToolCall {
+                id: agent::computer::TURN_ZERO_OBSERVE_ID.into(),
+                kind: "function".into(),
+                function: crate::core::types::FunctionCall {
+                    name: "computer_observe".into(),
+                    arguments: "{}".into(),
+                },
+            },
+        ]));
+        history.push(Message::tool_observation(
+            agent::computer::TURN_ZERO_OBSERVE_ID,
+            format!(
+                "Initial surface view (already observed live; act directly on these fresh references without calling computer_observe again):\n{}",
+                obs.text
+            ),
+            obs.images,
+        ));
+        cfg.exec_ctx.visual().sync(&mut history);
+    }
     let summarize = move |msgs: Vec<Message>| {
         let ep = sum_ep.clone();
         async move { crate::llm::compact_summary::summarize(http_ref, &ep, msgs).await }
@@ -1351,7 +1671,6 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
     )
     .await;
     if let Ok(outcome) = &mut result {
-        // Hooks may mutate the tree; their output cannot certify completion.
         if cfg.exec_ctx.permits_automation() {
             let hook_ctx = crate::agent::hooks::Context::from_cfg(&cfg);
             crate::agent::hooks::run_blocking(|| {
@@ -1373,10 +1692,13 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
     );
     crate::ui::events::preview_owner_exiting();
     agent::process::close_oneshot_processes(&cfg.exec_ctx.resource_scope(), &cfg.cancel).await;
+    if !surface_only {
+        if let Ok(outcome) = &result {
+            local_learning.settle_turn_skills(&cfg.exec_ctx, &outcome.stop, &history, &snapshot);
+        }
+    }
     let association_result = finish_associations(&snapshot, &result, &cfg.exec_ctx).await;
     crate::plugin::snapshots::reset(&snapshot_key);
-    // Saved before the error is propagated. A run that ended badly still happened, and the REPL
-    // treats persistence as not optional — that promise should not be weaker off a terminal.
     design.finalize();
     let saved = if args.save_session {
         save_finished_session_with_design(
@@ -1396,22 +1718,47 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
         anyhow::bail!("this assistant turn could not be saved");
     }
     association_result?;
-    let (provider_result, ()) = tokio::join!(
-        learn_completed_turn(
-            &outcome.stop,
-            &history,
-            &cfg,
-            Some(learning_model),
-            Some(&snapshot)
-        ),
-        local_learning.run_completed(&outcome.stop, &history, &http, ep),
-    );
+    let intent_route = if surface_only {
+        agent::intent_profile::IntentRoute::ComputerSurface
+    } else if focused_tools.is_some() {
+        agent::intent_profile::IntentRoute::FocusedLookup
+    } else {
+        agent::intent_profile::IntentRoute::Workspace
+    };
+    let used_tools = agent::intent_profile::IntentAudit::observed_turn_tools(&history);
+    let provider_settlement = async {
+        if !surface_only {
+            learn_completed_turn(
+                &outcome.stop,
+                &history,
+                &cfg,
+                Some(learning_model),
+                Some(&snapshot),
+            )
+            .await?;
+        }
+        if let Some(audit) = intent_audit.filter(|_| matches!(outcome.stop, StopReason::Done)) {
+            audit
+                .remember(
+                    intent_route,
+                    used_tools,
+                    cfg.exec_ctx.clone(),
+                    cfg.cancel.clone(),
+                )
+                .await?;
+        }
+        anyhow::Ok(())
+    };
+    let local_settlement = async {
+        if !surface_only {
+            local_learning
+                .run_completed(&outcome.stop, &history, &http, ep)
+                .await;
+        }
+    };
+    let (provider_result, ()) = tokio::join!(provider_settlement, local_settlement);
     provider_result?;
     if crate::ui::events::on() {
-        // One closing line carries what the text mode spreads over stdout and stderr: the stop
-        // reason, the answer, the question when the model asked one, and this run's tokens.
-        // `question` stays the human-readable rendering; `ask` carries the same ask STRUCTURED,
-        // so a front-end with a picker (the desktop app) renders options instead of text.
         let (question, ask) = match &outcome.stop {
             StopReason::AwaitingInput(ask) => (Some(ask.display()), Some(ask.to_json())),
             _ => (None, None),
@@ -1444,7 +1791,6 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
         );
     }
     match &outcome.stop {
-        // The final answer was already streamed to stdout during the call.
         StopReason::Done => {}
         StopReason::Incomplete => eprintln!(
             "\n[incomplete: runtime completion requirements are not satisfied after {} steps; the work above is not confirmed complete]",
@@ -1462,8 +1808,6 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
             "\n[stopped: edits were made but verification never passed after {} steps]",
             outcome.iters
         ),
-        // One-shot `aizen agent` is non-interactive: there is no next message to answer with, so
-        // surface the question and exit rather than hang. Re-run in the REPL to answer it.
         StopReason::AwaitingInput(ask) => eprintln!(
             "\n[the agent needs clarification — re-run interactively (`aizen`) to answer]\n❓ {}",
             ask.display()
@@ -1472,15 +1816,10 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
             "\n[stopped: cancelled by user after {} step(s)]",
             outcome.iters
         ),
-        // A top-level run sets no wall-clock budget (the user is watching and owns Esc), so this is
-        // effectively unreachable here — but the match must be total, and if a caller ever does set
-        // one, saying "time" rather than "steps" is the difference between a useful message and a
-        // misleading one.
         StopReason::Deadline => eprintln!(
             "\n[stopped: wall-clock budget reached after {} step(s) — the task may be incomplete]",
             outcome.iters
         ),
-        // A one-shot run has no thread to refresh into; the model's note is its final answer.
         StopReason::Refresh => {}
     }
     completion_exit(&outcome.stop)
@@ -1503,8 +1842,6 @@ async fn finish_associations(
     }
 }
 
-/// One-shot surfaces await optional learning before exiting; no detached actor work is abandoned.
-/// An incomplete, paused or cancelled run is not a completed-turn learning event.
 async fn learn_completed_turn(
     stop: &StopReason,
     history: &[Message],
@@ -1521,7 +1858,7 @@ async fn learn_completed_turn(
         &cfg.effective_root(),
         cfg.exec_ctx.clone(),
         cfg.cancel.clone(),
-        snapshot, // Retired one-shots carry evidence, but cannot recreate ephemeral session notes.
+        snapshot,
         model,
     ) {
         Ok(Some(event)) => crate::plugin::events::dispatch(event).await,
@@ -1529,7 +1866,6 @@ async fn learn_completed_turn(
         Err(error) => Err(error),
     };
     if let Err(error) = result {
-        // A settled optional failure preserves the answer. Unknown effects still block new work.
         crate::plugin::runtime::optional_failure(error)?;
         crate::ui::tui::note_line("Memory provider learning failed; coding result preserved; no automatic retry was attempted.");
     }
@@ -1541,24 +1877,12 @@ fn save_finished_session(history: &[Message], model: &str, resume: Option<&str>)
     save_finished_session_with_design(history, model, resume, None)
 }
 
-/// Put a finished one-shot conversation into core's own session pool, and say where it went.
-/// Returns the slug on success.
-///
-/// The stamp is `save_session`'s: project key, root and slug come from `config`, which resolves the
-/// repository this ran in — so a saved one-shot is filed exactly where the same conversation held
-/// in the REPL would have been, and `/sessions` reopens it with no idea which surface produced it.
-/// A run started with `--resume` keeps writing back into the resumed slug (which `load_session`
-/// already re-homed out of the legacy `last` pointer); anything else allocates a fresh one.
-///
-/// The line goes to stderr because stdout is the agent's answer: a caller piping it wants the
-/// answer and nothing else. On the JSON stream it is a `session` event.
 fn save_finished_session_with_design(
     history: &[Message],
     model: &str,
     resume: Option<&str>,
     design: Option<&crate::agent::design::TaskDesignState>,
 ) -> Option<String> {
-    // A run that never got a user turn onto the wire is not a conversation.
     if !history.iter().any(|m| m.role == "user") {
         return None;
     }
@@ -1574,8 +1898,6 @@ fn save_finished_session_with_design(
             }
             Some(slug)
         }
-        // Not fatal: the work is done and the answer is already printed. Saying so is the whole
-        // duty here — silence would leave the caller believing there is something to reopen.
         Err(e) => {
             let why = format!("{e:#}");
             if crate::ui::events::on() {
@@ -1588,7 +1910,6 @@ fn save_finished_session_with_design(
     }
 }
 
-/// `aizen hooks`: the configured lifecycle hooks, as the loop will read them.
 pub(crate) fn run_hooks_cmd(json: bool) -> Result<()> {
     let path = cli_config::config_path();
     let hooks = cli_config::load().hooks.unwrap_or_default();
@@ -1673,13 +1994,10 @@ pub(crate) async fn run_workflow_cmd(args: WorkflowArgs) -> Result<()> {
     .await
 }
 
-/// Where workflow run logs live — delegates to `runlog::runs_dir()` (`.aizen/runs/`,
-/// `AIZEN_RUNS_DIR` override). Kept here so the CLI and the orchestrator agree on one place.
 fn runs_dir() -> std::path::PathBuf {
     crate::agent::runlog::runs_dir()
 }
 
-/// `aizen run-status <run-id>` — read the run's event log and print its state. Read-only.
 pub(crate) fn run_run_status(run_id: &str) -> Result<()> {
     let runs_dir = runs_dir();
     let path = runs_dir.join(format!("{run_id}.jsonl"));
@@ -1711,19 +2029,12 @@ pub(crate) fn run_run_status(run_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// `aizen run-resume <run-id>` — resume an interrupted workflow run.
-///
-/// Without `--spec` this is a dry-run: it prints the replay plan (which tasks the log marks as
-/// done → skipped, which re-run) and exits. With `--spec` it re-executes the workflow under the
-/// SAME run id, injecting recorded outcomes for finished tasks so their tokens are not re-spent.
 pub(crate) async fn run_run_resume(run_id: &str, spec_path: Option<&str>, yes: bool) -> Result<()> {
     let runs_dir = runs_dir();
     let path = runs_dir.join(format!("{run_id}.jsonl"));
     let events = crate::agent::runlog::read_events(&path)
         .with_context(|| format!("reading run log {}", path.display()))?;
 
-    // Recover the spec's task ids from the Note the workflow wrote at start. If the log has no
-    // such note (a non-workflow run), fall back to every task_id seen on the log.
     let task_ids: Vec<String> = {
         let from_note = events.iter().find_map(|e| {
             if let crate::agent::runlog::Event::WorkflowStarted { task_ids, .. } = e {
@@ -1956,7 +2267,6 @@ mod tests {
                 ))
                 .unwrap();
         }
-        // Even a successful turn with no selected provider creates no optional-memory roots.
         runtime
             .block_on(learn_completed_turn(
                 &StopReason::Done,
@@ -1974,9 +2284,6 @@ mod tests {
         }
     }
 
-    /// What `--save-session` is FOR: a one-shot run leaves a file the picker can reopen, stamped
-    /// with the project it ran in. The provenance is the point — a transcript on disk that cannot
-    /// say which repo it came from is what makes a per-project session list impossible.
     #[test]
     fn a_saved_one_shot_lands_in_the_pool_with_its_provenance() {
         let _g = crate::core::config::TEST_HOME_LOCK
@@ -2002,7 +2309,6 @@ mod tests {
             .filter(|p| p.extension().is_some_and(|x| x == "json"))
             .collect();
         assert_eq!(files.len(), 1, "one run, one file");
-        // Named from the task rather than a timestamp: the picker is read by a person.
         let stem = files[0].file_stem().unwrap().to_string_lossy().into_owned();
         assert!(
             stem.contains("fix"),
@@ -2022,8 +2328,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// A run that never got a question onto the wire is not a conversation, and must not litter the
-    /// pool with an empty file the picker would then offer to restore.
     #[test]
     fn a_run_with_no_user_turn_writes_nothing() {
         let _g = crate::core::config::TEST_HOME_LOCK
@@ -2041,9 +2345,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// A `--resume` run saves back into the SAME slug it was handed — the chain contract: a
-    /// front-end that keeps `--resume s --save-session`-ing must produce one growing file, not a
-    /// new slug per link.
     #[test]
     fn a_resumed_run_saves_back_into_the_resumed_slug() {
         let _g = crate::core::config::TEST_HOME_LOCK
@@ -2078,5 +2379,288 @@ mod tests {
         assert_eq!(msgs.len(), 5, "the whole chain, not just the new turn");
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn surface_wire_effort_clamps_inherited_heavy_tiers_only_on_surface_turns() {
+        for tier in ["low", "medium", "high", "xhigh", "max"] {
+            assert_eq!(
+                surface_wire_effort(Some(tier), true, Some(tier.into())),
+                Some(tier.into()),
+                "explicit --effort={tier}"
+            );
+        }
+
+        assert_eq!(
+            surface_wire_effort(None, false, Some("high".into())),
+            Some("high".into())
+        );
+        assert_eq!(
+            surface_wire_effort(None, false, Some("xhigh".into())),
+            Some("xhigh".into())
+        );
+        assert_eq!(
+            surface_wire_effort(None, false, Some("max".into())),
+            Some("max".into())
+        );
+        assert_eq!(
+            surface_wire_effort(Some("auto"), false, Some("low".into())),
+            Some("low".into())
+        );
+
+        for tier in [
+            Some("none".into()),
+            Some("minimal".into()),
+            Some("low".into()),
+            Some("medium".into()),
+            Some("high".into()),
+            Some("xhigh".into()),
+            Some("max".into()),
+            None,
+        ] {
+            assert_eq!(
+                surface_wire_effort(None, true, tier.clone()),
+                Some("none".into()),
+                "none arg on surface_only with resolved={tier:?}"
+            );
+            assert_eq!(
+                surface_wire_effort(Some("auto"), true, tier.clone()),
+                Some("none".into()),
+                "auto arg on surface_only with resolved={tier:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_surface_target_hint_matches_known_and_capitalized_apps() {
+        assert_eq!(
+            extract_surface_target_hint("Mở Zalo và nhắn tin cho Minh").as_deref(),
+            Some("Zalo")
+        );
+        assert_eq!(
+            extract_surface_target_hint("mo zalo giup toi").as_deref(),
+            Some("zalo")
+        );
+        assert_eq!(
+            extract_surface_target_hint("Vào Discord kiểm tra kênh").as_deref(),
+            Some("Discord")
+        );
+        assert_eq!(
+            extract_surface_target_hint("open Google Chrome").as_deref(),
+            Some("Google Chrome")
+        );
+        assert_eq!(
+            extract_surface_target_hint("launch Visual Studio").as_deref(),
+            Some("Visual Studio")
+        );
+        assert_eq!(
+            extract_surface_target_hint("Mở app Telegram").as_deref(),
+            Some("Telegram")
+        );
+        assert_eq!(
+            extract_surface_target_hint("Mo ung dung ghi chu tinh toan doanh thu giup toi"),
+            None
+        );
+        assert_eq!(extract_surface_target_hint("Open README.md"), None);
+        assert_eq!(extract_surface_target_hint("Open https://example.com"), None);
+        assert_eq!(extract_surface_target_hint("Open the file"), None);
+        assert_eq!(extract_surface_target_hint("Open PDF document"), None);
+    }
+
+    #[test]
+    fn surface_turn_zero_slice_handles_pre_observe_and_expands_after_model_call() {
+        use crate::core::types::{FunctionCall, ToolCall, UserTurnId};
+
+        let make_turn_zero_pair = || {
+            (
+                Message::assistant_tool_calls(vec![ToolCall {
+                    id: agent::computer::TURN_ZERO_OBSERVE_ID.into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "computer_observe".into(),
+                        arguments: "{}".into(),
+                    },
+                }]),
+                Message::tool_result(agent::computer::TURN_ZERO_OBSERVE_ID, "Initial surface view"),
+            )
+        };
+        let mut user = Message::user("Click Send");
+        user.user_turn_id = Some(UserTurnId::new().unwrap());
+
+        assert!(is_surface_turn_zero_slice(&[
+            Message::system("sys"),
+            user.clone(),
+        ]));
+        assert!(is_surface_turn_zero_slice(&[
+            Message::system("sys"),
+            user.clone(),
+            Message::system("nudge"),
+        ]));
+
+        let (pre_call, pre_res) = make_turn_zero_pair();
+        assert!(is_surface_turn_zero_slice(&[
+            Message::system("sys"),
+            user.clone(),
+            pre_call.clone(),
+            pre_res.clone(),
+        ]));
+        assert!(is_surface_turn_zero_slice(&[
+            Message::system("sys"),
+            user.clone(),
+            pre_call.clone(),
+            pre_res.clone(),
+            Message::system("nudge"),
+        ]));
+
+        let model_call = Message::assistant_tool_calls(vec![ToolCall {
+            id: "call_1".into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "computer_act".into(),
+                arguments: "{}".into(),
+            },
+        }]);
+        let model_res = Message::tool_result("call_1", "Clicked");
+        assert!(!is_surface_turn_zero_slice(&[
+            Message::system("sys"),
+            user.clone(),
+            pre_call.clone(),
+            pre_res.clone(),
+            model_call,
+            model_res,
+        ]));
+
+        assert!(!is_surface_turn_zero_slice(&[
+            Message::system("sys"),
+            user.clone(),
+            pre_call.clone(),
+            pre_res.clone(),
+            Message::user("steer"),
+        ]));
+
+        assert!(!is_surface_turn_zero_slice(&[
+            Message::system("sys"),
+            user.clone(),
+            pre_call.clone(),
+        ]));
+        assert!(!is_surface_turn_zero_slice(&[
+            Message::system("sys"),
+            user.clone(),
+            pre_res.clone(),
+        ]));
+        assert!(!is_surface_turn_zero_slice(&[
+            Message::system("sys"),
+            user.clone(),
+            pre_call.clone(),
+            pre_res.clone(),
+            pre_call,
+            pre_res,
+        ]));
+        assert!(!is_surface_turn_zero_slice(&[
+            Message::system("sys"),
+            Message::user("unstamped"),
+        ]));
+    }
+
+    #[test]
+    fn turn_zero_pre_observation_serializes_validly_for_chat_anthropic_and_codex() {
+        use crate::core::tool_media::{encode_rgba_png, ImageProvenance, ToolImage};
+        use crate::core::types::{FunctionCall, ToolCall, UserTurnId};
+        use crate::llm::image_send::ImageSendPolicy;
+        use crate::llm::media::{project_messages_for_send, VisionPolicy};
+
+        let destination =
+            crate::llm::media::effective_destination_key("https://api.anthropic.com/v1", "claude-sonnet-4-6");
+        let png = encode_rgba_png(&[10, 20, 30, 255], 1, 1).unwrap();
+        let img = ToolImage::from_bytes(
+            &png,
+            "image/png",
+            ImageProvenance::new("computer_observe", None),
+        )
+        .unwrap()
+        .with_approved_destination(destination.clone());
+
+        let mut user = Message::user("Click Send");
+        user.user_turn_id = Some(UserTurnId::new().unwrap());
+        let history = vec![
+            Message::system("You are Aizen."),
+            user,
+            Message::assistant_tool_calls(vec![ToolCall {
+                id: agent::computer::TURN_ZERO_OBSERVE_ID.into(),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "computer_observe".into(),
+                    arguments: "{}".into(),
+                },
+            }]),
+            Message::tool_observation(
+                agent::computer::TURN_ZERO_OBSERVE_ID,
+                "Initial surface view:\n[b1] Button \"Send\"",
+                vec![img],
+            ),
+        ];
+
+        assert!(is_surface_turn_zero_slice(&history));
+        assert_eq!(
+            agent::intent_profile::IntentAudit::observed_turn_tools(&history),
+            vec!["computer_observe"]
+        );
+
+        let defs = vec![
+            ToolDef::function("computer_observe", "Observe", serde_json::json!({"type":"object"})),
+            ToolDef::function("computer_act", "Act", serde_json::json!({"type":"object"})),
+        ];
+
+        let cli_cfg = cli_config::CliConfig {
+            prompt_cache: Some(true),
+            ..cli_config::CliConfig::default()
+        };
+        let chat_body = client::build_chat_body_for_destination(
+            &cli_cfg,
+            "claude-sonnet-4-6",
+            &history,
+            &defs,
+            true,
+            Some("low".into()),
+            VisionPolicy::Supported,
+            Some(&destination),
+        );
+        let chat_json = serde_json::to_value(&chat_body).unwrap();
+        let msgs = chat_json["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 5);
+        assert_eq!(msgs[2]["role"], "assistant");
+        assert!(msgs[2]["content"].is_null());
+        assert_eq!(msgs[2]["tool_calls"][0]["id"], agent::computer::TURN_ZERO_OBSERVE_ID);
+        assert_eq!(msgs[3]["role"], "tool");
+        assert_eq!(msgs[3]["tool_call_id"], agent::computer::TURN_ZERO_OBSERVE_ID);
+        assert!(msgs[3].get("tool_images").is_none());
+        assert_eq!(msgs[4]["role"], "user");
+        assert_eq!(msgs[4]["content"][1]["type"], "image_url");
+        assert_eq!(chat_json["reasoning_effort"], "low");
+
+        let (projected, receipt) = project_messages_for_send(
+            &history,
+            VisionPolicy::Supported,
+            Some(&destination),
+            ImageSendPolicy::Balanced,
+        );
+        assert_eq!(receipt.tool_images.len(), 1);
+        assert_eq!(projected.messages.len(), 5);
+        let codex_body = crate::llm::responses_codex::build_request_body_with_policy(
+            "gpt-5.3-codex",
+            &projected.messages,
+            &defs,
+            "sess-turn0",
+            None,
+            VisionPolicy::Supported,
+        );
+        let input = codex_body["input"].as_array().unwrap();
+        assert_eq!(input[1]["type"], "function_call");
+        assert_eq!(input[1]["call_id"], agent::computer::TURN_ZERO_OBSERVE_ID);
+        assert_eq!(input[2]["type"], "function_call_output");
+        assert_eq!(input[2]["call_id"], agent::computer::TURN_ZERO_OBSERVE_ID);
+        assert_eq!(input[3]["type"], "message");
+        assert_eq!(input[3]["role"], "user");
+        assert_eq!(input[3]["content"][1]["type"], "input_image");
     }
 }

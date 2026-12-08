@@ -1,5 +1,3 @@
-//! Host-owned completed-turn delivery receipts. Prepared work is never automatically replayed;
-//! a dispatch claim survives crashes, even when the provider outcome was not observed.
 
 use super::{install, manager, manifest, memory_api as api};
 use anyhow::{ensure, Context, Result};
@@ -31,6 +29,8 @@ struct Receipt {
     params: api::ProcessTurn,
     phase: Phase,
     result: Option<api::ProcessTurnResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 fn root() -> PathBuf {
@@ -49,8 +49,6 @@ pub(crate) struct Status {
     pub available: usize,
 }
 
-/// Read-only advisory inventory, not settlement proof. Do not expose stored conversation text or
-/// create a lock/root just to inspect absent Memory. Concurrent transitions can change these counts.
 pub(crate) fn status() -> Result<Status> {
     status_at(&root())
 }
@@ -117,6 +115,16 @@ fn read(path: &Path) -> Result<Option<Receipt>> {
                 (receipt.phase == Phase::Done) == receipt.result.is_some(),
                 "invalid Memory outbox phase"
             );
+            ensure!(
+                receipt.error.is_none() || receipt.phase == Phase::Failed,
+                "invalid Memory outbox error phase"
+            );
+            if let Some(error) = &receipt.error {
+                ensure!(
+                    error.chars().count() <= 512 && !error.chars().any(char::is_control),
+                    "invalid Memory outbox error message"
+                );
+            }
             if let Some(result) = &receipt.result {
                 result.validate()?;
                 ensure!(
@@ -136,8 +144,6 @@ fn save(path: &Path, receipt: &Receipt) -> Result<()> {
         "Memory outbox receipt exceeds its limit"
     );
     crate::core::persist::atomic_write_owner_only(path, &bytes)?;
-    // Core's generic persistence helper is best-effort for directory fsync; a delivery claim must
-    // propagate that failure. Windows replacement already requests MOVEFILE_WRITE_THROUGH.
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
         std::fs::File::open(parent)?.sync_all()?;
@@ -148,8 +154,6 @@ fn save(path: &Path, receipt: &Receipt) -> Result<()> {
     Ok(())
 }
 
-/// Returns false for an identical already-recorded occurrence, regardless of its phase. Reading an
-/// old receipt never runs its payload. Same identity with changed text/scope/pins is a conflict.
 pub(super) fn prepare(context: &api::ProviderContext, params: &api::ProcessTurn) -> Result<bool> {
     context.validate()?;
     params.validate()?;
@@ -171,6 +175,7 @@ pub(super) fn prepare(context: &api::ProviderContext, params: &api::ProcessTurn)
             params: params.clone(),
             phase: Phase::Prepared,
             result: None,
+            error: None,
         },
     )
 }
@@ -222,7 +227,6 @@ fn prepare_at(root: &Path, receipt: Receipt) -> Result<bool> {
             );
         }
         count = count.saturating_add(1);
-        // Reserve every admitted receipt's maximum, including queued work whose result can grow.
         ensure!(
             metadata.len() <= MAX_RECEIPT as u64,
             "oversized Memory outbox entry"
@@ -230,8 +234,6 @@ fn prepare_at(root: &Path, receipt: Receipt) -> Result<bool> {
         bytes = bytes.saturating_add(MAX_RECEIPT as u64);
     }
     if count >= MAX_RECEIPTS || bytes.saturating_add(MAX_RECEIPT as u64) > MAX_BYTES {
-        // Only callers holding the outbox lock get here. Validate the entire inventory before
-        // rotating it. A pending claim must remain addressable by claim_at / finish_at.
         let status = status_at(root)?;
         ensure!(
             status.done + status.failed > 0,
@@ -243,8 +245,6 @@ fn prepare_at(root: &Path, receipt: Receipt) -> Result<bool> {
             let stored = read(&source)?.context("Memory receipt disappeared during rotation")?;
             if matches!(stored.phase, Phase::Done | Phase::Failed) {
                 let target = path(&archive, &stored.params.operation_id);
-                // Persist the archive before releasing the active slot. A crash between these
-                // operations leaves two identical receipts and the next rotation finishes it.
                 if let Some(prior) = read(&target)? {
                     ensure!(
                         serde_json::to_value(prior)? == serde_json::to_value(&stored)?,
@@ -281,17 +281,32 @@ fn claim_at(root: &Path, context: &api::ProviderContext, params: &api::ProcessTu
     save(&destination, &receipt)
 }
 
+fn sanitize_outbox_error(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if matches!(c, '\r' | '\n' | '\t') { ' ' } else { c })
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let truncated: String = cleaned.chars().take(512).collect();
+    (!truncated.is_empty()).then_some(truncated)
+}
+
 pub(super) fn finish(
     params: &api::ProcessTurn,
     result: Option<api::ProcessTurnResult>,
+    error: Option<String>,
 ) -> Result<()> {
     let _lock = lock()?;
-    finish_at(&root(), params, result)
+    finish_at(&root(), params, result, error)
 }
 fn finish_at(
     root: &Path,
     params: &api::ProcessTurn,
     result: Option<api::ProcessTurnResult>,
+    error: Option<String>,
 ) -> Result<()> {
     let destination = path(root, &params.operation_id);
     let mut receipt = read(&destination)?.context("Memory outbox receipt disappeared")?;
@@ -316,6 +331,11 @@ fn finish_at(
     } else {
         Phase::Failed
     };
+    receipt.error = if result.is_some() {
+        None
+    } else {
+        error.and_then(|msg| sanitize_outbox_error(&msg))
+    };
     receipt.result = result;
     save(&destination, &receipt)
 }
@@ -331,8 +351,6 @@ mod tests {
     }
     impl Fixture {
         fn new() -> Self {
-            // Keep the outbox absent, but give it an existing owned parent: /tmp has a sticky
-            // bit on Linux, and macOS temp paths may enter through the /var symlink.
             let parent = TestDir::new();
             let root = parent.path().join("outbox");
             Self {
@@ -367,6 +385,7 @@ mod tests {
                 params,
                 phase: Phase::Prepared,
                 result: None,
+                error: None,
             }
         }
     }
@@ -409,13 +428,13 @@ mod tests {
             "skipped_passive":false,"session_candidates":(0..24).map(|_| json!({"text":"x".repeat(1600),"anchor":null,"importance":5})).collect::<Vec<_>>()
         })).unwrap();
         result.operation_id = "wrong-operation".into();
-        assert!(finish_at(&fixture.root, &receipt.params, Some(result.clone())).is_err());
+        assert!(finish_at(&fixture.root, &receipt.params, Some(result.clone()), None).is_err());
         assert_eq!(std::fs::read(&destination).unwrap(), before);
         result.operation_id = receipt.params.operation_id.clone();
-        finish_at(&fixture.root, &receipt.params, Some(result)).unwrap();
+        finish_at(&fixture.root, &receipt.params, Some(result), None).unwrap();
         assert_eq!(read(&destination).unwrap().unwrap().phase, Phase::Done);
         assert!(!prepare_at(&fixture.root, receipt.clone()).unwrap());
-        assert!(finish_at(&fixture.root, &receipt.params, None).is_err());
+        assert!(finish_at(&fixture.root, &receipt.params, None, None).is_err());
         std::fs::write(&destination, b"{corrupt").unwrap();
         assert!(prepare_at(&fixture.root, receipt).is_err());
         assert_eq!(std::fs::read(&destination).unwrap(), b"{corrupt");
@@ -452,12 +471,18 @@ mod tests {
             if index == 0 {
                 first = item.clone();
                 claim_at(&f.root, &item.context, &item.params).unwrap();
-                finish_at(&f.root, &item.params, None).unwrap();
+                finish_at(&f.root, &item.params, None, Some("failure\nreason\trecorded".into())).unwrap();
             }
         }
         assert!(prepare_at(&f.root, original).unwrap());
-        assert_eq!(status_at(&f.root).unwrap().prepared, 64);
+        let status = status_at(&f.root).unwrap();
+        assert_eq!(status.prepared, 64);
         assert!(!prepare_at(&f.root, first.clone()).unwrap());
+        let archived_first = read(&path(&f.root.with_file_name("memory-outbox-settled"), &first.params.operation_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(archived_first.phase, Phase::Failed);
+        assert_eq!(archived_first.error.as_deref(), Some("failure reason recorded"));
         first.params.user_text.push('!');
         assert!(prepare_at(&f.root, first).is_err());
     }
@@ -568,5 +593,29 @@ mod tests {
             assert!(prepare_at(&fixture.root, changed).is_err());
             assert_eq!(std::fs::read(&destination).unwrap(), before);
         }
+    }
+
+    #[test]
+    fn failed_receipt_records_bounded_error_and_legacy_without_error_reads() {
+        let fixture = Fixture::new();
+        let mut r = fixture.receipt();
+        prepare_at(&fixture.root, r.clone()).unwrap();
+        claim_at(&fixture.root, &r.context, &r.params).unwrap();
+        let long = "e".repeat(600);
+        finish_at(&fixture.root, &r.params, None, Some(format!("{long}\nmore"))).unwrap();
+        let loaded = read(&path(&fixture.root, &r.params.operation_id)).unwrap().unwrap();
+        assert_eq!(loaded.phase, Phase::Failed);
+        assert_eq!(loaded.error.as_deref().map(|s| s.chars().count()), Some(512));
+        assert_eq!(status_at(&fixture.root).unwrap().failed, 1);
+
+        r.params.operation_id = "legacy-no-error".into();
+        r.params.payload_sha256 = Some(manifest::sha256(&r.params.payload_bytes(&r.context).unwrap()));
+        let legacy_path = path(&fixture.root, &r.params.operation_id);
+        let mut raw_val = serde_json::to_value(&r).unwrap();
+        raw_val["phase"] = json!("failed");
+        raw_val.as_object_mut().unwrap().remove("error");
+        save(&legacy_path, &serde_json::from_value(raw_val).unwrap()).unwrap();
+        let legacy_loaded = read(&legacy_path).unwrap().unwrap();
+        assert!(legacy_loaded.error.is_none());
     }
 }

@@ -738,3 +738,53 @@ fn cli_client_is_distinct_and_preserves_existing_status_and_list_arguments() {
     ));
     assert!(Cli::try_parse_from(["aizen", "memory", "list", "current"]).is_ok());
 }
+
+#[test]
+fn review_and_apply_budgets_updates_configuration_and_snapshot() {
+    if manager::host_target().is_err() {
+        return;
+    }
+    let _lock = TEST_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = TestDir::new();
+    let home = root.path().join("home");
+    let _env = EnvGuard::set([("AIZEN_HOME", home.as_path())]);
+    let _package = activate_fixture(root.path());
+    let ws = root.path().to_str().unwrap();
+    let initial = snapshot(ws).unwrap();
+    assert!(initial["client_features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f == "budgets_v1"));
+    let updated = configuration::ProviderBudgets {
+        context_tokens: 2048,
+        recall_tokens: 1024,
+        recall_inject_tokens: 512,
+        recall_limit: 15,
+        max_records: 80,
+    };
+    let reviewed = review_change(
+        ws,
+        &current(root.path()),
+        &Change::Budgets {
+            provider: "fixture".into(),
+            budgets: updated.clone(),
+        },
+    )
+    .unwrap();
+    let applied = apply(ws, &reviewed).unwrap();
+    let pkg = &applied["snapshot"]["packages"][0];
+    assert_eq!(pkg["budgets"]["context_tokens"], 2048);
+    assert_eq!(pkg["budgets"]["recall_inject_tokens"], 512);
+    assert_eq!(pkg["budgets"]["recall_limit"], 15);
+    assert_eq!(pkg["budgets"]["max_records"], 80);
+
+    let invalid = Change::Budgets {
+        provider: "fixture".into(),
+        budgets: configuration::ProviderBudgets {
+            context_tokens: 5000,
+            ..updated
+        },
+    };
+    assert!(review_change(ws, &current(root.path()), &invalid).is_err());
+}

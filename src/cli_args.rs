@@ -1770,6 +1770,9 @@ pub(crate) struct AgentArgs {
     /// Bind Computer Use to the single surface granted by the host over this run's stdio.
     #[arg(long, value_parser = ["browser", "pc"])]
     pub(crate) desktop_computer: Option<String>,
+    /// Skip speculative planning and workspace warm-up for a direct action on the granted surface.
+    #[arg(long, requires = "desktop_computer")]
+    pub(crate) desktop_computer_direct: bool,
     /// Grant only the private VM display and input, without registering host tools.
     #[arg(long, requires = "desktop_computer")]
     pub(crate) desktop_computer_isolated: bool,

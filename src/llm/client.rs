@@ -1586,9 +1586,10 @@ fn effort_value_rejected(lower: &str) -> bool {
     .any(|phrase| lower.contains(phrase))
 }
 
-// Provider validation can reject a tier without rejecting the whole effort field. Learn this
-// per endpoint and model, so the same model name on another gateway keeps its own capabilities.
 const REASONING_TIERS: [&str; 5] = ["max", "xhigh", "high", "medium", "low"];
+const MINIMAL_REASONING_TIERS: [&str; 3] = ["none", "minimal", "low"];
+const ALL_REASONING_TIERS: [&str; 7] =
+    ["max", "xhigh", "high", "medium", "low", "minimal", "none"];
 
 #[derive(Clone, Copy, Default)]
 struct EffortLimits {
@@ -1597,28 +1598,37 @@ struct EffortLimits {
 }
 
 impl EffortLimits {
+    fn tier_bit(tier: &str) -> Option<u8> {
+        ALL_REASONING_TIERS
+            .iter()
+            .position(|known| *known == tier)
+            .map(|index| 1u8 << index)
+    }
+
     fn resolve(self, requested: &str) -> Option<&str> {
         if self.unsupported {
             return None;
         }
-        let Some(start) = REASONING_TIERS.iter().position(|tier| *tier == requested) else {
+        let ladder: &[&str] = if REASONING_TIERS.contains(&requested) {
+            &REASONING_TIERS
+        } else if MINIMAL_REASONING_TIERS.contains(&requested) {
+            &MINIMAL_REASONING_TIERS
+        } else {
             return Some(requested);
         };
-        REASONING_TIERS
+        let start = ladder.iter().position(|tier| *tier == requested)?;
+        ladder
             .iter()
-            .enumerate()
             .skip(start)
-            .find(|(index, _)| self.rejected & (1 << index) == 0)
-            .map(|(_, tier)| *tier)
+            .find(|tier| Self::tier_bit(tier).is_some_and(|bit| self.rejected & bit == 0))
+            .copied()
     }
 
     fn reject(&mut self, effort: &str, detail: &str) {
-        if let Some(index) = REASONING_TIERS
-            .iter()
-            .position(|tier| *tier == effort)
-            .filter(|_| effort_value_rejected(&detail.to_ascii_lowercase()))
+        if let Some(bit) =
+            Self::tier_bit(effort).filter(|_| effort_value_rejected(&detail.to_ascii_lowercase()))
         {
-            self.rejected |= 1 << index;
+            self.rejected |= bit;
         } else {
             self.unsupported = true;
         }
@@ -4340,11 +4350,46 @@ pub(crate) mod tests {
         limits.reject("xhigh", "invalid value for reasoning_effort");
         assert_eq!(limits.resolve("max"), Some("high"));
         assert_eq!(limits.resolve("low"), Some("low"));
-        limits.reject(
+        limits.reject("high", "unsupported value for reasoning_effort");
+        assert_eq!(limits.resolve("high"), Some("medium"));
+        limits.reject("medium", "unsupported value for reasoning_effort");
+        assert_eq!(limits.resolve("high"), Some("low"));
+        limits.reject("low", "unsupported value for reasoning_effort");
+        assert_eq!(limits.resolve("high"), None);
+        assert_eq!(limits.resolve("max"), None);
+        let mut param_limits = EffortLimits::default();
+        param_limits.reject(
             "high",
             &safe_failure_message("unknown parameter reasoning_effort"),
         );
-        assert_eq!(limits.resolve("max"), None);
+        assert_eq!(param_limits.resolve("max"), None);
+    }
+
+    #[test]
+    fn minimal_effort_ladder_falls_back_from_none_to_minimal_to_low_to_none() {
+        let mut limits = EffortLimits::default();
+        assert_eq!(limits.resolve("none"), Some("none"));
+        limits.reject("none", "Unsupported value: 'none' is not supported");
+        assert_eq!(limits.resolve("none"), Some("minimal"));
+        assert_eq!(limits.resolve("high"), Some("high"));
+        limits.reject("minimal", "Invalid value for reasoning_effort");
+        assert_eq!(limits.resolve("none"), Some("low"));
+        assert_eq!(limits.resolve("minimal"), Some("low"));
+        limits.reject("low", "Unsupported value for reasoning_effort");
+        assert_eq!(limits.resolve("none"), None);
+        assert_eq!(limits.resolve("minimal"), None);
+        assert_eq!(limits.resolve("high"), Some("high"));
+
+        let route = (
+            "https://example.invalid/v1/chat/completions".to_string(),
+            "minimal-ladder-fixture".to_string(),
+        );
+        if let Ok(mut routes) = effort_routes().lock() {
+            routes.insert(route.clone(), limits);
+            let cached = routes.get(&route).copied().unwrap_or_default();
+            assert_eq!(cached.resolve("none"), None);
+            routes.remove(&route);
+        }
     }
 
     #[test]

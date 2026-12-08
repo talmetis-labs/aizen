@@ -1,24 +1,3 @@
-//! `clarify` — the ask-then-YIELD tool: when a task is genuinely ambiguous and a wrong guess
-//! would waste real work, the model poses one or more focused questions and the turn PAUSES so the
-//! user answers before it goes on.
-//!
-//! Why a yield (not a blocking stdin read): under the retained TUI a background thread owns stdin,
-//! so a tool that `read_line`s would fight it (and deadlock / eat keystrokes); under `aizen serve`
-//! there is no terminal at all. So instead of READING input, the tool RECORDS the questions in a
-//! process-global cell and the agent loop, on seeing it, stops with `StopReason::AwaitingInput`.
-//! Whatever input mechanism is already in play — the retained answer panel, the plain REPL
-//! readline, or a Telegram message — then supplies the answer as the next user turn, re-entering the
-//! same conversation. One mechanism, every surface, zero stdin contention.
-//!
-//! Distinct from its neighbours (the repo's anti-overlap discipline): `telegram_ask` is
-//! approve/deny over inline buttons for UNATTENDED runs; `memory_ask` recalls what the user
-//! ALREADY told us. `clarify` is interactive disambiguation that blocks forward progress.
-//!
-//! A question carries optional SUGGESTED answers (Claude-Code-style): each option has a short label
-//! and an optional one-line description, and a question may be `multi_select` (check more than one).
-//! The retained UI renders them as a picker with checkboxes; every other surface (plain REPL,
-//! Telegram, `aizen agent`) falls back to [`Ask::display`] — the question plus its numbered options —
-//! and the user simply types their answer.
 
 use crate::agent::tools::Tool;
 use anyhow::{Context, Result};
@@ -26,26 +5,17 @@ use once_cell::sync::Lazy;
 use serde_json::{json, Value};
 use std::sync::Mutex;
 
-/// The tool's advertised name — also the key the agent loop uses to decide whether to consult the
-/// pending cell this turn (so a turn that never called `clarify` can't drain a stale value).
 pub const NAME: &str = "clarify";
 
-/// Upper bounds on what one ask may carry. Claude Code caps at 4 questions; we allow the same and
-/// cap options at 8 so the picker stays one screen. Excess is dropped, not an error (a model that
-/// over-asks still gets a usable panel).
 pub const MAX_QUESTIONS: usize = 4;
 pub const MAX_OPTIONS: usize = 8;
 
-/// One suggested answer: a short `label` (what gets submitted) and an optional `description`
-/// (the "why", shown dim beside it in the picker).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AskOption {
     pub label: String,
     pub description: String,
 }
 
-/// One question in an ask: the text, a short `header` (tab label when there are several questions),
-/// the suggested options, and whether more than one may be checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AskQuestion {
     pub question: String,
@@ -54,21 +24,12 @@ pub struct AskQuestion {
     pub multi_select: bool,
 }
 
-/// The whole ask: one or more questions the turn is paused on. Carried in
-/// `StopReason::AwaitingInput` so every caller — the retained panel, the plain REPL, Telegram,
-/// `aizen agent` — reads the same structured payload, rendering it to text only where there is no
-/// picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ask {
     pub questions: Vec<AskQuestion>,
 }
 
 impl Ask {
-    /// Parse an ask from the tool arguments. Two shapes are accepted, and both may coexist:
-    /// the single-question form (`question` + optional `options` / `multi_select` / `header`) and
-    /// the multi-question form (`questions: [{ question, header, options, multi_select }, …]`).
-    /// `options` may be plain strings or `{label, description}` objects. Questions and options are
-    /// capped, never rejected — an over-long ask is truncated to something answerable.
     pub fn from_args(args: &Value) -> Result<Ask> {
         let mut questions: Vec<AskQuestion> = Vec::new();
 
@@ -79,8 +40,6 @@ impl Ask {
                 }
             }
         }
-        // The single-question form is honoured too (and appended after any `questions` entries) so a
-        // model that mixes the two shapes loses nothing.
         if let Some(q) = parse_question(args) {
             questions.push(q);
         }
@@ -94,9 +53,6 @@ impl Ask {
         Ok(Ask { questions })
     }
 
-    /// The user-facing text rendering: each question with its numbered options. This is what the
-    /// plain REPL, Telegram and `aizen agent` show, and what the retained transcript keeps as a
-    /// durable record of what was asked (the picker itself is dismissible).
     pub fn display(&self) -> String {
         let multi = self.questions.len() > 1;
         let mut out = String::new();
@@ -117,9 +73,6 @@ impl Ask {
         out
     }
 
-    /// The ask as JSON — the structured twin of [`Ask::display`]. Events-mode consumers with a
-    /// real picker (the desktop app) render from this instead of parsing the text; surfaces with
-    /// no picker keep the display string.
     pub fn to_json(&self) -> Value {
         json!({
             "questions": self.questions.iter().map(|q| json!({
@@ -134,9 +87,6 @@ impl Ask {
         })
     }
 
-    /// The model-facing acknowledgement, handed back as the `clarify` tool result: it names what was
-    /// asked and instructs the model to STOP. Kept short — the display string already carries the
-    /// detail to the user.
     pub fn ack(&self) -> String {
         let n = self.questions.len();
         let labels: Vec<String> = self
@@ -163,11 +113,6 @@ impl Ask {
         )
     }
 
-    /// Format the user's answers as the message text the next turn receives. `answers[i]` is the
-    /// list of chosen labels (multi-select) or the single free-text answer for question `i`; an
-    /// empty inner vec means that question was left blank. A single-question ask collapses to just
-    /// the answer; a multi-question ask labels each answer with its question so the model can map
-    /// them back.
     pub fn format_answers(&self, answers: &[Vec<String>]) -> String {
         let clean: Vec<Vec<String>> = (0..self.questions.len())
             .map(|i| {
@@ -200,9 +145,6 @@ impl Ask {
     }
 }
 
-/// Parse ONE question object (`{ question, header, options, multi_select }`). Returns `None` when
-/// there is no non-empty question text, so a malformed entry is skipped rather than poisoning the
-/// whole ask. `options` accepts strings or `{label, description}` objects.
 fn parse_question(v: &Value) -> Option<AskQuestion> {
     let question = v
         .get("question")
@@ -228,7 +170,6 @@ fn parse_question(v: &Value) -> Option<AskQuestion> {
         .get("multi_select")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
-        // A multi-select with no options is meaningless — treat it as free text.
         && !options.is_empty();
     Some(AskQuestion {
         question,
@@ -238,8 +179,6 @@ fn parse_question(v: &Value) -> Option<AskQuestion> {
     })
 }
 
-/// Parse one option: a bare string becomes a label with no description; an object reads `label` +
-/// optional `description`. A blank label is dropped.
 fn parse_option(v: &Value) -> Option<AskOption> {
     match v {
         Value::String(s) => {
@@ -268,13 +207,8 @@ fn parse_option(v: &Value) -> Option<AskOption> {
     }
 }
 
-/// The outstanding ask, set by `Clarify::execute` and drained by the agent loop (`take_pending`)
-/// the same turn. `None` whenever no clarification is in flight. A turn that contains `clarify`
-/// runs serially (it is not concurrency-safe), so there is never a race here.
 static PENDING: Lazy<Mutex<Option<Ask>>> = Lazy::new(|| Mutex::new(None));
 
-/// Take (and clear) the pending ask, if any. The agent loop calls this after executing a turn's tool
-/// calls; `Some` means "a clarify fired this turn → stop and yield to the user".
 pub fn take_pending() -> Option<Ask> {
     PENDING.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
@@ -283,8 +217,6 @@ fn set_pending(ask: Ask) {
     *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(ask);
 }
 
-/// Serializes every test (here AND in the agent-loop module) that touches the process-global
-/// `PENDING` — cargo runs tests in parallel, so without this a concurrent set/take would interleave.
 #[cfg(test)]
 pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -298,11 +230,12 @@ impl Tool for Clarify {
     fn description(&self) -> &str {
         "Ask only when ambiguity/risky direction makes guessing waste work. Pauses turn; next user \
          message answers. One question + optional options, or questions in one panel. multi_select \
-         allows several options. Unattended approve/deny -> telegram_ask."
+         allows several options. Unattended approve/deny -> telegram_ask. Never use clarify to ask \
+         for permission or approval to edit files or run commands; only ask when requirements are \
+         genuinely ambiguous."
     }
 
     fn parameters(&self) -> Value {
-        // One option item, reused by both forms: a plain string, or `{label, description}`.
         let option_item = json!({
             "anyOf": [
                 {"type": "string"},
@@ -337,13 +270,10 @@ impl Tool for Clarify {
         })
     }
 
-    /// Asking changes nothing on disk and needs no approval.
     fn is_destructive(&self) -> bool {
         false
     }
 
-    /// Control-flow tool with a process-global side effect → must run serially, never in a
-    /// parallel batch.
     fn is_concurrency_safe(&self) -> bool {
         false
     }
@@ -423,8 +353,7 @@ mod tests {
             .map(|i| json!({"question": format!("q{i}")}))
             .collect();
         let ask = Ask::from_args(&json!({"questions": qs, "options": opts})).unwrap();
-        assert_eq!(ask.questions.len(), MAX_QUESTIONS); // 9 from `questions` + 1 top-level form → capped
-                                                        // The single-question form's 20 options are capped.
+        assert_eq!(ask.questions.len(), MAX_QUESTIONS);
         let ask2 = Ask::from_args(&json!({"question": "x", "options": (0..20).map(|i| format!("o{i}")).collect::<Vec<_>>()})).unwrap();
         assert_eq!(ask2.questions[0].options.len(), MAX_OPTIONS);
     }
@@ -459,7 +388,7 @@ mod tests {
     #[test]
     fn execute_sets_pending_and_take_drains_it() {
         let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = take_pending(); // clear any leftover from another test
+        let _ = take_pending();
         let ack = Clarify
             .execute(&json!({"question": "A or B?", "options": ["A", "B"]}))
             .unwrap();

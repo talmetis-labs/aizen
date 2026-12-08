@@ -1,21 +1,13 @@
-// Copyright 2026 Aizen authors. Licensed under Apache-2.0.
-// Extracted from Aizen; original implementation comments and tests retained below.
 
-//! Shared turn-intent classification for Core Skill and Persona learning.
-//! Persistent Memory extraction and confidence weighting belong to the provider.
 
 use once_cell::sync::Lazy;
 use regex::Regex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignalKind {
-    /// Explicit "remember this" — strongest, → user-explicit provenance.
     Remember,
-    /// The user is correcting the assistant ("no, actually …", "đừng …").
     Correction,
-    /// A stated preference ("I prefer …", "always …", "tôi thích …").
     Preference,
-    /// Nothing actionable — a normal turn. Learning skips it (event-gated).
     Passive,
 }
 
@@ -25,11 +17,11 @@ pub struct Signal {
 }
 
 static RE_REMEMBER: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)\b(remember|note this|keep in mind|for the record|don'?t forget|ghi nh[ớo]|nh[ớo] r[ằa]ng|nh[ớo] l[àa])\b")
+    Regex::new(r"(?i)\b(remember|note this|keep in mind|for the record|don'?t forget|ghi nh[ớo]|nh[ớo] r[ằa]ng|nh[ớo] l[àa]|l[ầa]n sau nh[ớo]|t[ừu] gi[ờo] (h[ãa]y|nh[ớo]|lu[ôo]n)|lu[ôo]n nh[ớo]|[đd][ừu]ng qu[êe]n)\b")
         .unwrap()
 });
 static RE_CORRECTION: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)(^|\s)(no,|nope\b|actually\b|that'?s (wrong|incorrect|not right)|not (correct|right)|wrong\b|incorrect\b|không phải|sai r[ồo]i|đ[ừu]ng\b)")
+    Regex::new(r"(?i)(^|\s)(no,|nope\b|actually\b|that'?s (wrong|incorrect|not right)|not (correct|right)|wrong\b|incorrect\b|kh[ôo]ng ph[ảa]i|sai r[ồo]i|[đd][ừu]ng\b|ch[ứu] kh[ôo]ng ph[ảa]i|kh[ôo]ng [đd][úu]ng|l[àa]m sai|b[ịi] sai|s[ửu]a l[ạa]i c[áa]ch|thay v[ìi])")
         .unwrap()
 });
 static RE_PREFERENCE: Lazy<Regex> = Lazy::new(|| {
@@ -37,7 +29,6 @@ static RE_PREFERENCE: Lazy<Regex> = Lazy::new(|| {
         .unwrap()
 });
 
-/// The single strongest signal present in `text`.
 pub fn detect(text: &str) -> Signal {
     if RE_REMEMBER.is_match(text) {
         return Signal {
@@ -59,11 +50,8 @@ pub fn detect(text: &str) -> Signal {
     }
 }
 
-/// The tool whose firing means this turn authored a fictional character.
 pub const PERSONA_AUTHORING_TOOL: &str = "persona_create";
 
-/// View-independent guard scoped to the last canonical user turn. The caller supplies roles,
-/// host-owned user-boundary identity and actual assistant tool names, never tool-name prose.
 pub fn turn_authored_persona<'a, I, T>(history: I) -> bool
 where
     I: IntoIterator<Item = (&'a str, bool, T)>,
@@ -81,8 +69,6 @@ where
     authored
 }
 
-/// A later non-error tool result after an earlier error is a recovered dead end.
-/// The caller filters the turn to actual tool messages, preserving their order.
 pub fn recovered_from_dead_end<'a>(results: impl IntoIterator<Item = &'a str>) -> bool {
     let mut saw_error = false;
     for result in results {
@@ -128,6 +114,10 @@ mod tests {
             detect("no, remember that I prefer pnpm").kind,
             SignalKind::Remember
         );
+        assert_eq!(
+            detect("lần sau nhớ chạy test trước").kind,
+            SignalKind::Remember
+        );
     }
 
     #[test]
@@ -143,6 +133,10 @@ mod tests {
         assert_eq!(
             detect("I prefer pnpm over npm").kind,
             SignalKind::Preference
+        );
+        assert_eq!(
+            detect("làm sai bước build rồi, dùng msvc thay vì gnu").kind,
+            SignalKind::Correction
         );
     }
 

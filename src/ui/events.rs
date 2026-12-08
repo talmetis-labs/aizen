@@ -604,8 +604,12 @@ fn emit(kind: &str, fields: Value) {
     emit_locked(&mut run, kind, fields, false);
 }
 
-/// Private transport to the host that owns this child process. Only the compact text reply
-/// becomes a tool result. A timeout after dispatch is ambiguous and must never replay input.
+pub(crate) struct ComputerReply {
+    pub observation: crate::agent::tools::ToolObservation,
+    pub view_included: bool,
+}
+
+#[expect(dead_code, reason = "compatibility wrapper for computer_observation_with_meta")]
 pub(crate) fn computer_call(action: &str, args: &Value) -> anyhow::Result<String> {
     Ok(computer_observation(action, args)?.text)
 }
@@ -614,6 +618,13 @@ pub(crate) fn computer_observation(
     action: &str,
     args: &Value,
 ) -> anyhow::Result<crate::agent::tools::ToolObservation> {
+    Ok(computer_observation_with_meta(action, args)?.observation)
+}
+
+pub(crate) fn computer_observation_with_meta(
+    action: &str,
+    args: &Value,
+) -> anyhow::Result<ComputerReply> {
     anyhow::ensure!(
         streaming() && who_here().is_none(),
         "no foreground computer grant"
@@ -634,7 +645,7 @@ pub(crate) fn computer_observation(
         );
         (id, rx)
     };
-    let deadline = Instant::now() + std::time::Duration::from_secs(12);
+    let deadline = Instant::now() + std::time::Duration::from_secs(20);
     let result = loop {
         if approval_interrupted() || Instant::now() >= deadline {
             break Err(anyhow::anyhow!(
@@ -661,19 +672,37 @@ pub(crate) fn computer_observation(
         .filter(|s| s.len() <= 32000)
         .ok_or_else(|| anyhow::anyhow!("invalid computer observation"))?;
     anyhow::ensure!(response["ok"] == true, "{text}");
+    let view_included = response
+        .get("view_included")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let no_image = args.get("no_image").and_then(Value::as_bool) == Some(true);
     let mut observation = crate::agent::tools::ToolObservation::text(text);
-    if action == "observe" && crate::agent::computer::vision_enabled() {
+    if (action == "observe" || view_included)
+        && !no_image
+        && crate::agent::computer::vision_enabled()
+    {
         if let Some(jpeg) = response["jpeg"].as_str() {
             anyhow::ensure!(jpeg.len() <= 384 * 1024, "Preview exceeds image limit");
             use crate::core::tool_media::{ImageProvenance, ToolImage};
             observation.images.push(ToolImage::from_base64(
                 jpeg,
                 "image/jpeg",
-                ImageProvenance::new("computer_observe", None),
+                ImageProvenance::new(
+                    if action == "act" {
+                        "computer_act"
+                    } else {
+                        "computer_observe"
+                    },
+                    None,
+                ),
             )?);
         }
     }
-    Ok(observation)
+    Ok(ComputerReply {
+        observation,
+        view_included,
+    })
 }
 
 /// `text` with every ANSI sequence removed, trailing whitespace dropped per line, and blank lines
