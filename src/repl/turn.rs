@@ -1,4 +1,3 @@
-
 use crate::agent::design::{DesignContext, DesignMode};
 use crate::agent::prompt_lanes::{
     fold_context_into_query, refresh_dynamic_prompt_lane, refresh_prompt_lanes_in_place,
@@ -572,7 +571,6 @@ pub(crate) async fn seat_user_message(
     Ok(())
 }
 
-
 pub(crate) async fn run_agent_turn(
     http: &reqwest::Client,
     ep: &cli_config::ResolvedEndpoint,
@@ -797,8 +795,8 @@ pub(crate) async fn finish_turn(
     let done = matches!(outcome.stop, StopReason::Done);
     let association_snapshot = crate::plugin::snapshots::current("repl");
     local_learning.settle_turn_skills(&cfg.exec_ctx, &outcome.stop, history, &association_snapshot);
-    let can_learn = cfg.exec_ctx.permits_automation()
-        && (done || local_learning.has_failed_loaded_skills());
+    let can_learn =
+        cfg.exec_ctx.permits_automation() && (done || local_learning.has_failed_loaded_skills());
     if can_learn {
         let recent_history = if local_learning.has_failed_loaded_skills() {
             history.to_vec()
@@ -824,7 +822,9 @@ pub(crate) async fn finish_turn(
             ) {
                 Ok(event) => event,
                 Err(_) => {
-                    tui::note_line("Memory provider learning unavailable; coding result preserved.");
+                    tui::note_line(
+                        "Memory provider learning unavailable; coding result preserved.",
+                    );
                     None
                 }
             }

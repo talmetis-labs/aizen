@@ -38,8 +38,12 @@ fn compacted_turn_refreshes_the_current_todo_without_a_plan_document() {
     task.replace(vec![
         Todo::new("Export the result", Status::Pending),
         Todo::new("Inspect the current tab", Status::InProgress),
-    ]).unwrap();
-    let mut history = vec![Message::system("Compacted history"), Message::user("Continue")];
+    ])
+    .unwrap();
+    let mut history = vec![
+        Message::system("Compacted history"),
+        Message::user("Continue"),
+    ];
     let mut refresh = PlanContextRefresh::default();
     refresh.refresh(1, &task, &mut history).unwrap();
     let context = lane(&history);

@@ -609,7 +609,10 @@ pub(crate) struct ComputerReply {
     pub view_included: bool,
 }
 
-#[expect(dead_code, reason = "compatibility wrapper for computer_observation_with_meta")]
+#[expect(
+    dead_code,
+    reason = "compatibility wrapper for computer_observation_with_meta"
+)]
 pub(crate) fn computer_call(action: &str, args: &Value) -> anyhow::Result<String> {
     Ok(computer_observation(action, args)?.text)
 }

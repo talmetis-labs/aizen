@@ -1588,8 +1588,7 @@ fn effort_value_rejected(lower: &str) -> bool {
 
 const REASONING_TIERS: [&str; 5] = ["max", "xhigh", "high", "medium", "low"];
 const MINIMAL_REASONING_TIERS: [&str; 3] = ["none", "minimal", "low"];
-const ALL_REASONING_TIERS: [&str; 7] =
-    ["max", "xhigh", "high", "medium", "low", "minimal", "none"];
+const ALL_REASONING_TIERS: [&str; 7] = ["max", "xhigh", "high", "medium", "low", "minimal", "none"];
 
 #[derive(Clone, Copy, Default)]
 struct EffortLimits {

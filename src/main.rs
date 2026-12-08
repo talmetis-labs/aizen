@@ -1,17 +1,16 @@
-
 mod agent;
 mod agents;
 mod assistants;
 mod bench;
-mod persona;
-mod plugin;
-mod remote;
-mod remote_slash;
 mod channels;
 mod core;
 mod features;
 mod hostbot;
 mod llm;
+mod persona;
+mod plugin;
+mod remote;
+mod remote_slash;
 mod sandbox;
 mod skills;
 mod ui;
@@ -326,7 +325,6 @@ async fn main() -> Result<()> {
         }
     }
 }
-
 
 pub(crate) fn ui_theme() -> ColorfulTheme {
     let gold = || Style::new().for_stderr().color256(splash::ACCENT);

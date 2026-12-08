@@ -149,10 +149,7 @@ fn pre_observe_turn_zero_with(
     }
     let no_image = vision && !cfg.approval_mode.approves_all();
     let mut obs = observe(no_image).ok()?;
-    if !vision
-        || no_image
-        || cfg.tool_image_policy != crate::llm::media::VisionPolicy::Supported
-    {
+    if !vision || no_image || cfg.tool_image_policy != crate::llm::media::VisionPolicy::Supported {
         obs.images.clear();
     } else if let Some(dest) = cfg.tool_image_destination.as_deref() {
         obs.images = obs
@@ -688,7 +685,13 @@ mod tests {
                     "skill_load"
                 ])
             ));
-            for coding_tool in ["file_read", "bash", "shell_run", "lsp_diagnostics", "codebase_search"] {
+            for coding_tool in [
+                "file_read",
+                "bash",
+                "shell_run",
+                "lsp_diagnostics",
+                "codebase_search",
+            ] {
                 assert!(!view.matches(&history, &defs(&["computer_observe", coding_tool])));
             }
             assert!(!view.matches(&history, &[]));
@@ -927,9 +930,12 @@ mod tests {
         use crate::ui::events::ComputerReply;
 
         let png = encode_rgba_png(&[1, 2, 3, 255], 1, 1).unwrap();
-        let img =
-            ToolImage::from_bytes(&png, "image/png", ImageProvenance::new("computer_act", None))
-                .unwrap();
+        let img = ToolImage::from_bytes(
+            &png,
+            "image/png",
+            ImageProvenance::new("computer_act", None),
+        )
+        .unwrap();
         let mut calls = Vec::new();
         let obs = act_with_observation(
             &json!({"action": "click_at", "x": 120, "y": 340}),

@@ -2629,10 +2629,7 @@ pub(crate) mod tests {
             ImageSelectionPlan::new_with_surface(&messages, VisionPolicy::Supported, None, false);
         assert_eq!(normal_plan.tool_images.len(), MAX_REQUEST_IMAGES);
 
-        let mut with_user = vec![Message::user_with_images(
-            "ref",
-            vec![image(99).data_url()],
-        )];
+        let mut with_user = vec![Message::user_with_images("ref", vec![image(99).data_url()])];
         with_user.extend(messages);
         let user_and_surface =
             ImageSelectionPlan::new_with_surface(&with_user, VisionPolicy::Supported, None, true);

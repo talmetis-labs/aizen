@@ -1,4 +1,3 @@
-
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -86,35 +85,31 @@ pub fn validate_key(key: &str) -> Result<()> {
         "setting key must be lowercase ASCII snake_case"
     );
     ensure!(
-        !matches!(
-            key,
-                | "prepared_job"
-                | "graph_recording"
-                | "graph_expansion"
-                | "model_roots"
-                | "management"
-                | "capabilities"
-                | "granted_capabilities"
-                | "permissions"
-                | "authority"
-                | "budgets"
-                | "generation"
-                | "data_root"
-                | "workspace_root"
-                | "cwd"
-                | "user_id"
-                | "device_id"
-                | "device_aliases"
-                | "workspace_id"
-                | "session_id"
-                | "turn_id"
-                | "boundary_id"
-                | "host_llm"
-                | "network"
-                | "learning"
-                | "turn_model_learning"
-                | "guarded_execution"
-        ),
+        !matches!(key, |"prepared_job"| "graph_recording"
+            | "graph_expansion"
+            | "model_roots"
+            | "management"
+            | "capabilities"
+            | "granted_capabilities"
+            | "permissions"
+            | "authority"
+            | "budgets"
+            | "generation"
+            | "data_root"
+            | "workspace_root"
+            | "cwd"
+            | "user_id"
+            | "device_id"
+            | "device_aliases"
+            | "workspace_id"
+            | "session_id"
+            | "turn_id"
+            | "boundary_id"
+            | "host_llm"
+            | "network"
+            | "learning"
+            | "turn_model_learning"
+            | "guarded_execution"),
         "setting key is reserved for host policy"
     );
     Ok(())

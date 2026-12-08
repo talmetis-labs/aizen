@@ -9,7 +9,8 @@ const DESKTOP_WORKSPACE_NOTE: &str =
 process, then inspect process log/wait for its actual ready local URL. A start acknowledgement is \
 not readiness. Desktop may open a local Browser preview from that ready output; do not claim it \
 opened or rendered without evidence. This iframe is not the CLI's CDP browser.]";
-const DESKTOP_RUNTIME_NOTE: &str = "\n\n[Desktop environment: if browser checks require a dev server, \
+const DESKTOP_RUNTIME_NOTE: &str =
+    "\n\n[Desktop environment: if browser checks require a dev server, \
 use process start and read its log for the ready local URL. Use wait only for commands expected \
 to exit. For temporary checks, choose lifetime=turn when the tool offers it, or stop the server \
 you started as soon as the checks finish. Leave a server running if the user asked for a live \
@@ -18,7 +19,8 @@ preview loaded. Once the requested work and checks are complete, report the resu
 const DESKTOP_READ_ONLY_NOTE: &str =
     "\n\n[Environment: this run is READ-ONLY. Every file edit and shell \
 command will be declined, so do not attempt one. Investigate with the read-only tools and answer.]";
-const DESKTOP_COMPUTER_NOTE: &str = "\n\n[Computer Use: Operate the granted surface from its latest observation. \
+const DESKTOP_COMPUTER_NOTE: &str =
+    "\n\n[Computer Use: Operate the granted surface from its latest observation. \
 If the requested page is visible or listed in an existing tab, use it in place. After a pre-input \
 rejection, refresh that same surface and continue from the current state. Never replay input with \
 an unconfirmed outcome.]";
@@ -424,7 +426,8 @@ mod tests {
         let greeting = format!("Chao Aizen{DESKTOP_RUNTIME_NOTE}{DESKTOP_READ_ONLY_NOTE}");
         assert!(is_greeting(without_desktop_notes(&greeting)));
 
-        let runtime_plain = format!("HTTP cache la gi{DESKTOP_RUNTIME_NOTE}{DESKTOP_READ_ONLY_NOTE}");
+        let runtime_plain =
+            format!("HTTP cache la gi{DESKTOP_RUNTIME_NOTE}{DESKTOP_READ_ONLY_NOTE}");
         assert_eq!(
             focused_tools(&routing_text(&runtime_plain)),
             Some(["memory_search"].as_slice())
@@ -529,13 +532,17 @@ mod tests {
         let custom_block = "Nhớ chạy cargo test\n\n[Desktop environment: Use the aizen-workspace MCP tools]\n\n[Aizen Desktop: extra preview notice]";
         assert_eq!(without_desktop_notes(custom_block), "Nhớ chạy cargo test");
 
-        let user_brackets = "Tôi muốn lưu cấu trúc [tags: release]\n\n[Desktop environment: preview note]";
+        let user_brackets =
+            "Tôi muốn lưu cấu trúc [tags: release]\n\n[Desktop environment: preview note]";
         assert_eq!(
             without_desktop_notes(user_brackets),
             "Tôi muốn lưu cấu trúc [tags: release]"
         );
 
         let keep_user_brackets = "Kiểm tra mảng [1, 2, 3]";
-        assert_eq!(without_desktop_notes(keep_user_brackets), keep_user_brackets);
+        assert_eq!(
+            without_desktop_notes(keep_user_brackets),
+            keep_user_brackets
+        );
     }
 }

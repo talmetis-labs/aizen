@@ -1,4 +1,3 @@
-
 use super::{install, manager, memory_api as api, transport};
 use crate::agent::process::{SettlementLifetime, UnsettledCharge, UnsettledOwnership};
 use crate::agent::tools::{ToolEffectState, ToolEffectsUnsettled};
@@ -532,8 +531,11 @@ fn check_learning_policy(
     if approval.background_learning {
         ensure!(
             granted
-                && (matches!(method, Method::ProcessTurn | Method::PrepareJob | Method::CompleteJob)
-                    || (approval.intent_profile && matches!(method, Method::Store | Method::Update))),
+                && (matches!(
+                    method,
+                    Method::ProcessTurn | Method::PrepareJob | Method::CompleteJob
+                ) || (approval.intent_profile
+                    && matches!(method, Method::Store | Method::Update))),
             "completed-turn Memory sharing was not explicitly authorized"
         );
         ensure!(
@@ -700,10 +702,8 @@ async fn run(
                     && !crate::sandbox::request::paths_overlap(&canonical, &private_temp) =>
             {
                 #[cfg(windows)]
-                let overlaps_system = crate::sandbox::request::paths_overlap(
-                    &canonical,
-                    platform_env.system_root(),
-                );
+                let overlaps_system =
+                    crate::sandbox::request::paths_overlap(&canonical, platform_env.system_root());
                 #[cfg(not(windows))]
                 let overlaps_system = false;
                 if overlaps_system {
@@ -766,7 +766,9 @@ async fn run(
             .iter()
             .map(|p| json!(p.to_string_lossy().into_owned()))
             .collect::<Vec<_>>();
-        context.settings.insert("model_roots".into(), json!(encoded));
+        context
+            .settings
+            .insert("model_roots".into(), json!(encoded));
         context.validate()?;
     }
     let request = crate::sandbox::request::SandboxRequest::native_plugin(

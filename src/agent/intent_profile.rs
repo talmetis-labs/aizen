@@ -117,11 +117,13 @@ impl IntentAudit {
                     .map(|intent| (hit.record.id.clone(), hit.record.revision, intent))
             })
             .collect();
-        let candidates: Vec<Intent> = entries.iter().map(|(_, _, intent)| intent.clone()).collect();
+        let candidates: Vec<Intent> = entries
+            .iter()
+            .map(|(_, _, intent)| intent.clone())
+            .collect();
         let matched_idx = closest_index(&candidates, &terms);
         let matched_intent = matched_idx.map(|idx| entries[idx].2.clone());
-        let matched_record =
-            matched_idx.map(|idx| (entries[idx].0.clone(), entries[idx].1));
+        let matched_record = matched_idx.map(|idx| (entries[idx].0.clone(), entries[idx].1));
         let hint = matched_intent
             .as_ref()
             .and_then(|entry| build_hint(entry, &proposed));
@@ -183,9 +185,7 @@ impl IntentAudit {
                 if name == "tool_search"
                     || name.is_empty()
                     || name.len() > 64
-                    || !name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                 {
                     continue;
                 }
@@ -327,9 +327,8 @@ fn store_or_update_params(
 ) -> Option<(api::Method, serde_json::Value)> {
     let key = manifest::sha256(terms.join(" ").as_bytes());
     let short_key = &key[..32];
-    let operation = manifest::sha256(
-        format!("{}\n{}\n{key}", context.session_id, context.turn_id).as_bytes(),
-    );
+    let operation =
+        manifest::sha256(format!("{}\n{}\n{key}", context.session_id, context.turn_id).as_bytes());
     let content = serde_json::to_string(proposed).ok()?;
     let operation_id = format!("intent-{operation}");
     let name = format!("intent-{short_key}");
@@ -417,25 +416,34 @@ fn intent_from(task: &str) -> Option<Intent> {
     {
         return None;
     }
-    if normalized.split(|ch: char| !ch.is_alphanumeric()).any(|word| {
-        matches!(
-            word,
-            "password" | "passwd" | "secret" | "credential" | "credentials" | "apikey" | "bearer"
-        )
-    }) || [
-        "mat khau",
-        "api key",
-        "private key",
-        "secret key",
-        "access token",
-        "refresh token",
-        "bearer token",
-        "bot token",
-        "auth token",
-        "session token",
-    ]
-    .iter()
-    .any(|phrase| super::request_language::contains_phrase(&normalized, phrase))
+    if normalized
+        .split(|ch: char| !ch.is_alphanumeric())
+        .any(|word| {
+            matches!(
+                word,
+                "password"
+                    | "passwd"
+                    | "secret"
+                    | "credential"
+                    | "credentials"
+                    | "apikey"
+                    | "bearer"
+            )
+        })
+        || [
+            "mat khau",
+            "api key",
+            "private key",
+            "secret key",
+            "access token",
+            "refresh token",
+            "bearer token",
+            "bot token",
+            "auth token",
+            "session token",
+        ]
+        .iter()
+        .any(|phrase| super::request_language::contains_phrase(&normalized, phrase))
         || description.split_whitespace().any(|token| {
             let trimmed = token.trim_matches(|ch: char| !ch.is_alphanumeric());
             if trimmed.chars().count() < 20 {
@@ -559,19 +567,13 @@ fn terms(text: &str) -> Vec<String> {
     terms
 }
 
-fn should_upgrade_match(
-    prior: Option<&Intent>,
-    route: IntentRoute,
-    tools_used: &[String],
-) -> bool {
+fn should_upgrade_match(prior: Option<&Intent>, route: IntentRoute, tools_used: &[String]) -> bool {
     match prior {
         None => true,
         Some(old) => {
             (route == IntentRoute::ComputerSurface
                 && old.route != Some(IntentRoute::ComputerSurface))
-                || (old.route == Some(route)
-                    && old.tools_used.is_empty()
-                    && !tools_used.is_empty())
+                || (old.route == Some(route) && old.tools_used.is_empty() && !tools_used.is_empty())
         }
     }
 }
@@ -723,7 +725,8 @@ mod tests {
         let legacy_json = serde_json::to_string(&legacy).unwrap();
         assert!(!legacy_json.contains("route") && !legacy_json.contains("tools_used"));
 
-        let mut modern = intent_from("Xuất model nhân vật Meshy sang GLB tải về thư mục assets").unwrap();
+        let mut modern =
+            intent_from("Xuất model nhân vật Meshy sang GLB tải về thư mục assets").unwrap();
         modern.route = Some(IntentRoute::ComputerSurface);
         modern.tools_used = vec!["computer_observe".into(), "computer_act".into()];
         let query_terms = terms(&modern.intent_description);
@@ -742,7 +745,8 @@ mod tests {
         );
         assert!(query.contains("Xuất") && query.contains("xuat") && query.contains("muc"));
 
-        let long_desc = indexed_description(&"á".repeat(300), &[String::from("x\u{0007}yz").repeat(120)]);
+        let long_desc =
+            indexed_description(&"á".repeat(300), &[String::from("x\u{0007}yz").repeat(120)]);
         assert!(long_desc.chars().count() <= 512);
         assert!(!long_desc.chars().any(char::is_control));
 
@@ -981,10 +985,12 @@ mod tests {
 
     #[test]
     fn observed_turn_tools_extracts_distinct_valid_tools_from_logical_turn() {
-        assert!(IntentAudit::observed_turn_tools(&[Message::assistant_tool_calls(vec![
-            tool_call("file_read")
-        ])])
-        .is_empty());
+        assert!(
+            IntentAudit::observed_turn_tools(&[Message::assistant_tool_calls(vec![tool_call(
+                "file_read"
+            )])])
+            .is_empty()
+        );
 
         let mut old_user = Message::user("old turn");
         old_user.user_turn_id = Some(UserTurnId::new().unwrap());

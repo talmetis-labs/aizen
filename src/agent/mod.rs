@@ -1,4 +1,3 @@
-
 pub mod app_catalog;
 pub mod architect;
 pub mod blackboard;
@@ -2821,7 +2820,6 @@ where
             return Err(error);
         }
 
-
         for (call, execution) in calls.iter().zip(&executions) {
             proposal_applications.observe(cfg, registry, call, execution);
         }
@@ -3355,7 +3353,6 @@ where
                 last_todo_reminder = iter;
             }
         }
-
     }
 
     let final_text = synthesize_final(
@@ -4132,16 +4129,16 @@ async fn execute_execution_calls_with_policy(
             }
             let out = match &parsed[i] {
                 Err(e) => note_unrun_call(name, &serde_json::Value::Null, e.clone(), cfg).into(),
-                Ok(args) => match registry.get_arc(name) {
-                    None => note_unrun_prepared_call(
-                        name,
-                        args,
-                        format!("error: unknown tool '{name}'"),
-                        cfg,
-                    )
-                    .into(),
-                    Some(tool) => {
-                        match gate_prepared_and_approve(tool.as_ref(), args, cfg) {
+                Ok(args) => {
+                    match registry.get_arc(name) {
+                        None => note_unrun_prepared_call(
+                            name,
+                            args,
+                            format!("error: unknown tool '{name}'"),
+                            cfg,
+                        )
+                        .into(),
+                        Some(tool) => match gate_prepared_and_approve(tool.as_ref(), args, cfg) {
                             Some(denied) => {
                                 note_unrun_prepared_call(name, args, denied, cfg).into()
                             }
@@ -4319,9 +4316,9 @@ async fn execute_execution_calls_with_policy(
                                     }
                                 }
                             }
-                        }
+                        },
                     }
-                },
+                }
             };
             if out.effect_state != tools::ToolEffectState::Settled {
                 cancelled = true;
@@ -4920,10 +4917,7 @@ fn gate_prepared_and_approve(
                 return Some("error: the user declined this image transmission".into());
             }
         }
-    } else if tool.is_destructive_prepared(prepared)
-        && !auto_approve
-        && !smart_allow
-        && !hook_allow
+    } else if tool.is_destructive_prepared(prepared) && !auto_approve && !smart_allow && !hook_allow
     {
         let target = tool.workspace_target_prepared(prepared);
         if let Some(g) = crate::core::approval::granted(tool.name(), target.as_deref()) {
@@ -7327,7 +7321,6 @@ fn task_looks_hill_climbable(messages: &[Message]) -> bool {
     false
 }
 
-
 const SELF_REVIEW_NUDGE: &str =
     "[self-review] Before finishing: run `git diff`, re-read the ORIGINAL request, and verify \
      every requirement is met and nothing unrelated changed. Fix or flag anything off, then give \
@@ -7617,7 +7610,6 @@ fn run_git_bounded_args(
     .ok()?;
     (out.code == Some(0) && !out.timed_out).then_some(out.stdout)
 }
-
 
 const NUDGE_GOAL: &str = "[goal-mode]";
 const NUDGE_CONTEXT: &str = "Context is nearly full";
@@ -10946,7 +10938,6 @@ mod tests {
         );
     }
 
-
     #[tokio::test]
     async fn two_cycle_oscillation_stops() {
         let r = registry();
@@ -14170,7 +14161,6 @@ mod tests {
         assert_eq!(last.content.as_deref(), Some(INTERRUPTED_TOOL_PLACEHOLDER));
     }
 
-
     #[tokio::test]
     async fn loop_runs_a_parallel_tool_turn_then_finishes() {
         let r = registry();
@@ -14388,7 +14378,6 @@ mod tests {
         assert_eq!(demands, 1, "exactly one absence demand");
         let _ = std::fs::remove_dir_all(&dir);
     }
-
 
     fn empty_turn() -> ChatTurn {
         ChatTurn {

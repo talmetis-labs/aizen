@@ -1,4 +1,3 @@
-
 use super::{context, manifest, memory_api as api, runtime};
 use anyhow::{ensure, Context, Result};
 use api::Validate;
@@ -287,11 +286,7 @@ async fn offline(event: &CompletedTurn) -> Result<api::ProcessTurnResult> {
     Ok(serde_json::from_value(value)?)
 }
 
-fn sanitize_completion_used(
-    raw: &str,
-    injected_handles: &[String],
-    has_evidence: bool,
-) -> String {
+fn sanitize_completion_used(raw: &str, injected_handles: &[String], has_evidence: bool) -> String {
     let Some(slice) = crate::extract_json_object(raw) else {
         return raw.to_owned();
     };
@@ -416,7 +411,8 @@ async fn dispatch_inner(event: &CompletedTurn) -> Result<api::ProcessTurnResult>
             )
             .await?
     };
-    let completion = sanitize_completion_used(&completion, &job.injected_handles, job.evidence.is_some());
+    let completion =
+        sanitize_completion_used(&completion, &job.injected_handles, job.evidence.is_some());
     let complete = api::CompleteJob {
         operation_id: event.params.operation_id.clone(),
         prepare_operation_id: request.operation_id,

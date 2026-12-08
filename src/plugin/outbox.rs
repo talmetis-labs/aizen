@@ -1,4 +1,3 @@
-
 use super::{install, manager, manifest, memory_api as api};
 use anyhow::{ensure, Context, Result};
 use api::Validate;
@@ -284,7 +283,13 @@ fn claim_at(root: &Path, context: &api::ProviderContext, params: &api::ProcessTu
 fn sanitize_outbox_error(raw: &str) -> Option<String> {
     let cleaned: String = raw
         .chars()
-        .map(|c| if matches!(c, '\r' | '\n' | '\t') { ' ' } else { c })
+        .map(|c| {
+            if matches!(c, '\r' | '\n' | '\t') {
+                ' '
+            } else {
+                c
+            }
+        })
         .filter(|c| !c.is_control())
         .collect::<String>()
         .split_whitespace()
@@ -471,18 +476,30 @@ mod tests {
             if index == 0 {
                 first = item.clone();
                 claim_at(&f.root, &item.context, &item.params).unwrap();
-                finish_at(&f.root, &item.params, None, Some("failure\nreason\trecorded".into())).unwrap();
+                finish_at(
+                    &f.root,
+                    &item.params,
+                    None,
+                    Some("failure\nreason\trecorded".into()),
+                )
+                .unwrap();
             }
         }
         assert!(prepare_at(&f.root, original).unwrap());
         let status = status_at(&f.root).unwrap();
         assert_eq!(status.prepared, 64);
         assert!(!prepare_at(&f.root, first.clone()).unwrap());
-        let archived_first = read(&path(&f.root.with_file_name("memory-outbox-settled"), &first.params.operation_id))
-            .unwrap()
-            .unwrap();
+        let archived_first = read(&path(
+            &f.root.with_file_name("memory-outbox-settled"),
+            &first.params.operation_id,
+        ))
+        .unwrap()
+        .unwrap();
         assert_eq!(archived_first.phase, Phase::Failed);
-        assert_eq!(archived_first.error.as_deref(), Some("failure reason recorded"));
+        assert_eq!(
+            archived_first.error.as_deref(),
+            Some("failure reason recorded")
+        );
         first.params.user_text.push('!');
         assert!(prepare_at(&f.root, first).is_err());
     }
@@ -602,14 +619,27 @@ mod tests {
         prepare_at(&fixture.root, r.clone()).unwrap();
         claim_at(&fixture.root, &r.context, &r.params).unwrap();
         let long = "e".repeat(600);
-        finish_at(&fixture.root, &r.params, None, Some(format!("{long}\nmore"))).unwrap();
-        let loaded = read(&path(&fixture.root, &r.params.operation_id)).unwrap().unwrap();
+        finish_at(
+            &fixture.root,
+            &r.params,
+            None,
+            Some(format!("{long}\nmore")),
+        )
+        .unwrap();
+        let loaded = read(&path(&fixture.root, &r.params.operation_id))
+            .unwrap()
+            .unwrap();
         assert_eq!(loaded.phase, Phase::Failed);
-        assert_eq!(loaded.error.as_deref().map(|s| s.chars().count()), Some(512));
+        assert_eq!(
+            loaded.error.as_deref().map(|s| s.chars().count()),
+            Some(512)
+        );
         assert_eq!(status_at(&fixture.root).unwrap().failed, 1);
 
         r.params.operation_id = "legacy-no-error".into();
-        r.params.payload_sha256 = Some(manifest::sha256(&r.params.payload_bytes(&r.context).unwrap()));
+        r.params.payload_sha256 = Some(manifest::sha256(
+            &r.params.payload_bytes(&r.context).unwrap(),
+        ));
         let legacy_path = path(&fixture.root, &r.params.operation_id);
         let mut raw_val = serde_json::to_value(&r).unwrap();
         raw_val["phase"] = json!("failed");

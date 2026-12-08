@@ -242,10 +242,7 @@ fn recall_is_on_demand_by_default_and_explicit_injection_remains_bounded() {
         "context_tokens": 0, "recall_inject_tokens": 0
     }))
     .unwrap();
-    assert_eq!(
-        (saved.context_tokens, saved.recall_injection()),
-        (0, 0)
-    );
+    assert_eq!((saved.context_tokens, saved.recall_injection()), (0, 0));
     assert_eq!(defaults.recall_count(), 12);
     let mut budgets = ProviderBudgets {
         recall_tokens: 80,

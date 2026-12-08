@@ -1,4 +1,3 @@
-
 pub mod document;
 pub mod github;
 pub mod registry;
@@ -756,7 +755,10 @@ fn loaded_skill_names_in_messages(msgs: &[crate::core::types::Message]) -> Vec<(
     out
 }
 
-fn post_load_error_excerpt(msgs: &[crate::core::types::Message], after_idx: usize) -> Option<String> {
+fn post_load_error_excerpt(
+    msgs: &[crate::core::types::Message],
+    after_idx: usize,
+) -> Option<String> {
     let mut snippets = Vec::new();
     for msg in msgs.iter().skip(after_idx + 1) {
         if msg.role != "tool" {
@@ -821,9 +823,7 @@ pub(crate) fn settle_turn_outcomes(
             }
             let call_idx = loaded_calls
                 .iter()
-                .find(|(_, slug)| {
-                    slug == sk.key() || slug == &sanitize_name(&sk.name)
-                })
+                .find(|(_, slug)| slug == sk.key() || slug == &sanitize_name(&sk.name))
                 .map(|(idx, _)| *idx)
                 .unwrap_or(0);
             let error_excerpt = post_load_error_excerpt(current_turn, call_idx);
@@ -896,7 +896,8 @@ fn candidate_matches(
     if when_sim >= 0.38 && steps_sim >= 0.30 {
         return true;
     }
-    let shared_mem = !memory_ids.is_empty() && memory_ids.iter().any(|id| c.memory_ids.contains(id));
+    let shared_mem =
+        !memory_ids.is_empty() && memory_ids.iter().any(|id| c.memory_ids.contains(id));
     shared_mem && when_sim >= 0.28
 }
 
@@ -948,7 +949,9 @@ pub fn stage_or_promote_auto_skill(
         let _ = attach_memory_anchors(&slug, memory_ids, true);
         if let Ok(Some(_lock)) = storage::read_lock(&zone) {
             if let Ok(mut store) = storage::read_candidates(&zone) {
-                store.items.retain(|c| !candidate_matches(c, &slug, when, steps, memory_ids));
+                store
+                    .items
+                    .retain(|c| !candidate_matches(c, &slug, when, steps, memory_ids));
                 let _ = storage::write_candidates(&zone, &store);
             }
         }
@@ -1357,8 +1360,7 @@ fn turn_matches_in(query: &str, skills: &[Skill]) -> Vec<(f64, Skill)> {
             .iter()
             .filter(|id| sk.memory_ids.contains(id))
             .count();
-        let mem_boost =
-            (graph_score * 0.45).min(0.60) + (anchor_hits as f64 * 0.30).min(0.60);
+        let mem_boost = (graph_score * 0.45).min(0.60) + (anchor_hits as f64 * 0.30).min(0.60);
         if crate::agent::request_language::contains_identifier(&folded, sk.key()) {
             scored.push((2.0_f64 + mem_boost, sk.clone()));
             continue;
@@ -2063,7 +2065,6 @@ mod tests {
         });
     }
 
-
     #[test]
     fn turn_block_names_only_the_skill_that_fits_the_question() {
         with_home("gate-fit", || {
@@ -2310,7 +2311,6 @@ mod tests {
             assert!(!idx.contains("foreign"), "foreign-OS skill stays hidden");
         });
     }
-
 
     #[test]
     fn fresh_save_carries_no_voyager_metadata() {
@@ -2976,23 +2976,44 @@ mod tests {
     #[test]
     fn outcome_tracking_rewards_success_and_flags_failures_until_refined() {
         with_home("outcome-loop", || {
-            save_scoped("release-check", "", "running release check", "1. old step", true).unwrap();
+            save_scoped(
+                "release-check",
+                "",
+                "running release check",
+                "1. old step",
+                true,
+            )
+            .unwrap();
             let loaded = load_checked("release-check").unwrap().unwrap();
             assert!(record_outcome_loaded(&loaded, SkillOutcome::Failed, &[]).unwrap());
             let after_fail = load("release-check").unwrap();
-            assert_eq!((after_fail.uses, after_fail.successes, after_fail.failures), (0, 0, 1));
+            assert_eq!(
+                (after_fail.uses, after_fail.successes, after_fail.failures),
+                (0, 0, 1)
+            );
             assert_eq!(after_fail.last_outcome.as_deref(), Some("failed"));
-            assert!(render_loaded(&after_fail).contains("caution: previous run with this procedure"));
+            assert!(
+                render_loaded(&after_fail).contains("caution: previous run with this procedure")
+            );
 
-            assert!(record_outcome_loaded(&after_fail, SkillOutcome::Success, &["mem-rel".into()]).unwrap());
+            assert!(
+                record_outcome_loaded(&after_fail, SkillOutcome::Success, &["mem-rel".into()])
+                    .unwrap()
+            );
             let after_ok = load("release-check").unwrap();
-            assert_eq!((after_ok.uses, after_ok.successes, after_ok.failures), (1, 1, 1));
+            assert_eq!(
+                (after_ok.uses, after_ok.successes, after_ok.failures),
+                (1, 1, 1)
+            );
             assert_eq!(after_ok.last_outcome.as_deref(), Some("ok"));
             assert_eq!(after_ok.memory_ids, vec!["mem-rel"]);
 
             assert!(record_outcome_loaded(&after_ok, SkillOutcome::Corrected, &[]).unwrap());
             let after_corr = load("release-check").unwrap();
-            assert_eq!((after_corr.uses, after_corr.successes, after_corr.failures), (1, 0, 2));
+            assert_eq!(
+                (after_corr.uses, after_corr.successes, after_corr.failures),
+                (1, 0, 2)
+            );
             assert_eq!(after_corr.last_outcome.as_deref(), Some("corrected"));
             assert!(render_loaded(&after_corr).contains("caution: previous run"));
 
@@ -3015,7 +3036,10 @@ mod tests {
                 false,
             )
             .unwrap();
-            assert!(matches!(first, AutoLearnOutcome::Staged { occurrences: 1, .. }));
+            assert!(matches!(
+                first,
+                AutoLearnOutcome::Staged { occurrences: 1, .. }
+            ));
             assert!(load("msvc-build").is_none());
 
             let same_turn = stage_or_promote_auto_skill(
@@ -3027,7 +3051,10 @@ mod tests {
                 false,
             )
             .unwrap();
-            assert!(matches!(same_turn, AutoLearnOutcome::Staged { occurrences: 1, .. }));
+            assert!(matches!(
+                same_turn,
+                AutoLearnOutcome::Staged { occurrences: 1, .. }
+            ));
             assert!(load("msvc-build").is_none());
 
             let promoted = stage_or_promote_auto_skill(
@@ -3046,22 +3073,46 @@ mod tests {
 
             for i in 0..=MAX_AUTO_SKILLS_PER_ZONE {
                 let name = format!("zone-auto-{i:02}");
-                stage_or_promote_auto_skill(&name, "repeat job", "1. run step", &format!("t-{i}"), &[], true).unwrap();
+                stage_or_promote_auto_skill(
+                    &name,
+                    "repeat job",
+                    "1. run step",
+                    &format!("t-{i}"),
+                    &[],
+                    true,
+                )
+                .unwrap();
             }
             let zone_count = list()
                 .into_iter()
                 .filter(|s| s.origin == SkillOrigin::Project)
                 .count();
             assert!(zone_count <= MAX_AUTO_SKILLS_PER_ZONE, "count={zone_count}");
-            assert!(!list_archive().is_empty(), "oldest zero-use archived on cap");
+            assert!(
+                !list_archive().is_empty(),
+                "oldest zero-use archived on cap"
+            );
         });
     }
 
     #[test]
     fn memory_linkage_and_anti_dilution_filter_prompts() {
         with_home("mem-link", || {
-            save("unused-global", "", "some unrelated global recipe", "1. step").unwrap();
-            save_scoped("toolchain-fix", "", "compiling desktop binary", "1. select msvc", true).unwrap();
+            save(
+                "unused-global",
+                "",
+                "some unrelated global recipe",
+                "1. step",
+            )
+            .unwrap();
+            save_scoped(
+                "toolchain-fix",
+                "",
+                "compiling desktop binary",
+                "1. select msvc",
+                true,
+            )
+            .unwrap();
             attach_memory_anchors("toolchain-fix", &["mem-win".into()], true).unwrap();
 
             assert!(standing_prompt_index().is_none());

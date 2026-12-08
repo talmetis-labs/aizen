@@ -1,4 +1,3 @@
-
 use crate::core::convo::ConversationId;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -276,7 +275,6 @@ impl ExecutionContext {
             .clone()
             .unwrap_or_else(|| ConversationId::new("default"))
     }
-
 
     fn with(&self, f: impl FnOnce(&mut Inner)) -> Self {
         let mut next = Inner {

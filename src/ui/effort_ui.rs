@@ -300,8 +300,10 @@ mod tests {
         apply_effort_choice(3);
         assert_eq!(cli_config::load().auto_effort, Some(false));
         assert_eq!(
-            resolve_turn_effort_auto("Add a small helper to format the date in the header component")
-                .as_deref(),
+            resolve_turn_effort_auto(
+                "Add a small helper to format the date in the header component"
+            )
+            .as_deref(),
             Some("low")
         );
         assert_eq!(

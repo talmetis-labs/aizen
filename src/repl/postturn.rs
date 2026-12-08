@@ -1,4 +1,3 @@
-
 use crate::agent;
 use crate::core::endpoint::{http_client, resolve_endpoint};
 use crate::core::types::ToolDef;
@@ -222,8 +221,7 @@ impl LocalLearningContext {
         model: &str,
     ) {
         if self.has_failed_loaded_skills() {
-            self.run_inner(false, history, http, base, key, model)
-                .await;
+            self.run_inner(false, history, http, base, key, model).await;
         }
     }
 
@@ -243,8 +241,7 @@ impl LocalLearningContext {
             return;
         }
         if tokio::time::timeout(CHORE_CALL_TIMEOUT, async {
-            maybe_run_secretary(allow_new_or_persona, history, http, base, key, model, self)
-                .await;
+            maybe_run_secretary(allow_new_or_persona, history, http, base, key, model, self).await;
             if allow_new_or_persona && self.owns_current_workspace() {
                 maybe_evolve_persona(http, base, key, model, self).await;
             }
@@ -339,10 +336,7 @@ fn recent_two_turns_slice(history: &[Message]) -> &[Message] {
     &history[start..]
 }
 
-fn build_skill_learning_context(
-    skills: &[skill::Skill],
-    evidence: &TurnSkillEvidence,
-) -> String {
+fn build_skill_learning_context(skills: &[skill::Skill], evidence: &TurnSkillEvidence) -> String {
     let mut parts = Vec::new();
     if !evidence.loaded_reports.is_empty() {
         let mut s = String::from("Loaded skills this task:\n");
@@ -375,7 +369,9 @@ fn build_skill_learning_context(
             .then(a.key().cmp(b.key()))
     });
     if !ordered.is_empty() {
-        let mut s = String::from("Existing skills (prefer refine/retire by exact key over new duplicates):\n");
+        let mut s = String::from(
+            "Existing skills (prefer refine/retire by exact key over new duplicates):\n",
+        );
         for sk in ordered.into_iter().take(12) {
             let hint = if !sk.when.is_empty() {
                 sk.when.as_str()
@@ -481,10 +477,8 @@ pub(crate) async fn maybe_run_secretary(
     }
     let reason =
         secretary::should_extract(flags, user_text, tool_calls, recovered, authored_persona);
-    let persona_wants = allow_new_or_persona
-        && flags.persona_evolve
-        && flags.persona_active
-        && reason.fires();
+    let persona_wants =
+        allow_new_or_persona && flags.persona_evolve && flags.persona_active && reason.fires();
     if !skill_mode.fires() && !persona_wants {
         return;
     }
@@ -574,8 +568,7 @@ pub(crate) async fn maybe_run_secretary(
         if proposal.retire {
             if let Some(key) = target.as_deref() {
                 let removable = all_skills.iter().any(|sk| {
-                    sk.key() == key
-                        && (sk.origin == skill::SkillOrigin::Project || sk.auto_learned)
+                    sk.key() == key && (sk.origin == skill::SkillOrigin::Project || sk.auto_learned)
                 });
                 if removable && skill::delete(key).unwrap_or(false) {
                     tui::emit_line(
@@ -610,16 +603,14 @@ pub(crate) async fn maybe_run_secretary(
         }
         if allow_new_or_persona {
             let immediate = skill_mode == secretary::SkillLearnMode::Explicit;
-            if let Ok(skill::AutoLearnOutcome::Promoted(slug)) =
-                skill::stage_or_promote_auto_skill(
-                    &proposal.name,
-                    &proposal.when,
-                    &proposal.steps,
-                    &evidence.turn_id,
-                    &evidence.recalled_memory_ids,
-                    immediate,
-                )
-            {
+            if let Ok(skill::AutoLearnOutcome::Promoted(slug)) = skill::stage_or_promote_auto_skill(
+                &proposal.name,
+                &proposal.when,
+                &proposal.steps,
+                &evidence.turn_id,
+                &evidence.recalled_memory_ids,
+                immediate,
+            ) {
                 skill::note_skill_cofire(&slug);
                 tui::emit_line(
                     &style(format!(

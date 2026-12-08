@@ -1,4 +1,3 @@
-
 use crate::agent::prompt_lanes::active_system_prompt_bundle;
 use crate::agent::{self, AgentConfig, StopReason};
 use crate::cli::read_stdin;
@@ -1028,7 +1027,10 @@ fn extract_surface_target_hint(task: &str) -> Option<String> {
                 pos += 1;
             } else if pos + 1 < tokens.len() {
                 let f2 = fold_hint_token(clean_hint_token(tokens[pos + 1]));
-                if matches!((f1.as_str(), f2.as_str()), ("ung", "dung") | ("phan", "mem")) {
+                if matches!(
+                    (f1.as_str(), f2.as_str()),
+                    ("ung", "dung") | ("phan", "mem")
+                ) {
                     pos += 2;
                 }
             }
@@ -1049,7 +1051,9 @@ fn extract_surface_target_hint(task: &str) -> Option<String> {
             let w2 = clean_hint_token(tokens[pos + 1]);
             let f2 = fold_hint_token(w2);
             let w2_cap = w2.chars().next().is_some_and(char::is_uppercase);
-            if is_valid_surface_candidate(w2, &f2) && (w2_cap || (w1_cap && is_known_surface_app(&f2))) {
+            if is_valid_surface_candidate(w2, &f2)
+                && (w2_cap || (w1_cap && is_known_surface_app(&f2)))
+            {
                 return Some(format!("{w1} {w2}"));
             }
         }
@@ -1505,7 +1509,12 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
             audit.apply(&mut msgs);
         }
         if narrow_surface_turn_zero && is_surface_turn_zero_slice(&msgs) {
-            defs.retain(|tool| matches!(tool.function.name.as_str(), "computer_observe" | "computer_act"));
+            defs.retain(|tool| {
+                matches!(
+                    tool.function.name.as_str(),
+                    "computer_observe" | "computer_act"
+                )
+            });
         }
         let image_config = image_config.clone();
         let wire_effort = wire_effort.clone();
@@ -2462,7 +2471,10 @@ mod tests {
             None
         );
         assert_eq!(extract_surface_target_hint("Open README.md"), None);
-        assert_eq!(extract_surface_target_hint("Open https://example.com"), None);
+        assert_eq!(
+            extract_surface_target_hint("Open https://example.com"),
+            None
+        );
         assert_eq!(extract_surface_target_hint("Open the file"), None);
         assert_eq!(extract_surface_target_hint("Open PDF document"), None);
     }
@@ -2481,7 +2493,10 @@ mod tests {
                         arguments: "{}".into(),
                     },
                 }]),
-                Message::tool_result(agent::computer::TURN_ZERO_OBSERVE_ID, "Initial surface view"),
+                Message::tool_result(
+                    agent::computer::TURN_ZERO_OBSERVE_ID,
+                    "Initial surface view",
+                ),
             )
         };
         let mut user = Message::user("Click Send");
@@ -2569,8 +2584,10 @@ mod tests {
         use crate::llm::image_send::ImageSendPolicy;
         use crate::llm::media::{project_messages_for_send, VisionPolicy};
 
-        let destination =
-            crate::llm::media::effective_destination_key("https://api.anthropic.com/v1", "claude-sonnet-4-6");
+        let destination = crate::llm::media::effective_destination_key(
+            "https://api.anthropic.com/v1",
+            "claude-sonnet-4-6",
+        );
         let png = encode_rgba_png(&[10, 20, 30, 255], 1, 1).unwrap();
         let img = ToolImage::from_bytes(
             &png,
@@ -2607,7 +2624,11 @@ mod tests {
         );
 
         let defs = vec![
-            ToolDef::function("computer_observe", "Observe", serde_json::json!({"type":"object"})),
+            ToolDef::function(
+                "computer_observe",
+                "Observe",
+                serde_json::json!({"type":"object"}),
+            ),
             ToolDef::function("computer_act", "Act", serde_json::json!({"type":"object"})),
         ];
 
@@ -2630,9 +2651,15 @@ mod tests {
         assert_eq!(msgs.len(), 5);
         assert_eq!(msgs[2]["role"], "assistant");
         assert!(msgs[2]["content"].is_null());
-        assert_eq!(msgs[2]["tool_calls"][0]["id"], agent::computer::TURN_ZERO_OBSERVE_ID);
+        assert_eq!(
+            msgs[2]["tool_calls"][0]["id"],
+            agent::computer::TURN_ZERO_OBSERVE_ID
+        );
         assert_eq!(msgs[3]["role"], "tool");
-        assert_eq!(msgs[3]["tool_call_id"], agent::computer::TURN_ZERO_OBSERVE_ID);
+        assert_eq!(
+            msgs[3]["tool_call_id"],
+            agent::computer::TURN_ZERO_OBSERVE_ID
+        );
         assert!(msgs[3].get("tool_images").is_none());
         assert_eq!(msgs[4]["role"], "user");
         assert_eq!(msgs[4]["content"][1]["type"], "image_url");

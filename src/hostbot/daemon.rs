@@ -404,11 +404,7 @@ async fn run_serve_turn(
     // and the registry built — BEFORE the prompt bundle: building the registry publishes this lane's
     // live tool surface, which is what the bundle's tool-routing map is generated from.
     crate::agent::lsp::LSP.set_request_timeout(AgentConfig::default().lsp_request_timeout_secs);
-    if automation
-        && !intent_audit
-            .as_ref()
-            .is_some_and(|audit| audit.skips_lsp())
-    {
+    if automation && !intent_audit.as_ref().is_some_and(|audit| audit.skips_lsp()) {
         let _ = crate::agent::lsp::LSP.enable();
     }
     let registry = agent::builtin::default_registry_with_task(

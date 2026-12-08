@@ -1,5 +1,3 @@
-
-
 use crate::core::prompt_safety::threat_scan;
 use crate::core::tokens;
 use crate::core::turn_signals::{self, SignalKind};
@@ -362,7 +360,16 @@ mod tests {
             SkillLearnMode::Repair
         );
         assert_eq!(
-            classify_skill_learning(true, "remember to run cargo test", 3, 2, false, 0, false, false),
+            classify_skill_learning(
+                true,
+                "remember to run cargo test",
+                3,
+                2,
+                false,
+                0,
+                false,
+                false
+            ),
             SkillLearnMode::Explicit
         );
         assert_eq!(

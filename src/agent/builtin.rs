@@ -1,4 +1,3 @@
-
 use crate::agent::tools::{
     FilePreparation, PreparedFootprint, PreparedToolCall, Tool, ToolObservation, ToolRegistry,
     WorkspaceEffect,
@@ -820,7 +819,6 @@ fn canonical_subagent_tool(raw: &str) -> Option<&'static str> {
     }
 }
 
-
 fn write_effect(root: &Path, raw: Option<&str>) -> WorkspaceEffect {
     let Some(raw) = raw else {
         return WorkspaceEffect::OpaqueWorkspace;
@@ -1148,7 +1146,6 @@ fn last_literal_segment(pattern: &str) -> String {
     }
     String::new()
 }
-
 
 struct WalkOutcome {
     paths: Vec<PathBuf>,
@@ -1487,7 +1484,6 @@ impl Tool for SessionRecall {
         crate::core::session_store::session_digest(args.get("name").and_then(|v| v.as_str()))
     }
 }
-
 
 struct FileRead {
     root: PathBuf,
@@ -2193,7 +2189,6 @@ fn budget_view(content: &str, path: &str, max_lines: usize, max_bytes: usize) ->
     }
 }
 
-
 struct FileGlob {
     root: PathBuf,
 }
@@ -2385,7 +2380,6 @@ impl Tool for FileGlob {
         ))
     }
 }
-
 
 const PREPARED_EDIT_MAX_BYTES: usize = 4 * 1024 * 1024;
 
@@ -2905,7 +2899,6 @@ impl Tool for FileEdit {
     }
 }
 
-
 pub(crate) fn plan_write_proof(
     call: &PreparedToolCall,
 ) -> Option<&std::sync::Arc<crate::agent::planning_write::PlanWriteProof>> {
@@ -3339,7 +3332,6 @@ impl Tool for FileWrite {
         self.write_prepared(&prepared)
     }
 }
-
 
 struct FileMove {
     root: PathBuf,
@@ -3784,7 +3776,6 @@ impl FileMove {
         Ok(format!("moved {kind} {from} → {to}"))
     }
 }
-
 
 fn stash_path(p: &Path) -> PathBuf {
     static STASH_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -4349,7 +4340,6 @@ fn diff_preview(before: &str, after: &str, base_line: usize) -> String {
     }
     out.trim_end_matches('\n').to_string()
 }
-
 
 fn shell_restore_preflight(command: &str, ctx: Option<&ExecutionContext>) -> Result<bool> {
     if !crate::agent::cmd_guard::delegated_restore_command(command) {
@@ -5070,7 +5060,6 @@ pub(crate) fn drain<R: std::io::Read>(pipe: Option<R>) -> String {
     out
 }
 
-
 const GIT_INSPECT_TIMEOUT: Duration = crate::core::git_ops::INSPECT_TIMEOUT;
 
 const GIT_INSPECT_MAX_CHARS: usize = 20_000;
@@ -5322,7 +5311,6 @@ fn git_inspect_result(
     Ok(out.trim_end().to_string())
 }
 
-
 struct SkillLoad {
     scoped_tools: Option<HashSet<String>>,
 }
@@ -5375,7 +5363,6 @@ impl Tool for SkillLoad {
     }
 }
 
-
 struct SkillSave;
 impl Tool for SkillSave {
     fn name(&self) -> &str {
@@ -5422,7 +5409,6 @@ impl Tool for SkillSave {
     }
 }
 
-
 struct SkillRefine;
 impl Tool for SkillRefine {
     fn name(&self) -> &str {
@@ -5464,7 +5450,6 @@ impl Tool for SkillRefine {
     }
 }
 
-
 struct SkillForget;
 impl Tool for SkillForget {
     fn name(&self) -> &str {
@@ -5503,7 +5488,6 @@ impl Tool for SkillForget {
         }
     }
 }
-
 
 struct PersonaCreate;
 impl Tool for PersonaCreate {
