@@ -1,11 +1,17 @@
-//! Guarded skill storage and recoverable multi-path mutations. This is not a universal atomic
-//! directory transaction: cooperating readers/writers take the store lock and recover the intent.
 use super::{Skill, SkillLayout, SkillLocation, SkillOrigin, SkillProvenance};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct SkillState {
@@ -15,6 +21,16 @@ pub(crate) struct SkillState {
     pub updated: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<SkillProvenance>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub successes: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub failures: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_learned: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memory_ids: Vec<String>,
 }
 
 impl SkillState {
@@ -25,8 +41,55 @@ impl SkillState {
             uses: sk.uses,
             updated: sk.updated.clone(),
             provenance: sk.provenance.clone(),
+            successes: sk.successes,
+            failures: sk.failures,
+            last_outcome: sk.last_outcome.clone(),
+            auto_learned: sk.auto_learned,
+            memory_ids: sk.memory_ids.clone(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub(crate) struct CandidateStore {
+    #[serde(default)]
+    pub items: Vec<SkillCandidate>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SkillCandidate {
+    pub slug: String,
+    pub when: String,
+    pub steps: String,
+    pub occurrences: u32,
+    pub last_turn_id: String,
+    pub updated: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memory_ids: Vec<String>,
+}
+
+pub(crate) fn candidates_path(root: &Path) -> PathBuf {
+    root.join(".state").join("candidates.json")
+}
+
+pub(crate) fn read_candidates(root: &Path) -> Result<CandidateStore> {
+    let path = candidates_path(root);
+    if !exists(&path)? {
+        return Ok(CandidateStore::default());
+    }
+    if fs::symlink_metadata(&path)?.len() > 1024 * 1024 {
+        bail!("skill candidate store exceeds 1 MiB");
+    }
+    let store: CandidateStore = serde_json::from_slice(&fs::read(&path)?)
+        .with_context(|| format!("invalid candidate store {}", path.display()))?;
+    Ok(store)
+}
+
+pub(crate) fn write_candidates(root: &Path, store: &CandidateStore) -> Result<()> {
+    let path = candidates_path(root);
+    ensure_dir(&root.join(".state"))?;
+    guard(&path)?;
+    crate::core::persist::atomic_write(&path, &serde_json::to_vec_pretty(store)?)
 }
 
 pub(crate) fn absolute(path: &Path) -> PathBuf {
@@ -72,9 +135,6 @@ pub(crate) fn validate_component(component: &str) -> Result<()> {
     Ok(())
 }
 
-/// Reject links/reparse points in every existing ancestor, including configured HOME/root paths.
-/// This preflight cannot defend against an unrelated process swapping an ancestor after the check;
-/// the store lock coordinates Aizen processes, not hostile operating-system users.
 pub(crate) fn guard(path: &Path) -> Result<()> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -163,7 +223,6 @@ pub(crate) fn lock(root: &Path) -> Result<crate::core::repo_lock::RepoTxnLock> {
     Ok(lock)
 }
 
-/// Called by readers only on an existing writable root; absent stores stay absent.
 pub(crate) fn read_lock(root: &Path) -> Result<Option<crate::core::repo_lock::RepoTxnLock>> {
     if !exists(root)? {
         return Ok(None);
@@ -213,7 +272,6 @@ pub(crate) fn location(
         if !fs::symlink_metadata(&bundle)?.is_dir() || !fs::symlink_metadata(&entry)?.is_file() {
             bail!("invalid skill bundle: {}", bundle.display());
         }
-        // Validate all resources without following links; nested Markdown remains a resource.
         validate_tree(&bundle)?;
         return Ok(Some(SkillLocation {
             slug: slug.to_string(),
@@ -262,7 +320,6 @@ pub(crate) fn keys(root: &Path, global: bool) -> Result<Vec<String>> {
         } else {
             name
         };
-        // Discovery never remaps an unsafe filesystem identity to somebody else's slug.
         if !key.is_empty() && super::sanitize_name(key) == key {
             keys.insert(key.to_string());
         }
@@ -313,8 +370,6 @@ pub(crate) fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
     copy_tree_document(source, destination, None)
 }
 
-/// Write a replacement entry while copied directories are still writable, then restore their
-/// original modes bottom-up. This supports owner-read-only bundles without widening live modes.
 pub(crate) fn copy_refined_bundle(
     source: &Path,
     destination: &Path,
@@ -340,8 +395,6 @@ fn copy_tree_document(source: &Path, destination: &Path, replacement: Option<&[u
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                // Keep restrictive group/other permissions while guaranteeing owner access during
-                // construction, even under an unusually restrictive umask.
                 fs::set_permissions(
                     destination,
                     fs::Permissions::from_mode(metadata.permissions().mode() | 0o700),
@@ -385,8 +438,6 @@ pub(crate) fn remove_owned(path: &Path) -> Result<()> {
     if !exists(path)? {
         return Ok(());
     }
-    // Validate links independently of import byte limits: a transaction can temporarily hold both
-    // the old and replacement 64-MiB bundles, and rejected oversized staging must be removable.
     fn preflight(path: &Path, depth: usize, count: &mut usize) -> Result<()> {
         guard(path)?;
         *count += 1;
@@ -482,8 +533,6 @@ pub(crate) fn stage_owned(root: &Path, path: &Path, prefix: &str) -> Result<()> 
     Ok(())
 }
 
-/// Remove preparation leftovers only when no durable intent references them. If recovery could
-/// not finish, leave the journal and its resources together for the next guarded reader.
 pub(crate) struct StageCleanup {
     root: PathBuf,
     staging: PathBuf,
@@ -594,8 +643,6 @@ pub(crate) fn transact(root: &Path, staging: &Path, moves: Vec<Move>) -> Result<
     })();
     match result {
         Ok(()) => {
-            // A committed mutation stays committed even if cleanup is interrupted. The next reader
-            // retries cleanup; never report a rollback when the commit marker reached disk.
             let _ = recover(root);
             Ok(())
         }
@@ -606,13 +653,6 @@ pub(crate) fn transact(root: &Path, staging: &Path, moves: Vec<Move>) -> Result<
     }
 }
 
-/// Rename a store entry, temporarily restoring owner-write on a directory that needs it.
-///
-/// Renaming a DIRECTORY rewrites its `..` entry, so both Linux and macOS refuse it while the
-/// directory itself is read-only. A skill bundle may legitimately be owner-read-only (0o500), and
-/// moving it into `.archive` — or rolling it back — must still work. The write bit is added only
-/// for the duration of the rename and the original mode is restored at the destination, so the
-/// live and archived trees keep the modes they arrived with.
 fn rename_preserving_modes(source: &Path, destination: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -705,7 +745,6 @@ pub(crate) fn recover(root: &Path) -> Result<()> {
                     rename_preserving_modes(&source, &destination)?;
                     sync_dirs(&source, &destination);
                 }
-                // Recovery itself may have been killed after this rename but before decrementing.
                 (false, true) => {}
                 _ => bail!("skill rollback paths changed; refusing overwrite"),
             }
@@ -730,7 +769,6 @@ pub(crate) fn unique_archive(root: &Path, preferred: &str) -> Result<String> {
         if collision(&archive, &key).is_ok() {
             return Ok(key);
         }
-        // Ensure link/permission failures are not silently treated as ordinary name collisions.
         guard(&archive.join(&key))?;
         guard(&archive.join(format!("{key}.md")))?;
         guard(&state_path(&archive, &key))?;
@@ -855,7 +893,6 @@ mod tests {
             fs::read(destination.join("nested/asset.bin")).unwrap(),
             [0, 255, 128]
         );
-        // Restore write permission only for fixture cleanup, never for the copied production tree.
         for tree in [&source, &destination] {
             fs::set_permissions(tree.join("nested"), fs::Permissions::from_mode(0o700)).unwrap();
         }

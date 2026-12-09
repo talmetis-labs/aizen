@@ -26,6 +26,18 @@ pub(crate) fn resolve_turn_effort(line: &str) -> Option<String> {
     cli_config::load().reasoning_effort.clone()
 }
 
+pub(crate) fn resolve_turn_effort_auto(line: &str) -> Option<String> {
+    if cli_config::ultimate_enabled() {
+        return Some("max".to_string());
+    }
+    let adaptive = cli_config::adaptive_effort_enabled();
+    Some(
+        crate::core::effort::classify_effort_with(line, adaptive)
+            .map(|e| e.as_str().to_string())
+            .unwrap_or_else(|| "low".to_string()),
+    )
+}
+
 /// The effort chip the HUD's model segment carries: `model·auto`, tinted by the rung the turn
 /// resolved to (low/medium = dim silver · high/xhigh = gold · max = salmon, like the slider's
 /// tier colours) — auto-detection is the mode the user sees, the rung is the provider's detail.
@@ -280,5 +292,25 @@ mod tests {
     fn the_named_top_stop_is_the_rails_last_one() {
         assert_eq!(ULTIMATE, tui::E_TIERS.len() - 1);
         assert_eq!(tui::E_TIERS[ULTIMATE], "ultimate");
+    }
+
+    #[test]
+    fn resolve_turn_effort_auto_ignores_auto_effort_toggle_and_defaults_to_low() {
+        let _g = isolated("auto-fn");
+        apply_effort_choice(3);
+        assert_eq!(cli_config::load().auto_effort, Some(false));
+        assert_eq!(
+            resolve_turn_effort_auto(
+                "Add a small helper to format the date in the header component"
+            )
+            .as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            resolve_turn_effort_auto("think hard about this API").as_deref(),
+            Some("high")
+        );
+        apply_effort_choice(ULTIMATE);
+        assert_eq!(resolve_turn_effort_auto("hi").as_deref(), Some("max"));
     }
 }

@@ -1,13 +1,3 @@
-//! The built-in tool surface (H3). Five orthogonal tools the agent loop advertises:
-//! `memory_search` (the brain), `file_read`/`file_glob` (read-only), `file_edit`/`shell_run`
-//! (destructive → approval-gated by the loop).
-//!
-//! Paths: `root` (captured at registry-build time) is the anchor for resolving RELATIVE paths, so
-//! tools stay testable against a temp dir without mutating the process-global cwd. The workspace
-//! CONFINEMENT boundary was removed by user request — file/shell ops may now reach paths anywhere
-//! on disk (a relative path still resolves under `root`; `../` and absolute paths escape freely).
-//! SECURITY trade-off: agent-read web/tool content can now steer a write to an arbitrary path.
-
 use crate::agent::tools::{
     FilePreparation, PreparedFootprint, PreparedToolCall, Tool, ToolObservation, ToolRegistry,
     WorkspaceEffect,
@@ -31,27 +21,12 @@ use std::time::{Duration, Instant};
 mod git_native_tools;
 pub(crate) use git_native_tools::prepared_git_native_worker;
 
-/// Default wall-clock cap for `shell_run` (a hung command must never freeze the agent loop).
 const SHELL_TIMEOUT_SECS: u64 = 120;
 
-/// Env override for the `shell_run` cap. 120s is right for a test run and wrong for a cold
-/// `cargo build` on a big workspace — a fixed ceiling turns "slow" into "killed", and the model then
-/// retries the same command, paying the full wait twice. Clamped to a sane band so a typo cannot
-/// disable the ceiling that keeps the loop responsive.
 const SHELL_TIMEOUT_ENV: &str = "AIZEN_SHELL_TIMEOUT_SECS";
 
-/// How long to wait for the drain threads AFTER the child is gone.
-///
-/// This is the fix for a confirmed hang: on Windows `kill()` reaps only the `cmd.exe` wrapper, and a
-/// surviving grandchild still holds the inherited write end of our pipes, so `read_to_end` never sees
-/// EOF. The old code called `join()` unconditionally and could block forever — measured still blocked
-/// 12s after a kill, against a 45s sleeper. Tree-kill removes the cause; this bound means even an
-/// exotic case (a descendant we could not contain, a pipe inherited by an unrelated process) costs
-/// two seconds and a partial-output note instead of the whole session.
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
-/// Resolve the `shell_run` wall-clock cap: env override, else the sandbox config's
-/// `limits.wall_seconds`, else the default. All clamped 10s..=3600s.
 fn shell_timeout_secs() -> u64 {
     std::env::var(SHELL_TIMEOUT_ENV)
         .ok()
@@ -65,22 +40,14 @@ fn shell_timeout_secs() -> u64 {
         .unwrap_or(SHELL_TIMEOUT_SECS)
 }
 
-/// How often to say which command is still running. The working pill already animates and counts
-/// elapsed seconds, so plain liveness is covered; what it cannot show is *which* command is out and
-/// how close the ceiling is — and without that a slow build and a wedged process look identical.
 const SLOW_NOTE_EVERY_SECS: u64 = 30;
 
-/// Note a still-running command into the transcript — but ONLY for interactive top-level turns
-/// where the progress is visible. A delegated child (quiet, trace_visible=false) must not write
-/// into the parent transcript; its live status is visible through the orchestration board instead.
 fn note_slow_command(command: &str, waited: u64, cap: u64) {
-    // Suppress for delegated quiet children.
     if let Some(ctx) = crate::core::exec_ctx::current() {
         if !ctx.trace_visible() {
             return;
         }
     }
-    // One line, command clipped: a 300-char pipeline would wrap and push the transcript around.
     let mut label: String = command.trim().chars().take(60).collect();
     if command.trim().chars().count() > 60 {
         label.push('…');
@@ -90,33 +57,12 @@ fn note_slow_command(command: &str, waited: u64, cap: u64) {
     ));
 }
 
-/// Prefix a write tool returns when the target already held byte-identical content — so nothing
-/// was written to disk. The agent loop keys off this exact prefix (`turn_made_edits`) to NOT arm
-/// the verify gate for a no-op (an unchanged tree can't have broken), and the thrash guard sees it
-/// as "not an edit" so a model re-writing the same bytes climbs to a stop instead of looping.
 pub(crate) const NOOP_WRITE_PREFIX: &str = "no change (identical content)";
 
-/// `file_read` budget: a WHOLE-file read over EITHER cap returns a head+tail preview with a loud
-/// marker (so the model knows it has a partial view). A range/numbered read is NEVER bounded. Small
-/// files (the common case) stay byte-exact so `old_string` round-trips. `0` disables a cap.
 const FILE_READ_MAX_LINES: usize = 2000;
-/// The ONE read budget. `file_read` is the only authority on how much of a file the model sees:
-/// the loop no longer re-cuts its output (see `agent::is_self_budgeted`), so this number is what
-/// actually reaches the model — roughly the 12 k-char window the loop used to keep, with a little
-/// headroom, and every cut it makes is contiguous and marked with the lines it left out.
 const FILE_READ_MAX_BYTES: usize = 16_000;
-/// Soft threshold (well below the hard `FILE_READ_MAX_LINES` budget): a WHOLE-file read of a
-/// SOURCE file longer than this earns a one-line hint to prefer `lsp_document_symbols` + `read_symbol`
-/// — the single biggest token sink in a real task is reading whole files the model only needs one
-/// item from, re-sent in history every loop. Advisory only (the full content still follows); the
-/// prompt already says "read the slice you need", but nothing applied pressure at call time.
 const FILE_READ_SYMBOL_HINT_LINES: usize = 400;
 
-/// The retrieval-first hint for a whole-file read, or `None` when it wouldn't help. Pure (no I/O /
-/// globals) so the policy is unit-testable: a hint fires only when the file is SOURCE (`is_code` —
-/// a language server exists for its extension, so the symbol tools actually work), the LSP surface
-/// is live (`lsp_on` — else the tools it names aren't registered), and the read is a long whole-file
-/// pull (`line_count` in the soft-hint band, under the hard budget where `budget_view` already warns).
 fn whole_file_symbol_hint(is_code: bool, lsp_on: bool, line_count: usize) -> Option<String> {
     if is_code
         && lsp_on
@@ -133,29 +79,11 @@ fn whole_file_symbol_hint(is_code: bool, lsp_on: bool, line_count: usize) -> Opt
     }
 }
 
-/// The live top-level tool surface, published once the session's registry is built. The skills
-/// index consults it to hide any skill whose `requires:` tool is absent from this build/session
-/// (e.g. `browser_*` when `--features browser` is off, or MCP tools when no server is configured).
-/// `None` until published → the filter is a no-op (show all), so the unit tests and the offline
-/// `aizen skill` path are unaffected.
-/// Stored in ADVERTISED order, not as a set: the system prompt's tool-routing map is generated from
-/// this list and must name tools in the same order the request's `tools` array carries them.
-/// DEFERRED tools (schema reached via `tool_search`) are deliberately absent — the map may only
-/// name what the request advertises.
 static ACTIVE_TOOL_NAMES: Lazy<Mutex<Option<Vec<String>>>> = Lazy::new(|| Mutex::new(None));
 
-/// The DEFERRED half of the surface: tool names + per-server counts, published beside
-/// [`ACTIVE_TOOL_NAMES`]. Names feed the skills `requires:` gate (a deferred tool is callable, so
-/// a skill needing it still applies); counts feed the prompt's deferred-integrations note.
 static DEFERRED_TOOL_SURFACE: Lazy<Mutex<Option<crate::agent::tools::DeferredSurface>>> =
     Lazy::new(|| Mutex::new(None));
 
-/// Publish the live tool surface (idempotent). ONLY the top-level registry calls this — never the
-/// smaller `role_registry`, so the set is never wrongly shrunk when a sub-agent assembles a prompt.
-///
-/// The deferred half is published only while `tool_search` survived the toolset filter: deferred
-/// tools without their discovery tool are unreachable, and advertising unreachable tools in the
-/// prompt is exactly the drift the routing map exists to prevent.
 pub(crate) fn publish_active_tools(r: &ToolRegistry) {
     *ACTIVE_TOOL_NAMES.lock().unwrap_or_else(|e| e.into_inner()) = Some(r.advertised_names());
     let deferred = if r.get("tool_search").is_some() {
@@ -168,9 +96,6 @@ pub(crate) fn publish_active_tools(r: &ToolRegistry) {
         .unwrap_or_else(|e| e.into_inner()) = deferred;
 }
 
-/// The published live tool surface in advertised order, or `None` if no session registry has been
-/// built yet. This is what the top-level system prompt's routing map is generated from, which is why
-/// the order matters: the prompt and the request's `tools` array must agree name-for-name.
 pub fn active_tool_surface() -> Option<Vec<String>> {
     ACTIVE_TOOL_NAMES
         .lock()
@@ -178,9 +103,6 @@ pub fn active_tool_surface() -> Option<Vec<String>> {
         .clone()
 }
 
-/// The published live tool surface as a set, for membership tests (the `<skills>` index filter).
-/// Includes DEFERRED tool names: a deferred tool is callable once discovered through `tool_search`,
-/// so a skill that `requires:` one must not be hidden by the deferral.
 pub fn active_tool_names() -> Option<HashSet<String>> {
     let mut set: HashSet<String> = active_tool_surface()?.into_iter().collect();
     if let Some((names, _)) = DEFERRED_TOOL_SURFACE
@@ -193,11 +115,6 @@ pub fn active_tool_names() -> Option<HashSet<String>> {
     Some(set)
 }
 
-/// The prompt block for the DEFERRED surface, or `None` when nothing is deferred (the common case
-/// — zero bytes added). Appended to the top-level prompt's dynamic lane right after the routing
-/// map, whose "these are the only tools" claim it narrows: deferred integrations exist, and
-/// `tool_search` is the door. Byte-stable across turns of one session (same surface ⇒ same string),
-/// so it costs no cache churn.
 pub fn deferred_tools_note() -> Option<String> {
     let guard = DEFERRED_TOOL_SURFACE
         .lock()
@@ -205,9 +122,6 @@ pub fn deferred_tools_note() -> Option<String> {
     guard.as_ref().map(deferred_tools_note_for)
 }
 
-/// The note text for one deferred surface. Built-in deferred tools are NAMED (there are a dozen
-/// and the model must know `skill_save` exists to ask for it); MCP tools are counted per server
-/// (there can be hundreds). Byte-stable for a stable surface.
 pub(crate) fn deferred_tools_note_for(surface: &crate::agent::tools::DeferredSurface) -> String {
     let (names, by_origin) = surface;
     let builtin: Vec<&str> = names
@@ -250,19 +164,12 @@ pub(crate) fn deferred_tools_note_for(surface: &crate::agent::tools::DeferredSur
     s
 }
 
-/// Swap the published surface, returning the previous value — TESTS ONLY.
-///
-/// The surface is process-global (one session, one registry), so a test that builds a real registry
-/// would otherwise leak a tool-routing block into every prompt assembled by whatever test runs next.
-/// Callers save, act, and restore.
 #[cfg(test)]
 pub(crate) fn swap_active_tools_for_test(next: Option<Vec<String>>) -> Option<Vec<String>> {
     let mut g = ACTIVE_TOOL_NAMES.lock().unwrap_or_else(|e| e.into_inner());
     std::mem::replace(&mut *g, next)
 }
 
-/// Swap the published DEFERRED surface — TESTS ONLY (same save/act/restore discipline as
-/// [`swap_active_tools_for_test`], same reason: process-global state).
 #[cfg(test)]
 pub(crate) fn swap_deferred_tools_for_test(
     next: Option<crate::agent::tools::DeferredSurface>,
@@ -273,9 +180,6 @@ pub(crate) fn swap_deferred_tools_for_test(
     std::mem::replace(&mut *g, next)
 }
 
-/// Resolve + canonicalize the working-directory root — the base that relative file/shell paths
-/// resolve against (NOT a hard boundary: `confine` no longer rejects paths that escape it, so an
-/// absolute or `../` path may reach elsewhere on disk — see [`confine`]).
 fn resolve_root() -> Result<PathBuf> {
     let root = crate::core::exec_ctx::current()
         .and_then(|ctx| {
@@ -291,9 +195,6 @@ fn resolve_root() -> Result<PathBuf> {
     Ok(root)
 }
 
-/// The built-in tools rooted at `root`. Shared by the top-level registry and the `coder`
-/// sub-agent role, and by the task suite (`bench tasks`), which wants the real surface minus the
-/// `task`/`workflow` dispatchers.
 pub(crate) fn default_registry_in(root: &Path) -> ToolRegistry {
     local_registry(root, true)
 }
@@ -309,7 +210,6 @@ fn local_registry(root: &Path, connect_mcp: bool) -> ToolRegistry {
     registry_for_browser(root, browser_configured, connect_mcp)
 }
 
-/// No integration discovery or delegation is constructed on this path.
 pub(super) fn planning_registry(
     root: &Path,
     policy: &crate::core::session_control::ExecutionPolicy,
@@ -346,9 +246,6 @@ fn registry_for_browser(root: &Path, browser_configured: bool, connect_mcp: bool
     #[cfg(not(feature = "browser"))]
     let _ = browser_configured;
     use crate::agent::web_tools::{WebCrawl, WebFetch, WebSearch};
-    // Registry construction happens exactly once per fresh top-level user turn. Apply any deferred
-    // MCP `tools/list_changed` notification here — never from inside an agent run — so the model's
-    // advertised tool schemas remain pinned for the duration of that run.
     crate::agent::mcp::prepare_fresh_turn();
     let mut r = ToolRegistry::new();
     crate::plugin::tools::register(&mut r);
@@ -361,8 +258,6 @@ fn registry_for_browser(root: &Path, browser_configured: bool, connect_mcp: bool
     r.register(Box::new(crate::agent::image_read::ReferenceRead::new(
         root.to_path_buf(),
     )));
-    // Top-level only, like the `<sessions>` block that advertises it: a sub-agent serves one
-    // stated task and has no business rummaging through the user's other conversations.
     r.register(Box::new(SessionRecall));
     r.register(Box::new(GitInspect::new(root.to_path_buf())));
     r.register(Box::new(FileRead::new(root.to_path_buf())));
@@ -370,8 +265,6 @@ fn registry_for_browser(root: &Path, browser_configured: bool, connect_mcp: bool
     r.register(Box::new(crate::agent::search::SearchFiles::new(
         root.to_path_buf(),
     )));
-    // Semantic chunk search over the `/init` index (read-only). Self-errors with "run /init" when
-    // the index is missing, so it's safe to always advertise.
     r.register(Box::new(crate::agent::codebase::CodebaseSearch));
     r.register(Box::new(WebSearch));
     r.register(Box::new(WebFetch));
@@ -379,26 +272,15 @@ fn registry_for_browser(root: &Path, browser_configured: bool, connect_mcp: bool
     register_skill_load(&mut r);
     register_skill_registry(&mut r);
     register_telegram(&mut r);
-    // `bot_admin` (host/persona extra bots on the owner's word) is TOP-LEVEL ONLY — never in
-    // `subagent_read_only_base`, so a specialist sub-agent can't touch bot config.
     register_bot_admin(&mut r);
     register_notify(&mut r);
-    // Explicit per-owner undo belongs only to the coordinating parent's full registry.
     r.register(Box::new(crate::agent::native_undo::NativeOwnerUndo::new(
         root.to_path_buf(),
     )));
-    // Git history changes are a coordinating-parent capability, never a specialist grant.
     r.register(Box::new(crate::agent::git_change::GitChange::new(
         root.to_path_buf(),
     )));
-    // Who else is editing this repository right now. Top-level only, and not because it is unsafe
-    // (it is read-only): a sub-agent's writes are attributed to the SESSION that spawned it, so the
-    // overlap warning it would need already surfaces on this window's turn. Registering it in
-    // `subagent_read_only_base` would pay its schema on every delegated run for an answer the parent
-    // is the one acting on.
     r.register(Box::new(crate::features::coop::TeamStatus));
-    // Coordinating-parent write tools. Optional Memory provider tools are registered separately;
-    // the sub-agent base does not grant access to the persistent Memory provider.
     r.register(Box::new(FileEdit::new(root.to_path_buf())));
     r.register(Box::new(FileWrite::new(root.to_path_buf())));
     r.register(Box::new(FileMove::new(root.to_path_buf())));
@@ -406,26 +288,14 @@ fn registry_for_browser(root: &Path, browser_configured: bool, connect_mcp: bool
     r.register(Box::new(SkillSave));
     register_skill_refine(&mut r);
     register_skill_forget(&mut r);
-    // Top-level only (NOT in role sub-agents) — the in-session todo list is shared with the user's
-    // scroll region, so a sub-agent must not clobber it. `role_registry` builds its own scratch list.
     r.register(Box::new(crate::agent::todo::TodoWrite));
-    // `process` IS granted to the shell-capable sub-agent roles (see `role_registry`): its pool is
-    // keyed by execution scope, so a child sees only the handles it started.
     r.register(Box::new(crate::agent::process::Process::new(
         root.to_path_buf(),
     )));
-    // `clarify` yields the turn back to the interactive user — meaningless inside an autonomous
-    // sub-agent (no user to answer), so it stays top-level only, like todo/process.
     r.register(Box::new(crate::agent::clarify::Clarify));
-    // `goal_complete` is the DONE-signal for goal mode (`/goal <text>`). Gated on `goal::is_armed()`
-    // so ordinary chat/agent turns never pay its schema cost; top-level only (a sub-agent has no
-    // goal of its own to declare complete), just like clarify/todo/process.
     if crate::agent::goal::is_armed() {
         r.register(Box::new(crate::agent::goal::GoalComplete));
     }
-    // LSP navigation + diagnostics + symbolic edit (top-level only). Default ON + lazy: the
-    // manager is armed at session start; tools register when `LSP.is_enabled()` (still true after
-    // `/lsp on`, false after `/lsp off`). Sub-agents use `subagent_read_only_base` and never get it.
     if crate::agent::lsp::LSP.is_enabled() {
         r.register(Box::new(crate::agent::lsp::tools::LspReferences::new(
             root.to_path_buf(),
@@ -454,19 +324,16 @@ fn registry_for_browser(root: &Path, browser_configured: bool, connect_mcp: bool
         r.register(Box::new(crate::agent::lsp::tools::SymbolInsert::new(
             root.to_path_buf(),
         )));
-        // The ranked codebase skeleton rides the LSP gate too (its symbols come from the servers).
         r.register(Box::new(crate::agent::repo_map::RepoMap::new(
             root.to_path_buf(),
         )));
     }
-    // Read configured MCP names only. Discovery connects just the server the task needs.
     if connect_mcp {
         crate::agent::mcp::register_discovery(&mut r, root);
     }
     r.register(Box::new(crate::agent::image_read::ImageRead::new(
         root.to_path_buf(),
     )));
-    // Lazy attach-only CDP client. No dead schemas without an explicitly configured target.
     #[cfg(feature = "browser")]
     if browser_configured {
         crate::agent::browser::register_browser_tools(&mut r);
@@ -475,41 +342,29 @@ fn registry_for_browser(root: &Path, browser_configured: bool, connect_mcp: bool
     r
 }
 
-/// Advertise `skill_load` only when at least one skill exists (else it'd be a dead tool with an
-/// empty `<skills>` index). Available to every registry.
 fn register_skill_load(r: &mut ToolRegistry) {
     if crate::skills::has_any() {
         r.register(Box::new(SkillLoad { scoped_tools: None }));
     }
 }
 
-/// Advertise `skill_refine` only when at least one skill exists — you can't refine what isn't there,
-/// so it'd be pure schema-token cost on a fresh install. Destructive (rewrites + archives a skill),
-/// so it rides only the AUTHORING scopes (top-level + coder/specialist), never the read-only base.
 fn register_skill_refine(r: &mut ToolRegistry) {
     if r.get("skill_load").is_some() {
         r.register(Box::new(SkillRefine));
     }
 }
 
-/// Advertise `skill_forget` only when at least one skill exists, and only at TOP LEVEL — the same
-/// posture as `memory_forget`: retiring a procedure is a curation decision about the user's own
-/// curriculum, which a focused sub-agent has no business making mid-task.
 fn register_skill_forget(r: &mut ToolRegistry) {
     if r.get("skill_load").is_some() {
         r.register(Box::new(SkillForget));
     }
 }
 
-/// The agentskill.sh marketplace tools (`skill_search`/`skill_install`) — ALWAYS available (their
-/// whole point is finding a skill when you have none locally). Every registry.
 fn register_skill_registry(r: &mut ToolRegistry) {
     r.register(Box::new(crate::skills::registry::SkillSearch));
     r.register(Box::new(crate::skills::registry::SkillInstall));
 }
 
-/// Advertise the Telegram tools only when a bot token + allowed chat are configured (otherwise
-/// they'd be dead tools that just error). Available to every registry.
 fn register_telegram(r: &mut ToolRegistry) {
     if crate::hostbot::platforms::telegram::is_configured() {
         r.register(Box::new(crate::hostbot::platforms::telegram::TelegramSend));
@@ -517,34 +372,18 @@ fn register_telegram(r: &mut ToolRegistry) {
     }
 }
 
-/// Advertise the `bot_admin` tool only when Telegram is configured — it manages the extra bots this
-/// daemon hosts (add/remove/set-persona from a chat message). Top-level only: NOT added to
-/// `subagent_read_only_base`/`canonical_subagent_tool`, so a specialist sub-agent can't touch the
-/// bot registry or write tokens to config.
 fn register_bot_admin(r: &mut ToolRegistry) {
     if crate::hostbot::platforms::telegram::is_configured() {
         r.register(Box::new(crate::hostbot::platforms::telegram::BotAdmin));
     }
 }
 
-/// Advertise the `notify` broadcast tool only when at least one outbound channel (Discord / Slack /
-/// webhook) is configured — otherwise it'd be a dead tool that just errors. Every registry.
 fn register_notify(r: &mut ToolRegistry) {
     if crate::channels::notify::any_configured() {
         r.register(Box::new(crate::channels::notify::Notify));
     }
 }
 
-/// The default registry PLUS the `task` sub-agent dispatch tool (top level, depth 0). The task
-/// tool needs the chat creds so a spawned sub-agent can call the model itself.
-///
-/// `persona_create` lives ONLY here (the top-level user-facing path), never in `role_registry`:
-/// a coder/tester/reviewer sub-agent has no business minting characters.
-///
-/// `root`: the directory the file/shell tools resolve relative paths against. `None` ⇒ the process
-/// cwd (the REPL and one-shot CLI, where cwd IS the project). The `serve` daemon passes its LANE's
-/// own root, because lanes run concurrently — a cwd read would hand one bot the directory another
-/// bot happens to be working in.
 pub fn default_registry_with_task(
     client: reqwest::Client,
     base_url: String,
@@ -581,8 +420,6 @@ pub(crate) fn registry_with_task(
     connect_mcp: bool,
 ) -> Result<ToolRegistry> {
     let root = match root {
-        // A lane-supplied root is canonicalized so tools and writer leases
-        // all key off ONE spelling of the directory.
         Some(r) => r.canonicalize().unwrap_or(r),
         None => resolve_root()?,
     };
@@ -596,7 +433,6 @@ pub(crate) fn registry_with_task(
         publish_active_tools(&registry);
         return Ok(registry);
     }
-    // Decided before `base_url` moves into the delegation tools below.
     let lean = crate::core::cli_config::lean_tools_enabled(&base_url);
     let mut r = local_registry(&root, connect_mcp);
     crate::agent::computer::register(&mut r);
@@ -611,10 +447,6 @@ pub(crate) fn registry_with_task(
         0,
         context_window,
     )));
-    // The model-callable fan-out primitive is available by default: hiding it left a normal install
-    // with only the single-child `task` tool, so broad work collapsed into one oversized coder. An
-    // explicit `workflow_tool: false` remains the opt-out for users who prefer the smaller schema;
-    // the delegation toolset filter below can also remove the whole orchestration surface.
     if should_register_workflow() {
         r.register(Box::new(crate::agent::workflow_tool::WorkflowTool::new(
             client,
@@ -628,9 +460,6 @@ pub(crate) fn registry_with_task(
         )));
     }
     crate::agent::toolsets::apply_toolset_filter(&mut r);
-    // The rarely-used built-ins ride behind `tool_search` instead of on every request; which ones
-    // depends on the conversation's shape (widest turn so far), so the list stays byte-stable.
-    // Discovery advertises matched schemas before dispatch on strict gateways too.
     if crate::agent::computer::bound() && r.get("computer_observe").is_some() {
         for name in r.advertised_names() {
             if !crate::agent::computer::surface_tool(&name) {
@@ -641,7 +470,6 @@ pub(crate) fn registry_with_task(
     } else if lean {
         defer_builtins_for_shape(&mut r, crate::core::turn_shape::conversation_shape());
     }
-    // Publish the live surface so the `<skills>` index can hide skills that `require:` an absent tool.
     publish_active_tools(&r);
     Ok(r)
 }
@@ -671,8 +499,6 @@ pub(crate) fn advertise_workspace_tools_for_surface(r: &mut ToolRegistry) {
     publish_active_tools(r);
 }
 
-/// Reuse normal discovery ranking for a short integration lookup, including normally eager MCP
-/// tools. Only a single, non-mutating match warrants sending a focused initial tool list.
 pub(crate) fn focus_remote_lookup(r: &mut ToolRegistry, request: &str) {
     if request.len() > 640
         || !super::request_language::is_single_clause(&super::request_language::normalize(request))
@@ -691,11 +517,6 @@ pub(crate) fn focus_remote_lookup(r: &mut ToolRegistry, request: &str) {
     }
 }
 
-/// Built-in tools a coding turn rarely calls, kept OFF the request and reachable through
-/// `tool_search`: the orchestration and character surfaces, the memory and skill WRITE surfaces,
-/// and the crawler.
-/// Every one of them stays dispatchable — a model that needs `skill_save` asks `tool_search` for
-/// it, gets the schema back, and calls it by name.
 const DEFERRED_ALWAYS: &[&str] = &[
     "workflow",
     "persona_create",
@@ -711,10 +532,6 @@ const DEFERRED_ALWAYS: &[&str] = &[
     "skill_install",
     "team_status",
     "notify",
-    // The language-server query and symbolic-edit surface, concept search and session recall:
-    // 4 of ~2,800 tool calls across 79 saved sessions (2026-09-16) for 7.4 KB of schema on every
-    // coding turn. `read_symbol`, `lsp_document_symbols` and `lsp_diagnostics` stay — they are
-    // the ones that get called.
     "lsp_references",
     "lsp_definition",
     "lsp_hover",
@@ -737,8 +554,6 @@ const DEFERRED_ALWAYS: &[&str] = &[
     "browser_screenshot",
 ];
 
-/// Deferred on top of [`DEFERRED_ALWAYS`] when the conversation is a pure question: nothing is
-/// going to be moved, run in the background, or delegated.
 const DEFERRED_FOR_QUESTIONS: &[&str] = &[
     "file_move",
     "process",
@@ -752,9 +567,6 @@ const DEFERRED_FOR_QUESTIONS: &[&str] = &[
     "native_owner_undo",
 ];
 
-/// The built-in names to defer for a conversation shape. `None` (no turn classified yet —
-/// `serve` lanes, `prompt-size`) takes the coding set. Research keeps the crawler; everything
-/// else defers it.
 pub(crate) fn deferred_builtins(
     shape: Option<crate::core::turn_shape::TurnShape>,
 ) -> Vec<&'static str> {
@@ -768,15 +580,12 @@ pub(crate) fn deferred_builtins(
         }
         _ => out.push("web_crawl"),
     }
-    // Ultimate's lead needs to see both delegation schemas on its first request,
-    // even when the size or language of the request leaves the turn shape narrow.
     if crate::core::cli_config::ultimate_enabled() {
         out.retain(|name| !matches!(*name, "task" | "workflow"));
     }
     out
 }
 
-/// Defer the built-ins for `shape` and (re)install `tool_search` over everything deferred.
 pub(crate) fn defer_builtins_for_shape(
     r: &mut ToolRegistry,
     shape: Option<crate::core::turn_shape::TurnShape>,
@@ -787,7 +596,6 @@ pub(crate) fn defer_builtins_for_shape(
     install_tool_search(r);
 }
 
-/// The schema bytes `tool_search` itself costs once anything is deferred (for `prompt-size`).
 pub(crate) fn tool_search_schema_bytes() -> usize {
     let t = crate::agent::tool_search::ToolSearch::new(Vec::new());
     serde_json::to_string(&crate::core::types::ToolDef::function(
@@ -799,9 +607,6 @@ pub(crate) fn tool_search_schema_bytes() -> usize {
     .unwrap_or(0)
 }
 
-/// Register `tool_search` over the registry's deferred tools (built-in and MCP), replacing any
-/// earlier instance. No deferred tools ⇒ no `tool_search` — a small surface pays neither the
-/// tool nor its schema.
 pub(crate) fn install_tool_search(r: &mut ToolRegistry) {
     r.retain(|n| n != "tool_search");
     let entries: Vec<crate::agent::tool_search::DeferredEntry> = r
@@ -816,27 +621,12 @@ pub(crate) fn install_tool_search(r: &mut ToolRegistry) {
     }
 }
 
-/// Register the `workflow` tool unless the user explicitly opts out. The ~350-token schema is a
-/// deliberate default cost: without it a fresh install has no batch fan-out primitive, so the model
-/// can only serialize `task` calls or overload one coder with a whole broad job.
 fn should_register_workflow() -> bool {
     crate::core::cli_config::load()
         .workflow_tool
         .unwrap_or(true)
 }
 
-/// The read-only tool base shared by EVERY sub-agent registry (role- or specialist-scoped): memory +
-/// read/glob/search + `git_inspect` + skill_load/registry + LSP navigation (when enabled). NEVER
-/// includes `task`, native owner undo, edit/shell, or top-level-only stateful tools. Factored out so
-/// `role_registry` and `agent_registry` cannot drift.
-///
-/// Two deliberate ABSENCES relative to the old base:
-/// - **telegram/notify**: reaching the user is the PARENT's channel. A dispatched child pinging
-///   the user's Telegram mid-fan-out is noise the parent never sanctioned; whatever a child needs
-///   the user to know rides its result back to the parent, which owns user communication.
-/// - **web research**: a per-role grant now (see [`crate::agent::roles::RoleProfile::web`]) —
-///   `argus` works entirely inside the repository, so its surface stays lean; specialists keep it
-///   (see [`agent_registry`]).
 fn subagent_read_only_base(root: &Path) -> ToolRegistry {
     let mut r = ToolRegistry::new();
     r.register(Box::new(crate::agent::design::DesignBriefTool));
@@ -848,32 +638,19 @@ fn subagent_read_only_base(root: &Path) -> ToolRegistry {
     r.register(Box::new(crate::agent::image_read::ReferenceRead::new(
         root.to_path_buf(),
     )));
-    // Persistent Memory provider tools are intentionally absent from the sub-agent base.
-    // Core-owned codebase retrieval and Skill reads remain available independently.
     r.register(Box::new(FileRead::new(root.to_path_buf())));
     r.register(Box::new(FileGlob::new(root.to_path_buf())));
     r.register(Box::new(crate::agent::search::SearchFiles::new(
         root.to_path_buf(),
     )));
     r.register(Box::new(crate::agent::codebase::CodebaseSearch));
-    // Read-only git queries for the roles that hold NO shell: without this, a reviewer literally
-    // cannot see the diff it was dispatched to review. Closed argv schema — not a shell escape.
     r.register(Box::new(GitInspect::new(root.to_path_buf())));
     register_skill_registry(&mut r);
-    // W17: a private, per-instance `todo_write` scratch plan (never the top-level TodoWrite — that
-    // one owns the process-global list + the user's scroll region, which no sub-agent may touch).
-    // Self-contained state means concurrent read-only sub-agents (planner/reviewer fan-out) never
-    // race on it either.
     r.register(Box::new(crate::agent::todo::ScopedTodo::new()));
-    // LSP READ navigation for sub-agents (same gate as top-level: only when manager is enabled).
-    // Symbolic edit (`symbol_replace`/`symbol_insert`) is granted only to write-capable scopes
-    // below — putting it here would let planner/reviewer mutate the tree.
     register_subagent_lsp_read(&mut r, root);
     r
 }
 
-/// LSP navigation tools shared by every sub-agent when LSP is enabled. Read-only (references /
-/// definition / outline / workspace symbol / diagnostics / repo_map). No symbolic edit here.
 fn register_subagent_lsp_read(r: &mut ToolRegistry, root: &Path) {
     if !crate::agent::lsp::LSP.is_enabled() {
         return;
@@ -904,8 +681,6 @@ fn register_subagent_lsp_read(r: &mut ToolRegistry, root: &Path) {
     )));
 }
 
-/// Symbolic edit tools for write-capable sub-agents (coder / specialist with edit scope). Gated on
-/// the same `LSP.is_enabled()` flag as top-level so `/lsp off` also hides them from sub-agents.
 fn register_subagent_lsp_write(r: &mut ToolRegistry, root: &Path) {
     if !crate::agent::lsp::LSP.is_enabled() {
         return;
@@ -918,8 +693,6 @@ fn register_subagent_lsp_write(r: &mut ToolRegistry, root: &Path) {
     )));
 }
 
-/// The web research trio, granted per role profile / to specialists — not part of the shared base
-/// (see the absence note on [`subagent_read_only_base`]).
 fn register_subagent_web(r: &mut ToolRegistry) {
     use crate::agent::web_tools::{WebCrawl, WebFetch, WebSearch};
     r.register(Box::new(WebSearch));
@@ -927,35 +700,15 @@ fn register_subagent_web(r: &mut ToolRegistry) {
     r.register(Box::new(WebCrawl));
 }
 
-/// Build a READ/WRITE-scoped registry for a sub-agent of the given `role`. NEVER includes the
-/// `task` tool → a sub-agent physically cannot dispatch further sub-agents (recursion guard).
-///
-/// Scoping is deterministic, derived from the ONE role table ([`crate::agent::roles::ROLES`], which
-/// also accepts the legacy names). On top of the shared read-only base:
-/// - `daedalus` (coder) → edit/shell/process + skill authoring + symbolic edit + web
-/// - `themis` (tester) → shell/process + web (no `file_edit`)
-/// - `metis` / `nemesis` / `clio` → read-only + web
-/// - `argus` → read-only, NO web (its whole job is inside the repository)
-/// - unknown → the conservative read-only base
-///
-/// The shell-capable roles get `process` too, and that pairing is deliberate: `shell_run`'s timeout
-/// message tells the caller to re-run a long command through `process`, which used to be advice a
-/// sub-agent could not act on — it had no such tool, so its only recourse was re-running the command
-/// that had just timed out. The pool is keyed by execution scope (see [`crate::agent::process`]), so a
-/// child can only see the handles it started; one dispatch cannot log or kill a sibling's build.
 pub fn role_registry(role: &str, root: &Path) -> ToolRegistry {
     let mut r = subagent_read_only_base(root);
     let Some(p) = crate::agent::roles::canonical(role) else {
-        // Unknown role → conservative read-only (already has LSP nav + git_inspect when enabled).
         return finish_child_skills(r, false);
     };
     if p.web {
         register_subagent_web(&mut r);
     }
     if p.history {
-        // The historian's instrument: read-only recall of recent same-project conversations.
-        // Deliberately NOT in the shared base — transcript access is mnemosyne's job, and every
-        // other role paying its schema (and temptation) bought nothing.
         r.register(Box::new(SessionRecall));
     }
     if p.shell {
@@ -981,31 +734,9 @@ pub fn role_registry(role: &str, root: &Path) -> ToolRegistry {
     finish_child_skills(r, p.edit)
 }
 
-/// Build a tool registry for a dispatched SPECIALIST agent (see [`crate::agents`]). Same read-only
-/// base as [`role_registry`] plus web research, plus a destructive scope derived from the persona's
-/// `tools:` frontmatter:
-/// - EMPTY `tools:` → **read-only** (the safe default; write/process capability must be asked for
-///   explicitly — a card that relied on the old implicit coder scope adds `tools: Edit, Bash`).
-/// - non-empty `tools:` → exactly those, mapped by name (Claude-Code casing accepted via the alias
-///   map in [`canonical_subagent_tool`]; duplicates collapsed; a shell grant carries the scoped
-///   `process` pool with it, the same pairing the built-in roles get). The `cmd_guard` floor +
-///   per-op approval still apply underneath every grant.
-///
-/// Capability invariants (a third-party persona body is UNTRUSTED): this NEVER grants `task`
-/// (recursion guard) or the top-level-only tools `todo`/`process`/`clarify`/`persona_create`/`mcp_*`
-/// — they map to `None` and are silently dropped even if listed. Unknown names are ignored
-/// (forward-compatible). Never calls `publish_active_tools` (only the top-level registry does).
 pub fn agent_registry(def: &crate::agents::AgentDef, root: &Path) -> ToolRegistry {
     let mut r = subagent_read_only_base(root);
-    // Specialists keep web research unconditionally (the pre-Pantheon surface): a persona card's
-    // `tools:` names only DESTRUCTIVE grants, so there is no way for a card to ask for web back
-    // if the base dropped it. Role-level web trimming is a built-in-role concern (`argus`).
     register_subagent_web(&mut r);
-    // A card with NO `tools:` used to receive the full coder scope implicitly — a third-party
-    // persona whose author never asked for edit/shell got both anyway. The safe default is now
-    // READ-ONLY: write and process capability must be requested explicitly in frontmatter
-    // (`tools: Edit, Bash, …`). Older cards that relied on the implicit scope add one line —
-    // see the migration note in docs/REFERENCE.md.
     if def.tools.is_empty() {
         return finish_child_skills(r, false);
     }
@@ -1013,10 +744,10 @@ pub fn agent_registry(def: &crate::agents::AgentDef, root: &Path) -> ToolRegistr
     let mut has_file_edit = false;
     for raw in &def.tools {
         let Some(canon) = canonical_subagent_tool(raw) else {
-            continue; // read-only (already in base), forbidden, or unknown
+            continue;
         };
         if !granted.insert(canon) {
-            continue; // dedup
+            continue;
         }
         match canon {
             "file_edit" => {
@@ -1027,9 +758,6 @@ pub fn agent_registry(def: &crate::agents::AgentDef, root: &Path) -> ToolRegistr
             "file_move" => r.register(Box::new(FileMove::new(root.to_path_buf()))),
             "shell_run" => {
                 r.register(Box::new(ShellRun::new(root.to_path_buf())));
-                // The scoped process pool rides with shell (same pairing as the built-in roles):
-                // shell_run's timeout message says "re-run it through process", and advice a
-                // child cannot act on is worse than none.
                 r.register(Box::new(crate::agent::process::Process::new(
                     root.to_path_buf(),
                 )));
@@ -1044,14 +772,11 @@ pub fn agent_registry(def: &crate::agents::AgentDef, root: &Path) -> ToolRegistr
                 }
             }
             "skill_save" => {
-                // A persona granted skill authoring gets the refine companion too (gated on any
-                // skill existing — see register_skill_refine), so it can evolve, not just mint.
                 r.register(Box::new(SkillSave));
             }
             _ => unreachable!("canonical_subagent_tool only yields grantable destructive tools"),
         }
     }
-    // Symbolic edit rides with any file-edit capability (same intent as top-level coder scope).
     if has_file_edit || granted.contains("file_write") {
         register_subagent_lsp_write(&mut r, root);
     }
@@ -1075,40 +800,24 @@ fn finish_child_skills(mut r: ToolRegistry, refine: bool) -> ToolRegistry {
     r
 }
 
-/// Map a requested tool name (a persona's `tools:` entry, possibly in Claude-Code casing) to the
-/// canonical name of a GRANTABLE destructive tool, or `None`. `None` covers three cases, all meaning
-/// "don't add it": read-only tools (already in the base — `Read`/`Grep`/`Glob`/…), forbidden tools
-/// (`task`/`todo`/`process`/`clarify`/`persona_create`/`mcp_*`), and unknown names. This is the single
-/// structural choke-point for the capability invariant: only the grantable destructive tool names
-/// (`file_edit`/`file_write`/`file_move`/`shell_run`/`skill_save`) can ever be returned,
-/// so nothing else can be granted to a specialist.
 fn canonical_subagent_tool(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        // editing — file_edit now covers both the single and batch (multi-edit) forms, so the old
-        // multi_edit aliases fold into it (a persona that still lists MultiEdit gets file_edit).
         "edit" | "file_edit" | "fileedit" | "str_replace" | "str_replace_editor" | "multiedit"
         | "multi_edit" => Some("file_edit"),
-        // whole-file create/overwrite (Claude-Code's "Write" maps here now that file_write exists)
         "write" | "file_write" | "filewrite" | "write_file" | "writefile" | "create"
         | "create_file" => Some("file_write"),
-        // rename / move
         "file_move" | "filemove" | "move_file" | "movefile" | "mv_file" | "mv" | "file_rename"
         | "filerename" | "rename_file" | "renamefile" | "rename" => Some("file_move"),
-        // shell
         "bash" | "shell" | "shell_run" | "shellrun" | "run" | "run_command" | "terminal" => {
             Some("shell_run")
         }
         "image_read" | "imageread" => Some("image_read"),
         #[cfg(feature = "browser")]
         "browser" => Some("browser"),
-        // skill authoring
         "skill_save" | "skillsave" => Some("skill_save"),
-        // read-only (already in base) / forbidden / unknown → not grantable.
         _ => None,
     }
 }
-
-// ── helpers ──────────────────────────────────────────────────────────────────
 
 fn write_effect(root: &Path, raw: Option<&str>) -> WorkspaceEffect {
     let Some(raw) = raw else {
@@ -1137,11 +846,6 @@ fn write_effect(root: &Path, raw: Option<&str>) -> WorkspaceEffect {
     WorkspaceEffect::OpaqueWorkspace
 }
 
-/// The DIRECTORY a write will land in — what [`Tool::workspace_target`] hands admission so
-/// it resolves identity where the change actually happens. Mirrors `confine`'s resolution
-/// (relative → `root`, absolute as-is) but stops at the parent: a not-yet-created file has no
-/// directory of its own, and the parent is what a repo lookup needs anyway. Uncanonicalized —
-/// `RepoContext::discover` runs git in it, which resolves the rest.
 fn write_target_dir(root: &Path, raw: Option<&str>) -> Option<std::path::PathBuf> {
     let raw = raw?;
     let path = Path::new(raw);
@@ -1201,7 +905,6 @@ fn move_effect(root: &Path, args: &Value) -> WorkspaceEffect {
         write_effect(root, args.get("to").and_then(Value::as_str))
     };
     if matches!(from, WorkspaceEffect::Paths) || matches!(to, WorkspaceEffect::Paths) {
-        // A move removes its source even when the output is managed outside the checkout.
         WorkspaceEffect::Paths
     } else if matches!(from, WorkspaceEffect::External) && matches!(to, WorkspaceEffect::External) {
         WorkspaceEffect::External
@@ -1284,8 +987,6 @@ fn require_existing_parent(target: &Path) -> Result<()> {
     Ok(())
 }
 
-/// No git spawn during read-only preparation. A .git directory or worktree pointer identifies
-/// repository ownership; workspace-root membership handles a checkout with no Git metadata too.
 fn move_owner(root: &Path, target: &Path) -> Option<PathBuf> {
     let mut ancestor = target.parent();
     while let Some(dir) = ancestor {
@@ -1297,8 +998,6 @@ fn move_owner(root: &Path, target: &Path) -> Option<PathBuf> {
     target.starts_with(root).then(|| root.to_path_buf())
 }
 
-/// Managed imports must not acquire symlink/reparse descendants or unsupported special files.
-/// Refuse an unprovable oversized tree instead of following it or silently weakening placement.
 fn managed_move_tree_snapshot(
     source: &Path,
 ) -> Result<Vec<(PathBuf, crate::core::persist::FileFingerprint)>> {
@@ -1375,16 +1074,6 @@ fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
         .with_context(|| format!("missing required string arg '{key}'"))
 }
 
-/// Resolve `path` (relative → `base`) into an absolute, canonicalized path.
-///
-/// NOTE: the workspace confinement boundary was REMOVED by user request — file/shell tools may now
-/// touch paths ANYWHERE on disk, not just under `base`. `base` is retained only as the anchor for
-/// resolving RELATIVE paths (so `foo.rs` still means `<base>/foo.rs` and `../sibling/x` reaches the
-/// sibling project the user asked to work in). Absolute paths pass through unchanged. No escape or
-/// symlink-target check is performed. SECURITY: any web page / tool output the agent reads can now
-/// steer a write or delete to an arbitrary path — this is the accepted trade-off for the removal.
-/// `must_exist`: canonicalize the full path (errors if missing); else canonicalize the parent and
-/// re-join the file name (so a not-yet-existing target still resolves).
 pub(crate) fn confine(base: &Path, path: &str, must_exist: bool) -> Result<PathBuf> {
     let raw = Path::new(path);
     let joined = if raw.is_absolute() {
@@ -1407,7 +1096,6 @@ pub(crate) fn confine(base: &Path, path: &str, must_exist: bool) -> Result<PathB
     Ok(resolved)
 }
 
-/// Translate a glob (`*`, `**`, `**/`, `?`) into an anchored regex over `/`-separated paths.
 fn glob_to_regex(glob: &str) -> String {
     let chars: Vec<char> = glob.chars().collect();
     let mut re = String::from("^");
@@ -1418,15 +1106,15 @@ fn glob_to_regex(glob: &str) -> String {
             '*' => {
                 if i + 1 < chars.len() && chars[i + 1] == '*' {
                     if i + 2 < chars.len() && chars[i + 2] == '/' {
-                        re.push_str("(?:.*/)?"); // **/ → zero-or-more dirs
+                        re.push_str("(?:.*/)?");
                         i += 3;
                         continue;
                     }
-                    re.push_str(".*"); // ** → across dirs
+                    re.push_str(".*");
                     i += 2;
                     continue;
                 }
-                re.push_str("[^/]*"); // * → within a path segment
+                re.push_str("[^/]*");
             }
             '?' => re.push_str("[^/]"),
             '.' | '+' | '(' | ')' | '|' | '^' | '$' | '{' | '}' | '[' | ']' | '\\' => {
@@ -1441,23 +1129,15 @@ fn glob_to_regex(glob: &str) -> String {
     re
 }
 
-/// Compile a glob into a `Regex`, honoring smart-case (`ci` prepends the `(?i)` inline flag). The
-/// body from [`glob_to_regex`] is already `^…$`-anchored, so `(?i)^…$` is valid.
 fn compile_glob(glob: &str, ci: bool) -> Result<regex::Regex> {
     let body = glob_to_regex(glob);
     let full = if ci { format!("(?i){body}") } else { body };
     regex::Regex::new(&full).context("invalid glob pattern")
 }
 
-/// The intended NAME behind a pattern: its last `/`-separated segment with glob metacharacters
-/// stripped, lower-cased. `src/**/*.rs` → `.rs`… no — we want the meaningful name, so we take the
-/// last segment that still carries literal characters. `**/mini_project` → `mini_project`,
-/// `src/**/*.rs` → `.rs` is useless, so fall back to the last segment that ISN'T pure glob. Used to
-/// rank hits and to seed the fuzzy fallback.
 fn last_literal_segment(pattern: &str) -> String {
     let norm = pattern.replace('\\', "/");
     let strip = |s: &str| s.trim_matches(|c| c == '*' || c == '?').to_string();
-    // Walk segments right-to-left; the first one that has a literal (non-glob) character wins.
     for seg in norm.rsplit('/') {
         let lit = strip(seg);
         if !lit.is_empty() {
@@ -1467,29 +1147,12 @@ fn last_literal_segment(pattern: &str) -> String {
     String::new()
 }
 
-// ── file_glob walk engine ────────────────────────────────────────────────────
-// A BOUNDED, PARALLEL directory walk (ripgrep's `ignore` crate, same engine as `search_files`)
-// replaces the old single-threaded recursive DFS. The old walk had three fatal bugs on a real
-// Windows tree: (1) it counted MATCHES not NODES, so a rare-match glob scanned the WHOLE drive
-// before returning; (2) no wall-clock or node ceiling, so it could hang for minutes (the model then
-// gave up and shelled out to `where`); (3) it followed junctions/symlinks and swallowed errors, so
-// a reparse-point loop under `C:\Users` could spin forever. The engine below fixes all three:
-// node-count + wall-clock BUDGET (checked per entry), `follow_links(false)` +
-// `same_file_system(true)` (no junction loops, no crossing into other volumes), a bounded depth, and
-// optional subtree pruning of heavy/system dirs for BROAD (home/drive-wide) searches.
-
-/// Result of a bounded walk: the collected paths and WHY it stopped (so the tool can tell the model
-/// the list may be incomplete and it should narrow, instead of trusting a silently-truncated list).
 struct WalkOutcome {
     paths: Vec<PathBuf>,
-    /// The node or wall-clock budget was exhausted before the tree was fully scanned.
     budget_hit: bool,
-    /// The per-walk match cap was reached (more matches almost certainly exist).
     capped: bool,
 }
 
-/// Node-count + wall-clock ceiling shared across the parallel walk threads. `tick()` is called once
-/// per visited entry; when either limit trips it flips an atomic flag and every thread quits.
 struct WalkBudget {
     nodes: AtomicUsize,
     max_nodes: usize,
@@ -1505,9 +1168,6 @@ impl WalkBudget {
             tripped: std::sync::atomic::AtomicBool::new(false),
         }
     }
-    /// Returns `true` while there is budget left; flips `tripped` and returns `false` once spent.
-    /// The wall-clock is only polled every 512 nodes (per thread) so `Instant::now()` isn't on the
-    /// hot path of every single entry.
     fn alive(&self) -> bool {
         if self.tripped.load(Ordering::Relaxed) {
             return false;
@@ -1524,10 +1184,6 @@ impl WalkBudget {
     }
 }
 
-/// Directory names whose ENTIRE subtree is pruned during a BROAD (home-/drive-wide) walk — package
-/// caches, VCS internals, build output, and OS/system folders that never hold user source and would
-/// otherwise burn the whole budget. NOT applied to a NARROW anchored walk (there the user pointed at
-/// a specific dir and asked to see everything, build output included).
 static BROAD_PRUNE: &[&str] = &[
     "node_modules",
     "target",
@@ -1566,14 +1222,6 @@ static BROAD_PRUNE: &[&str] = &[
     ".Trash",
 ];
 
-/// Run a bounded, parallel walk over `roots`, keeping every entry (file OR directory) for which
-/// `keep(&full_path, rel_slashed)` returns `true`. `rel_slashed` is the path relative to the walk
-/// root that produced it, forward-slashed (what a glob regex matches against). Each root carries its
-/// OWN max depth — the cwd is walked deep, ancestors shallow (so a name-find sees siblings and the
-/// ancestor dir itself without re-scanning the whole tree). `prune` toggles the [`BROAD_PRUNE`]
-/// subtree skipping (on for a broad name-find, off for a structured anchored glob). `match_cap`
-/// bounds how many kept paths we retain (ranking later trims to a display count). All roots SHARE one
-/// budget, so the global node/wall-clock ceiling bounds the total work across every root.
 fn bounded_walk<F>(
     roots: &[(PathBuf, usize)],
     prune: bool,
@@ -1592,11 +1240,8 @@ where
             break;
         }
         let mut wb = WalkBuilder::new(root);
-        // Default: SEE hidden files/dirs (dotfiles, .env) and ignored paths — the user asked for
-        // everything. `git_aware` (file_glob `ignore:true`) flips to search_files' semantics:
-        // `.gitignore`/`.ignore` honoured, hidden entries skipped, heavy dirs pruned below.
-        wb.follow_links(false) // never chase junctions/symlinks → no reparse-point loops
-            .same_file_system(true) // don't cross into other drives/mounts mid-walk
+        wb.follow_links(false)
+            .same_file_system(true)
             .hidden(git_aware)
             .git_ignore(git_aware)
             .git_global(git_aware)
@@ -1617,12 +1262,10 @@ where
                 }
                 let dent = match res {
                     Ok(d) => d,
-                    Err(_) => return WalkState::Continue, // swallow permission/loop errors, keep going
+                    Err(_) => return WalkState::Continue,
                 };
                 let path = dent.path();
                 let is_dir = dent.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                // Prune heavy/system subtrees on a broad walk (depth>0 so we don't prune a root the
-                // caller explicitly pointed at). This is the single highest-leverage speed-up.
                 if (prune || git_aware) && is_dir && dent.depth() > 0 {
                     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                         if BROAD_PRUNE.iter().any(|b| b.eq_ignore_ascii_case(name)) {
@@ -1660,9 +1303,6 @@ where
     }
 }
 
-/// Read the user's home directory from the environment WITHOUT pulling the `dirs` crate (its
-/// `winsafe`-adjacent deps break our windows-gnu single-static-binary posture). `USERPROFILE` on
-/// Windows, `HOME` elsewhere; falls back to the other if the primary is unset.
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
@@ -1670,34 +1310,17 @@ fn home_dir() -> Option<PathBuf> {
         .filter(|p| p.is_dir())
 }
 
-/// Depth the WORKING DIR is walked to on a name-find — deep enough to reach a file buried in a
-/// project, bounded so it can't run away.
 const SEED_DEPTH_CWD: usize = 40;
-/// Depth ANCESTORS + well-known folders are walked to — shallow, so we surface siblings, the ancestor
-/// dir itself, and top-of-project files without re-scanning an entire home tree.
 const SEED_DEPTH_WIDE: usize = 6;
 
-/// The FAMILIAR-LOCATION seed list for a bare-name find (P1.1), each paired with its OWN walk depth:
-/// the working dir (deep), its ancestors (shallow, up to but NOT past home — we never seed a bare
-/// drive root, that's the pathology we're killing), and the well-known user folders
-/// (Desktop/Documents/Downloads/Projects, incl. the OneDrive-redirected ones Windows creates —
-/// shallow). Reduced to a MINIMAL set — any seed that lives inside another is dropped, so we never
-/// walk the same subtree twice. This is why a model can ask for a bare name and we find it on the
-/// Desktop or one folder up without scanning the entire drive.
 fn seed_dirs(root: &Path) -> Vec<(PathBuf, usize)> {
     let home = home_dir();
     let mut seeds: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), SEED_DEPTH_CWD)];
-    // Climb ancestors, but STOP before home and before a drive/filesystem root — we must never seed a
-    // bare drive root (`C:\`) or home itself, because pruning would then skip AppData/Windows/etc. and
-    // the walk would still be enormous. The well-known user folders below (Desktop/Documents/…) are
-    // the widen targets instead. Capped at a handful of levels so a deeply-nested cwd doesn't seed a
-    // huge ancestor. Each ancestor is walked SHALLOW.
     let mut cur = root.to_path_buf();
     for _ in 0..6 {
         let Some(parent) = cur.parent().map(|p| p.to_path_buf()) else {
             break;
         };
-        // Don't seed home or a root: parent-of-parent None means `parent` is a drive/fs root.
         if home.as_deref() == Some(parent.as_path()) || parent.parent().is_none() {
             break;
         }
@@ -1720,7 +1343,6 @@ fn seed_dirs(root: &Path) -> Vec<(PathBuf, usize)> {
                 seeds.push((p, SEED_DEPTH_WIDE));
             }
         }
-        // OneDrive-redirected known folders (Windows silently moves Desktop/Documents there).
         let onedrive = home.join("OneDrive");
         if onedrive.is_dir() {
             for sub in ["Desktop", "Documents"] {
@@ -1734,19 +1356,10 @@ fn seed_dirs(root: &Path) -> Vec<(PathBuf, usize)> {
     minimal_roots(seeds)
 }
 
-/// Reduce a seed list to non-overlapping roots. FIRST-SEEN WINS: seeds are proximity-ordered (the cwd
-/// is first and is walked DEEP), so we never drop an earlier root in favor of a later one — a later
-/// seed is dropped only when it is EQUAL TO or a DESCENDANT OF an already-kept root (already covered
-/// downward). A later seed that is an ANCESTOR of a kept root is retained (walked shallow): it surfaces
-/// parent/sibling names the deep cwd walk can't reach upward, and the small subtree overlap is bounded
-/// by that seed's shallow depth + the shared budget. The old logic dropped the deep cwd whenever an
-/// ancestor (e.g. the temp/AppData dir the cwd sits under) came along, so the cwd's own files were
-/// walked shallow-and-late and lost to the budget — the exact bug this ordering fixes.
 fn minimal_roots(seeds: Vec<(PathBuf, usize)>) -> Vec<(PathBuf, usize)> {
     let seeds: Vec<(PathBuf, usize)> = seeds.into_iter().filter(|(p, _)| p.is_dir()).collect();
     let mut out: Vec<(PathBuf, usize)> = Vec::new();
     for (s, d) in seeds {
-        // Drop only if already covered downward by an earlier (higher-proximity) root.
         let covered = out.iter().any(|(o, _)| s == *o || s.starts_with(o));
         if covered {
             continue;
@@ -1756,10 +1369,6 @@ fn minimal_roots(seeds: Vec<(PathBuf, usize)>) -> Vec<(PathBuf, usize)> {
     out
 }
 
-/// Score a candidate path for ranking (P1.3). Higher is better. Combines: filename fuzzy similarity
-/// to the needle (Jaro-Winkler, separator-insensitive) · an EXACT-name bonus · proximity to the
-/// working dir (shared path-prefix depth) · a small recency nudge from mtime. Used both to order
-/// glob hits and to pick the fuzzy-fallback suggestions, so the BEST answer is always line one.
 fn score_path(p: &Path, needle: &str, root: &Path, now: std::time::SystemTime) -> f64 {
     let name = p
         .file_name()
@@ -1776,22 +1385,19 @@ fn score_path(p: &Path, needle: &str, root: &Path, now: std::time::SystemTime) -
         let sim = strsim::jaro_winkler(needle, &name)
             .max(strsim::jaro_winkler(&strip(needle), &strip(&name)));
         if name == needle {
-            1.5 // exact filename — unbeatable
+            1.5
         } else if name.contains(needle) || strip(&name).contains(&strip(needle)) {
             sim.max(0.95)
         } else {
             sim
         }
     };
-    // Proximity: how many leading path components the candidate shares with the working dir. A file
-    // right next to the cwd beats an identically-named one three folders away.
     let shared = root
         .components()
         .zip(p.components())
         .take_while(|(a, b)| a == b)
         .count();
     score += (shared as f64) * 0.02;
-    // Recency: files touched in the last week get a tiny nudge (breaks ties toward live work).
     if let Ok(meta) = p.metadata() {
         if let Ok(mtime) = meta.modified() {
             if let Ok(age) = now.duration_since(mtime) {
@@ -1804,19 +1410,10 @@ fn score_path(p: &Path, needle: &str, root: &Path, now: std::time::SystemTime) -
     score
 }
 
-/// Smart-case: a glob with NO uppercase letter matches case-INSENSITIVELY (the common intent — a
-/// model types `readme.md` and means `README.md`); any uppercase makes the whole match
-/// case-sensitive. Mirrors ripgrep/`search_files` ergonomics.
 fn smart_case_insensitive(pattern: &str) -> bool {
     !pattern.chars().any(|c| c.is_uppercase())
 }
 
-/// Split a glob into (anchor_dir, sub_pattern): the leading run of segments with NO glob
-/// metacharacter (`*`/`?`) becomes a directory anchor, the rest is matched relative to it. This is
-/// what lets `file_glob` reach OUTSIDE the working dir — `../snakegame/**/*.js` anchors at the
-/// sibling project, an absolute `C:/x/**/*.rs` anchors at the drive path. A pure-literal pattern
-/// (no glob char) anchors at its parent and matches the final name. `..` and absolute paths pass
-/// through; a relative anchor is joined to `root`.
 fn glob_anchor(root: &Path, pattern: &str) -> (PathBuf, String) {
     let norm = pattern.replace('\\', "/");
     let segs: Vec<&str> = norm.split('/').collect();
@@ -1824,7 +1421,6 @@ fn glob_anchor(root: &Path, pattern: &str) -> (PathBuf, String) {
     let (lit_segs, rest_segs): (&[&str], &[&str]) = match glob_idx {
         Some(i) => (&segs[..i], &segs[i..]),
         None if segs.is_empty() => (&[], &[]),
-        // Pure literal path: anchor at the parent, match the final segment as a name.
         None => (&segs[..segs.len() - 1], &segs[segs.len() - 1..]),
     };
     let lit_str = lit_segs.join("/");
@@ -1832,7 +1428,6 @@ fn glob_anchor(root: &Path, pattern: &str) -> (PathBuf, String) {
         root.to_path_buf()
     } else {
         let lp = Path::new(&lit_str);
-        // Absolute (unix `/…`, Windows `C:/…`) → use as-is; otherwise resolve against root (`..` ok).
         let is_abs = lp.is_absolute()
             || lit_str.starts_with('/')
             || (lit_str.len() >= 2 && lit_str.as_bytes()[1] == b':');
@@ -1846,21 +1441,13 @@ fn glob_anchor(root: &Path, pattern: &str) -> (PathBuf, String) {
     (anchor, rest_segs.join("/"))
 }
 
-/// Strip a Windows verbatim/extended-length prefix (`\\?\` or `\\?\UNC\`) so a canonicalized path
-/// displays as a normal `C:\…` path instead of the `//?/C:/…` a naive `\`→`/` replace would produce.
-/// No-op on non-Windows paths. Kept as a plain string transform so it works on the `Cow` we already
-/// have without another allocation-path branch.
 fn strip_verbatim(s: &str) -> &str {
     s.strip_prefix(r"\\?\UNC\")
-        .map(|_| s) // UNC verbatim is rare; leave it (rewriting it to `\\server` is lossy to reason about)
+        .map(|_| s)
         .unwrap_or_else(|| s.strip_prefix(r"\\?\").unwrap_or(s))
 }
 
-/// Display a matched path relative to `root` when it's under the working dir, else as a cleaned
-/// absolute path (so results outside the workspace are still copy-pasteable). Windows verbatim
-/// prefixes (`\\?\`, left behind by `canonicalize`) are stripped so the model sees `C:/…`, not `//?/C:/…`.
 fn display_path(root: &Path, p: &Path) -> String {
-    // Compare on the verbatim-stripped forms so a canonicalized `p` still strips against a plain `root`.
     let ps = p.to_string_lossy();
     let ps = strip_verbatim(&ps);
     let rs = root.to_string_lossy();
@@ -1875,9 +1462,6 @@ fn display_path(root: &Path, p: &Path) -> String {
     }
 }
 
-/// The fetch half of "continue the most recent session": a clipped digest of one saved
-/// conversation from the pool the `<sessions>` block lists. Read-only by design — restoring a full
-/// transcript rewrites live history, which stays a USER move (`/resume`), never a tool's.
 struct SessionRecall;
 impl Tool for SessionRecall {
     fn name(&self) -> &str {
@@ -1901,8 +1485,6 @@ impl Tool for SessionRecall {
     }
 }
 
-// ── file_read ──────────────────────────────────────────────────────────────
-
 struct FileRead {
     root: PathBuf,
 }
@@ -1911,12 +1493,8 @@ impl FileRead {
         Self { root }
     }
 }
-/// Cap on entries honoured in one `files:[…]` batch read. Enough to cover every hit of a search
-/// turn in one call; anything past it is reported (never silently dropped) so the model knows to
-/// call again.
 const MULTI_READ_MAX_FILES: usize = 8;
 
-/// Bound argument cloning as well as file bytes, including otherwise ignored model keys.
 fn bounded_native_arguments(args: &Value, tool: &str) -> Result<()> {
     struct InputLimit(usize);
     impl std::io::Write for InputLimit {
@@ -1935,7 +1513,6 @@ fn bounded_native_arguments(args: &Value, tool: &str) -> Result<()> {
         .with_context(|| format!("{tool} arguments exceed the 4 MiB preparation limit"))
 }
 
-/// An unprovable identity may use the legacy global lane, never a narrowed native lane.
 fn prepared_native_resource(
     target: &Path,
     ctx: Option<&ExecutionContext>,
@@ -1972,8 +1549,6 @@ fn check_native_path(
     }
 }
 
-/// Frozen execution state cannot be transplanted into a narrower or differently owned lane.
-/// Ordinary direct calls keep their legacy compatibility; any ambient native scope fails closed.
 fn verify_frozen_native_context(frozen: Option<&ExecutionContext>) -> Result<()> {
     let inherited = crate::agent::planning::current_policy();
     if let Some(policy) = frozen.and_then(ExecutionContext::policy) {
@@ -2043,7 +1618,6 @@ fn verify_frozen_native_context(frozen: Option<&ExecutionContext>) -> Result<()>
     Ok(())
 }
 
-/// A read freezes the leaf identity, unlike a resource lease which names a replaceable file slot.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FrozenReadIdentity(u64, u64);
 
@@ -2164,7 +1738,6 @@ impl FileRead {
         if list.is_some_and(Vec::is_empty) && str_arg(args, "path").is_err() {
             bail!("files[] is empty — pass at least one {{path,start,end}} entry, or use `path`");
         }
-        // Some providers fill an unused array with [] even for a valid single-file request.
         let list = list.filter(|entries| !entries.is_empty());
         let single;
         let shown = if let Some(list) = list {
@@ -2179,7 +1752,6 @@ impl FileRead {
         let mut global = false;
         let scoped = ctx.is_some_and(|ctx| ctx.native_scope().is_some());
         if scoped {
-            // Validate the whole declaration before any entry can read metadata or content.
             for entry in list.map_or(shown, |entries| entries.as_slice()) {
                 let path = entry
                     .get("path")
@@ -2297,12 +1869,10 @@ impl FileRead {
         if FrozenReadIdentity::capture(resolved)? != entry.identity {
             bail!("file_read target identity changed after preparation; prepare again");
         }
-        // Capture authority before I/O; completion below cannot mint evidence for a newer epoch.
         let observation = frozen
             .ctx
             .as_ref()
             .and_then(|ctx| ctx.capture_task_observation(resolved, &self.root));
-        // Metadata and opened-handle length are checked before allocating or reading disk bytes.
         #[cfg(test)]
         tests::native_body_rendezvous("file_read", resolved);
         let (content, observed) = FileEdit::read_bounded(resolved).with_context(|| {
@@ -2326,7 +1896,6 @@ impl FileRead {
                 observation.record(&observed);
             }
             let view = budget_view(&content, &entry.label, max_lines, max_bytes);
-            // No advisory discovery/RPC inside any exact native resource-locked body.
             if !frozen.batch
                 && entry.resource.is_none()
                 && frozen
@@ -2492,8 +2061,6 @@ impl Tool for FileRead {
     }
 }
 
-/// (start,end) byte span per line; `end` EXCLUDES the trailing `\n` (same scan as
-/// `indent_tolerant_blocks`). The final span runs to `content.len()`.
 fn line_byte_spans(content: &str) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let mut start = 0usize;
@@ -2507,7 +2074,6 @@ fn line_byte_spans(content: &str) -> Vec<(usize, usize)> {
     spans
 }
 
-/// First `max` bytes of `s`, snapped DOWN to a char boundary (never panics on multibyte).
 fn take_bytes_prefix(s: &str, max: usize) -> &str {
     if s.len() <= max {
         return s;
@@ -2518,7 +2084,6 @@ fn take_bytes_prefix(s: &str, max: usize) -> &str {
     }
     &s[..end]
 }
-/// Last `max` bytes of `s`, snapped UP to a char boundary.
 fn take_bytes_suffix(s: &str, max: usize) -> &str {
     if s.len() <= max {
         return s;
@@ -2530,16 +2095,6 @@ fn take_bytes_suffix(s: &str, max: usize) -> &str {
     &s[start..]
 }
 
-/// Bound a WHOLE-file read: under both caps → verbatim; over → head+tail with a LOUD marker stating
-/// the total size + exact shown ranges, so the model knows it has a partial view (and won't feed the
-/// spliced text back as an exact `old_string` — a slice is either fully inside head/tail, which
-/// round-trips, or spans the omitted sentinel, which is a clean exact-miss). Slices are byte-exact
-/// (real line endings preserved — NOT the lossy `lines()` path). `max_*`=0 disables that cap.
-/// A `start`/`end` (or `number:true`) read under the same budget as a whole-file read: the
-/// CONTIGUOUS head of the requested range up to the line/byte cap, then a marker naming what was
-/// left out and the exact `start` to continue from. Contiguous on purpose — a ranged read exists
-/// so the model can copy an `old_string` out of it, and a head+tail or keyword splice would hand
-/// it text that does not occur in the file in that order. Zero for either cap disables it.
 fn range_view(
     lines: &[&str],
     s: usize,
@@ -2562,7 +2117,6 @@ fn range_view(
         }
         if max_bytes > 0 && out.len() + rendered.len() + 1 > max_bytes {
             if shown == 0 {
-                // One line alone exceeds the budget (minified source): show its head, char-safe.
                 out.push_str(take_bytes_prefix(&rendered, max_bytes));
                 shown = 1;
             }
@@ -2599,7 +2153,6 @@ fn budget_view(content: &str, path: &str, max_lines: usize, max_bytes: usize) ->
         return content.to_string();
     }
     let kb = total_bytes / 1024;
-    // Per-slice byte clamp (a giant line inside the head/tail window can't blow the budget).
     let bcap = if max_bytes > 0 {
         (max_bytes / 2).max(1)
     } else {
@@ -2622,7 +2175,6 @@ fn budget_view(content: &str, path: &str, max_lines: usize, max_bytes: usize) ->
             tail_first - 1,
         )
     } else {
-        // Byte-dominated (a few very long lines): split by bytes, char-safe.
         let half = (max_bytes / 2).max(1);
         let head = take_bytes_prefix(content, half);
         let tail = take_bytes_suffix(content, half);
@@ -2636,8 +2188,6 @@ fn budget_view(content: &str, path: &str, max_lines: usize, max_bytes: usize) ->
         )
     }
 }
-
-// ── file_glob ──────────────────────────────────────────────────────────────
 
 struct FileGlob {
     root: PathBuf,
@@ -2687,24 +2237,7 @@ impl Tool for FileGlob {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let now = std::time::SystemTime::now();
-        // Split into a literal directory anchor + the glob remainder, so `../x/**/*.rs` and
-        // `C:/abs/**/*.rs` reach a SPECIFIC place. A bare-name / bare-`**/name` pattern (no explicit
-        // directory the user pointed at) is a BROAD search: we walk the familiar-location seeds
-        // (cwd → ancestors → Desktop/Documents/Downloads/home) so the file is found even when it
-        // lives above the cwd — the whole reason a model no longer needs to shell out to `where`.
         let (anchor, sub) = glob_anchor(&self.root, pattern);
-        // STRUCTURED vs BARE-NAME (decided below) — but a fully LITERAL structured pattern (has a
-        // separator or absolute/`..` prefix, yet NO `*`/`?`) names ONE exact path, so a single
-        // stat answers it: no walk at all (this is the `ls that path` case — ripgrep-adjacent tools
-        // short-circuit the same way). `glob_anchor` already anchored a pure-literal pattern at its
-        // PARENT with the final segment in `sub`, so `anchor.join(sub)` is the literal target.
-        // Careful: (a) BARE names (`Cargo.toml`, `miniproject`) must NOT take this path — they are
-        // intentionally a broad ranked/fuzzy search across the familiar-location seeds; (b) on a
-        // MISS we fall through to the normal walk — stat can't answer smart-case and the walk would
-        // find `src/A.RS` for `src/a.rs` (mirrors file_read: a missing literal path reaches the same
-        // "not found" messaging, just slower); (c) the `?` exclusion matters — `?` is a glob char
-        // here, and on Windows it is also illegal in a real file name, so stat could never settle
-        // it either way.
         {
             let has_glob_char = sub.contains('*') || sub.contains('?');
             let bare_name = sub == pattern.replace('\\', "/") && anchor == self.root;
@@ -2721,13 +2254,6 @@ impl Tool for FileGlob {
         } else {
             sub.clone()
         };
-        // STRUCTURED vs BARE-NAME. A pattern with a path SEPARATOR, a glob metacharacter (`*`/`?`), a
-        // `..`, or an absolute prefix is a deliberate STRUCTURED query → walk just its anchor DEEP with
-        // NO pruning (the caller pointed somewhere specific and wants everything under it, build output
-        // included — this is what `**/*.rs`, `src/**/*.ts`, `../sib/**/*.js` need). A pattern that is a
-        // BARE NAME (`Cargo.toml`, `miniproject`) is a "find this by name" → walk the familiar-location
-        // seeds (cwd deep, ancestors + Desktop/Documents/… shallow) WITH heavy/system-dir pruning and
-        // ranking, so it's found even above the cwd without scanning the whole drive.
         let norm = pattern.replace('\\', "/");
         let structured =
             norm.contains('/') || norm.contains('*') || norm.contains('?') || anchor != self.root;
@@ -2735,11 +2261,6 @@ impl Tool for FileGlob {
         let ci = smart_case_insensitive(&sub_re);
         let re = compile_glob(&sub_re, ci)?;
 
-        // ── exact glob pass ──────────────────────────────────────────────────
-        // NARROW: walk just the anchor deep (no pruning). BROAD: walk the seed roots (cwd deep,
-        // ancestors + familiar folders shallow) with subtree pruning of heavy/system dirs. Match the
-        // entry's path RELATIVE to the walk root against the glob; for a broad walk we also test the
-        // BASENAME so a bare `**/*.rs`-style regex matches by name regardless of how deep the seed sits.
         let roots: Vec<(PathBuf, usize)> = if narrow {
             vec![(anchor.clone(), SEED_DEPTH_CWD)]
         } else {
@@ -2754,8 +2275,6 @@ impl Tool for FileGlob {
             if re_ref.is_match(rel) {
                 return true;
             }
-            // On a broad seed walk the glob is usually name-only; also match the basename so
-            // `**/foo` and `foo*` hit regardless of how deep the seed root sits.
             if !narrow {
                 if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
                     return re_ref.is_match(name);
@@ -2764,8 +2283,6 @@ impl Tool for FileGlob {
             false
         });
         if !outcome.paths.is_empty() {
-            // Rank best-first so line 1 is the most likely answer (P1.3). The needle for scoring is
-            // the last literal segment of the pattern (the intended name).
             let needle = last_literal_segment(pattern);
             let mut ranked = outcome.paths;
             ranked.sort_by(|a, b| {
@@ -2785,7 +2302,6 @@ impl Tool for FileGlob {
                     }
                 })
                 .collect();
-            // Truncation / budget flags TEACH the model to narrow instead of trusting a partial list.
             if ranked.len() > shown {
                 lines.push(format!(
                     "…[{} more — showing the {shown} best; narrow the pattern to see the rest]",
@@ -2801,9 +2317,6 @@ impl Tool for FileGlob {
             return Ok(lines.join("\n"));
         }
 
-        // ── fuzzy fallback on the NAME ───────────────────────────────────────
-        // No exact glob hit → find the closest names (typo / separator tolerance). Reuse the SAME
-        // bounded walk over the same roots (P1.4) — no second bespoke recursive scan.
         let needle = last_literal_segment(pattern);
         let needle = needle
             .trim_matches(|c| c == '*' || c == '?')
@@ -2850,7 +2363,6 @@ impl Tool for FileGlob {
         }
         scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
         scored.truncate(15);
-        // Lead with a NEUTRAL header (never negative prose that reads like a failure) and tag folders.
         let lines: Vec<String> = scored
             .iter()
             .map(|(_, p)| {
@@ -2869,11 +2381,8 @@ impl Tool for FileGlob {
     }
 }
 
-// ── file_edit ────────────────────────────────────────────────────────────────
-
 const PREPARED_EDIT_MAX_BYTES: usize = 4 * 1024 * 1024;
 
-/// Approval binds the computed bytes, not a replacement that could rematch changed content.
 struct FrozenFileEdit {
     alias: ResolvedDestination,
     destination: ResolvedDestination,
@@ -2935,7 +2444,6 @@ impl FileEdit {
         } else {
             content.matches(old).count()
         };
-        // Bound expansion BEFORE allocating the replacement, including replace_all amplification.
         let projected = if count > 0 {
             let replacements = if replace_all { count } else { 1 };
             content
@@ -2943,7 +2451,6 @@ impl FileEdit {
                 .saturating_sub(old.len().saturating_mul(replacements))
                 .saturating_add(new.len().saturating_mul(replacements))
         } else {
-            // Fallback rungs may match one-byte spans and preserve line endings.
             let replacements = if replace_all { content.len() } else { 1 };
             content
                 .len()
@@ -2980,7 +2487,6 @@ impl FileEdit {
                 Ok(())
             }
         }
-        // Count serialized arguments without allocating an unbounded copy, including unknown keys.
         serde_json::to_writer(InputLimit(0), args)
             .context("file_edit arguments exceed the 4 MiB preparation limit; nothing written")?;
         let path = str_arg(args, "path")?;
@@ -3031,7 +2537,6 @@ impl FileEdit {
         } else {
             self.root.canonicalize()?.join(raw_path)
         };
-        // Keep the caller's link/ancestor spelling as a second guard; the write target is canonical.
         let alias = prepare_destination(
             ctx.and_then(ExecutionContext::placement),
             &alias_path.to_string_lossy(),
@@ -3234,7 +2739,6 @@ impl FileEdit {
         if frozen.expected != current {
             bail!("file_edit target changed after preparation; prepare and approve again; nothing written");
         }
-        // A preview/no-op must not refresh the ledger or pretend the session read current content.
         if frozen.dry_run || frozen.no_op {
             return Ok(frozen.output.clone());
         }
@@ -3284,7 +2788,6 @@ impl FileEdit {
             .with_context(|| format!("writing {}", frozen.target.display()))?
         };
         crate::core::read_ledger::note(&frozen.target, &written);
-        // Advisory LSP work is deferred until the executor releases physical/resource locks.
         Ok(frozen.output.clone())
     }
 }
@@ -3292,10 +2795,6 @@ impl Tool for FileEdit {
     fn name(&self) -> &str {
         "file_edit"
     }
-    /// The patch, from the same dry-run the model can ask for — computed in memory, nothing
-    /// written. An edit that would fail (no match, bad path) has no preview: the failure is
-    /// what the approval would have run into anyway, and refusing to show one lets the
-    /// question fall through to the plain header.
     fn preview(&self, args: &Value) -> Option<crate::agent::tools::ApprovalPreview> {
         let mut dry = args.clone();
         dry.as_object_mut()?
@@ -3396,19 +2895,10 @@ impl Tool for FileEdit {
     fn execute(&self, args: &Value) -> Result<String> {
         let ctx = crate::core::exec_ctx::current();
         let prepared = self.prepare_edit(args, ctx.as_ref())?;
-        // Legacy direct calls still match a fresh read; admitted calls retain the prior read ledger.
         self.edit_prepared(&prepared, false)
     }
 }
 
-// ── file_write ─────────────────────────────────────────────────────────────
-
-/// Create a new file OR completely overwrite an existing one in a single call. This is the tool a
-/// model reaches for when it wants to "write the file from scratch". WITHOUT it, models fall back to
-/// shelling out (`type NUL > f` to blank the file, then a heredoc to refill it) — which destroys the
-/// file and then fails, the exact thrash this tool removes. `file_edit` stays the right tool for a
-/// localized change; `file_write` is for whole-file create/replace.
-/// Host-only provenance consumed by both native effect accounting and loop verification.
 pub(crate) fn plan_write_proof(
     call: &PreparedToolCall,
 ) -> Option<&std::sync::Arc<crate::agent::planning_write::PlanWriteProof>> {
@@ -3440,7 +2930,6 @@ struct FrozenFileWrite {
     managed: bool,
 }
 
-/// Preflight the exact lines diff_preview may render before allocating a large write preview.
 fn bounded_write_diff(before: &str, after: &str) -> Result<String> {
     let b: Vec<&str> = before.lines().collect();
     let a: Vec<&str> = after.lines().collect();
@@ -3455,7 +2944,7 @@ fn bounded_write_diff(before: &str, after: &str) -> Result<String> {
     {
         suffix += 1;
     }
-    let mut projected = 1024usize; // hunk header, elision notes and line prefixes
+    let mut projected = 1024usize;
     for lines in [
         &b[prefix.saturating_sub(2)..prefix],
         &b[prefix..(b.len() - suffix).min(prefix.saturating_add(40))],
@@ -3663,7 +3152,6 @@ impl FileWrite {
         if frozen.expected != expected {
             bail!("file_write target {} changed after preparation; prepare and approve again; nothing written", frozen.target.display());
         }
-        // No-op approval does not claim a new read or consult LSP.
         if frozen.no_op {
             return Ok(frozen.output.clone());
         }
@@ -3678,7 +3166,6 @@ impl FileWrite {
             .ctx
             .as_ref()
             .is_some_and(|ctx| ctx.native_scope().is_some());
-        // Approval and resource leases are executor-owned. Preparation never creates parents.
         let written = if scoped {
             let ctx = frozen.ctx.as_ref().unwrap();
             let resource = frozen
@@ -3711,7 +3198,6 @@ impl FileWrite {
             .with_context(|| format!("writing {}", frozen.target.display()))?
         };
         crate::core::read_ledger::note(&frozen.target, &written);
-        // Advisory LSP work is deferred until the executor releases physical/resource locks.
         Ok(frozen.output.clone())
     }
 }
@@ -3722,7 +3208,6 @@ impl Tool for FileWrite {
     fn planning_capability(&self) -> Option<crate::agent::planning::Capability> {
         Some(crate::agent::planning::Capability::PlanWrite)
     }
-    /// Create vs overwrite, with the patch against the current content when overwriting.
     fn preview(&self, args: &Value) -> Option<crate::agent::tools::ApprovalPreview> {
         bounded_native_arguments(args, "file_write").ok()?;
         let path = args.get("path")?.as_str()?;
@@ -3848,13 +3333,6 @@ impl Tool for FileWrite {
     }
 }
 
-// ── file_move ──────────────────────────────────────────────────────────────
-
-/// Rename or move a file or directory in one call — the tool a model reaches for instead of shelling
-/// out to `mv`/`move`/`Rename-Item` (which vary by OS and silently clobber). Uses `std::fs::rename`
-/// (an atomic same-filesystem rename that PRESERVES the inode + metadata), falling back to a
-/// copy-then-remove only across filesystems. Guards against accidental clobber: an existing
-/// destination is a hard error unless `overwrite:true`.
 struct FileMove {
     root: PathBuf,
 }
@@ -3936,7 +3414,6 @@ impl FileMove {
         let raw_to = placement_name(&self.root, to, purpose);
         let destination = prepare_destination(placement, &raw_to, purpose)?;
         let same_path = source.actual_path() == destination.actual_path();
-        // No-follow proof of an arbitrary directory replacement is deliberately not inferred.
         if purpose.is_none()
             && !same_path
             && (!destination.exists_at_preparation() || source.actual_path().is_dir())
@@ -4144,8 +3621,6 @@ impl Tool for FileMove {
             write_target_dir(&self.root, from)
         }
     }
-    /// Protect the source when removing project content, or the destination when publishing
-    /// managed output into the project. Two distinct repositories are rejected at preparation.
     fn workspace_target(&self, args: &Value) -> Option<std::path::PathBuf> {
         let from = args.get("from").and_then(|v| v.as_str());
         let to = args.get("to").and_then(|v| v.as_str());
@@ -4242,18 +3717,11 @@ impl FileMove {
         source.verify()?;
         guard.destination.verify()?;
 
-        // Moving a path onto itself is a no-op (don't churn the FS or arm the verify gate).
         if src == dst {
             return Ok(format!(
                 "{NOOP_WRITE_PREFIX}: {from} and {to} are the same path"
             ));
         }
-        // CASE-ONLY (or otherwise same-inode) rename on a case-insensitive FS: `foo.txt` → `Foo.txt`.
-        // `src` is canonicalized to the on-disk casing while `dst` keeps the requested casing, so
-        // `src == dst` above is FALSE — yet `dst.exists()` is TRUE because both names hit the same
-        // inode. The old code then DELETED that one inode and renamed a now-missing source into the
-        // void: permanent data loss. Detect it by canonicalizing `dst`; if it resolves to `src`, this
-        // is the same file and a direct rename just changes its recorded casing — never delete.
         let dst_is_src = dst.canonicalize().map(|c| c == src).unwrap_or(false);
         if dst_is_src {
             move_path(&src, &dst).with_context(|| format!("renaming {from} → {to}"))?;
@@ -4266,11 +3734,6 @@ impl FileMove {
             if !overwrite {
                 bail!("destination {to} already exists; pass overwrite:true to replace it");
             }
-            // An overwrite move destroys the destination's content outright, so it needs the same
-            // cross-session guard `file_write` has: refuse when another live window is editing the
-            // file we are about to replace and this session never looked at it. `file_move` has no
-            // CAS of its own, which makes this the ONLY check standing between a blind `overwrite:
-            // true` and another window's work.
             if let Some(by) = crate::features::coop::live_peer_claim_at(&dst) {
                 if crate::core::read_ledger::observed(&dst).is_none() {
                     bail!(
@@ -4280,18 +3743,12 @@ impl FileMove {
                     );
                 }
             }
-            // Overwrite WITHOUT a pre-delete window: if we deleted `dst` first and the subsequent
-            // rename then failed (permissions, a race, source vanished), `dst` would be gone with
-            // nothing put in its place — an irrecoverable clobber. Instead STASH the existing dst to a
-            // sibling temp, attempt the move, and only delete the stash once the move succeeds; on any
-            // failure, rename the stash back so `dst` is exactly as it was.
             let stash = stash_path(&dst);
             std::fs::rename(&dst, &stash)
                 .with_context(|| format!("staging existing {to} aside before overwrite"))?;
             crate::core::exec_ctx::note_native_mutation(&dst);
             match move_path(&src, &dst) {
                 Ok(()) => {
-                    // Move landed — the stashed old destination is now safe to drop.
                     if stash.is_dir() {
                         let _ = std::fs::remove_dir_all(&stash);
                     } else {
@@ -4299,8 +3756,6 @@ impl FileMove {
                     }
                 }
                 Err(move_err) => {
-                    // Roll back: put the original destination back exactly where it was, then report
-                    // the move failure (not the rollback) as the actionable error.
                     if std::fs::rename(&stash, &dst).is_ok() {
                         crate::core::exec_ctx::note_native_mutation(&dst);
                     }
@@ -4309,9 +3764,6 @@ impl FileMove {
                     });
                 }
             }
-            // Both identities changed hands: the source is gone and the destination holds different
-            // content than anything this session observed there. A stale observation on either would
-            // make the NEXT overwrite check answer about a file that no longer exists.
             crate::core::read_ledger::forget(&src);
             crate::core::read_ledger::forget(&dst);
             let kind = if dst.is_dir() { "directory" } else { "file" };
@@ -4325,14 +3777,6 @@ impl FileMove {
     }
 }
 
-// A local `atomic_write` used to live here. It is gone: [`crate::core::persist::atomic_write`] does
-// the same job and is strictly stronger — it stages with `create_new` (concurrent writers can never
-// share a staging path) and replaces via `MoveFileExW(WRITE_THROUGH)` on Windows instead of a plain
-// `fs::rename`. Every write path in this file already called the `persist` one; only this copy's own
-// tests still referenced it, and they now exercise `persist` directly.
-
-/// A sibling temp path for staging an existing file/dir out of the way during an overwrite. Lives in
-/// the same directory as `p`, so the stash rename stays on one filesystem (and is thus atomic).
 fn stash_path(p: &Path) -> PathBuf {
     static STASH_COUNTER: AtomicUsize = AtomicUsize::new(0);
     let parent = p
@@ -4344,9 +3788,6 @@ fn stash_path(p: &Path) -> PathBuf {
     parent.join(format!(".{fname}.aizen-stash.{}.{n}", std::process::id()))
 }
 
-/// Rename `src` → `dst`, falling back to copy-then-delete when they live on different filesystems
-/// (`fs::rename` returns `ErrorKind::CrossesDevices`, or a raw OS error on older toolchains). The
-/// happy path is a single atomic `rename` that preserves the inode + metadata.
 fn move_path(src: &Path, dst: &Path) -> std::io::Result<()> {
     match std::fs::rename(src, dst) {
         Ok(()) => {
@@ -4356,15 +3797,12 @@ fn move_path(src: &Path, dst: &Path) -> std::io::Result<()> {
             Ok(())
         }
         Err(e) if is_cross_device(&e) => {
-            // Cross-device: recursively copy then remove the source. Directories are walked; files
-            // are a straight copy (which carries permissions via std on both Windows and Unix).
             copy_recursive(src, dst)?;
             let removed = if src.is_dir() {
                 std::fs::remove_dir_all(src)
             } else {
                 std::fs::remove_file(src)
             };
-            // Recursive deletion can fail after removing a prefix; never keep old proof on error.
             crate::core::exec_ctx::note_native_mutation(src);
             removed
         }
@@ -4372,20 +3810,15 @@ fn move_path(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Whether a rename error is "these paths are on different filesystems" (the only case worth a
-/// copy-then-delete fallback). `CrossesDevices` is unstable-named but stable-valued; also match the
-/// raw OS codes (Windows ERROR_NOT_SAME_DEVICE=17, Unix EXDEV=18) so we don't depend on the name.
 fn is_cross_device(e: &std::io::Error) -> bool {
     matches!(e.raw_os_error(), Some(17) | Some(18))
 }
 
-/// Recursively copy `src` → `dst` (file or directory). Used only on the cross-filesystem move path.
 fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     if src.is_dir() {
         let existed = dst.exists();
         let created = std::fs::create_dir_all(dst);
         if !existed {
-            // Recursive creation may leave a prefix even when the final mkdir fails.
             crate::core::exec_ctx::note_native_mutation(dst);
         }
         created?;
@@ -4400,15 +3833,12 @@ fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
         }
         let copied = std::fs::copy(src, dst);
         if copied.is_ok() || dst.exists() {
-            // A failed copy can leave a truncated destination; output success is not required.
             crate::core::exec_ctx::note_native_mutation(dst);
         }
         copied.map(|_| ())
     }
 }
 
-/// Prefix of a `file_edit` result that previewed without writing (`dry_run: true`). The loop
-/// keeps the full diff for such a result — the preview IS the answer.
 pub(crate) const DRY_RUN_PREFIX: &str = "dry-run";
 
 fn dry_run_arg(args: &Value) -> bool {
@@ -4417,31 +3847,20 @@ fn dry_run_arg(args: &Value) -> bool {
         .unwrap_or(false)
 }
 
-/// The outcome of ONE replacement (pure; computed in memory). `before`/`after` feed the diff
-/// preview; `count`/`rung` feed the human summary (which rung matched is surfaced so a
-/// looser-than-exact match is always visible in the result).
 #[derive(Debug)]
 struct EditApplied {
     content: String,
     before: String,
     after: String,
     count: usize,
-    /// Which ladder rung applied: "exact" | "indent" | "ws-norm" | "anchor-trim" | "unescape" |
-    /// "blank-norm".
     rung: &'static str,
-    /// 1-based line (in the PRE-edit content) where the replaced region starts — feeds the diff
-    /// preview's `@@` hunk header so the TUI can gutter real line numbers. First match for
-    /// `replace_all`.
     start_line: usize,
 }
 
-/// 1-based line number of byte offset `at` in `content` (`at` must sit on a char boundary).
 fn line_at(content: &str, at: usize) -> usize {
     content[..at].matches('\n').count() + 1
 }
 impl EditApplied {
-    /// Human summary. The "exact" and "indent" wordings are byte-identical to the original
-    /// `file_edit` strings (regression-gated by the existing tests).
     fn summary(&self) -> String {
         let kind = match self.rung {
             "indent" => "indentation-tolerant match",
@@ -4459,32 +3878,10 @@ impl EditApplied {
     }
 }
 
-/// Rungs R3–R5 skip oversized hunks (quadratic-ish scans buy nothing on giant blocks).
 const LADDER_MAX_LINES: usize = 200;
 const LADDER_MAX_BYTES: usize = 16 * 1024;
-/// The nearest-miss report is skipped on very large files (the scan is O(lines × hunk-lines)).
 const NEAREST_MISS_MAX_FILE_LINES: usize = 20_000;
 
-/// Apply ONE replacement to `content` — the shared matcher behind both `file_edit` and
-/// the batch `edits` form (pure, no IO). A LADDER of progressively looser strategies (the Aider lesson:
-/// every rescued edit is a saved round-trip — a ~9× edit-error reduction was measured for this
-/// class of matcher), with one invariant at every rung: EXACTLY one match applies; more than one
-/// is a hard "ambiguous" error that never falls through to a looser rung (a looser rung must not
-/// resolve an ambiguity a stricter one detected); zero falls through.
-///
-///   R1 exact           — `content.matches(old)` (`replace_all` lives here ONLY)
-///   R2 indent-tolerant — per-line trim (the #1 real failure: leading indentation)
-///   R3 ws-normalized   — per-line interior whitespace collapsed (`foo( a,  b )` ≡ `foo(a, b)`)
-///   R4 anchor-trim     — a first/last line byte-identical in old AND new (pure context) is
-///                        dropped from BOTH and R1–R3 retried: semantics-preserving by construction
-///   R5 escape-norm     — JSON-unescape old AND new (the double-escaped-arguments failure mode)
-///   R5.5 blank-norm    — match ignoring blank lines (the model added/dropped an empty line inside
-///                        the block, so its fixed line count no longer aligns with the file)
-///   R6 nearest-miss    — terminal failure with the best-scoring region quoted (line numbers +
-///                        "copy EXACTLY from this"), so the retry lands in ONE turn
-///
-/// `old` MUST be non-empty (create-new is the caller's concern). `label` names the target in
-/// errors (a path for the single form; "edit #N (path)" for the batch form).
 fn apply_one_edit(
     content: &str,
     old: &str,
@@ -4495,7 +3892,6 @@ fn apply_one_edit(
     if old.is_empty() {
         bail!("empty old_string is only valid for creating a new file (file_edit), not mid-edit");
     }
-    // R1 exact.
     let count = content.matches(old).count();
     if count > 0 {
         if count > 1 && !replace_all {
@@ -4516,13 +3912,11 @@ fn apply_one_edit(
             start_line,
         });
     }
-    // R2 indent-tolerant (kept uncapped + byte-stable messages — the original fallback).
     if let Some(a) = block_rung(content, old, new, trim_norm, "indent", label, replace_all)? {
         return Ok(a);
     }
     let within_caps = old.lines().count() <= LADDER_MAX_LINES && old.len() <= LADDER_MAX_BYTES;
     if within_caps {
-        // R3 whitespace-run-normalized.
         if let Some(a) = block_rung(
             content,
             old,
@@ -4534,23 +3928,17 @@ fn apply_one_edit(
         )? {
             return Ok(a);
         }
-        // R4 anchor-trim: drop a SHARED (old==new) first/last context line from both sides.
         for (o2, n2) in anchor_trim_variants(old, new) {
             if let Some(a) = try_pair(content, &o2, &n2, "anchor-trim", label, replace_all)? {
                 return Ok(a);
             }
         }
-        // R5 escape-normalized (only when unescaping actually changes old).
         if let Some(o2) = json_unescape(old) {
             let n2 = json_unescape(new).unwrap_or_else(|| new.to_string());
             if let Some(a) = try_pair(content, &o2, &n2, "unescape", label, replace_all)? {
                 return Ok(a);
             }
         }
-        // R5.5 blank-line-insensitive: the model added or dropped a blank line INSIDE the block, so
-        // its line count no longer lines up with the file and the fixed-`k` rungs above all miss.
-        // Match on the non-blank trimmed lines only; splice the whole spanned region (interior blanks
-        // included) so `new` fully redefines it. Same 1-match invariant as every other rung.
         {
             let ranges = blank_insensitive_blocks(content, old);
             match ranges.len() {
@@ -4580,7 +3968,6 @@ fn apply_one_edit(
             }
         }
     }
-    // R6 terminal: nearest-miss report so the model's retry can copy the real bytes.
     if content.lines().count() <= NEAREST_MISS_MAX_FILE_LINES {
         if let Some(hint) = nearest_miss(content, old) {
             bail!(
@@ -4593,9 +3980,6 @@ fn apply_one_edit(
     bail!("old_string not found in {label} (even ignoring indentation) — re-read the file; it may have changed")
 }
 
-/// One full sub-ladder (R1 exact → R2 trim → R3 ws-collapse) over a DERIVED (old,new) pair —
-/// the driver for the R4/R5 variants. Same invariant: 1 ⇒ apply as `rung`, >1 ⇒ hard error,
-/// 0 ⇒ `None` (fall through).
 fn try_pair(
     content: &str,
     old: &str,
@@ -4605,7 +3989,7 @@ fn try_pair(
     replace_all: bool,
 ) -> Result<Option<EditApplied>> {
     if old.trim().is_empty() {
-        return Ok(None); // a variant that trimmed away all signal proves nothing
+        return Ok(None);
     }
     let count = content.matches(old).count();
     if count == 1 || (count > 1 && replace_all) {
@@ -4633,8 +4017,6 @@ fn try_pair(
     block_rung(content, old, new, ws_collapse, rung, label, replace_all)
 }
 
-/// One block-matching rung over normalized lines: exactly 1 block ⇒ apply, >1 ⇒ hard ambiguous
-/// error, 0 ⇒ `None` (fall through). The "indent" wording stays byte-identical to the original.
 fn block_rung(
     content: &str,
     old: &str,
@@ -4673,9 +4055,6 @@ fn block_rung(
     }
 }
 
-/// `replace_all` on a tolerant rung: splice `new` into EVERY matched block (ascending byte ranges;
-/// a block that overlaps the previous splice is skipped). `before`/`start_line` describe the first
-/// block — the diff preview shows one representative hunk, the summary carries the count.
 fn splice_all(
     content: &str,
     ranges: &[(usize, usize)],
@@ -4706,12 +4085,6 @@ fn splice_all(
     }
 }
 
-/// Preserve the file's line endings across a tolerant-rung splice. The matched span (`before`)
-/// includes the trailing `\r` of a CRLF line while the `\n` itself sits just past it — `after_be`
-/// (the tail from `be`) starts with that `\n`. A model-supplied `new` is typically bare-LF, so a
-/// naive splice drops the boundary `\r` and leaves a lone-LF line among CRLF neighbours (Windows
-/// mixed-ending corruption). When the replaced region was CRLF, convert `new`'s internal breaks to
-/// CRLF and restore the boundary `\r`. LF files are returned untouched (byte-identical to before).
 fn preserve_eol(new: &str, before: &str, after_be: &str) -> String {
     let crlf = before.contains("\r\n") || before.ends_with('\r');
     if !crlf {
@@ -4728,22 +4101,14 @@ fn preserve_eol(new: &str, before: &str, after_be: &str) -> String {
     out
 }
 
-/// Per-line trim — the R2 normalization (leading indentation + trailing whitespace + CRLF).
 fn trim_norm(l: &str) -> String {
     l.trim().to_string()
 }
 
-/// Per-line whitespace-INSENSITIVE comparison — the R3 normalization (`foo( a,  b )` ≡
-/// `foo(a, b)`). All whitespace is dropped for matching; the theoretical conflation (`let x` vs
-/// `letx`) is guarded by the exactly-1-match invariant, and the rung name in the result summary
-/// makes any loose match visible.
 fn ws_collapse(l: &str) -> String {
     l.split_whitespace().collect::<Vec<_>>().concat()
 }
 
-/// R4 variants: when the first and/or last line of `old` is BYTE-IDENTICAL in `new` (pure
-/// unchanged context), dropping it from BOTH sides cannot change the result — but can rescue a
-/// match when that context line was mis-copied elsewhere. Order: drop-first, drop-last, drop-both.
 fn anchor_trim_variants(old: &str, new: &str) -> Vec<(String, String)> {
     let ol: Vec<&str> = old.lines().collect();
     let nl: Vec<&str> = new.lines().collect();
@@ -4768,9 +4133,6 @@ fn anchor_trim_variants(old: &str, new: &str) -> Vec<(String, String)> {
     out
 }
 
-/// Undo one level of JSON string escaping (`\n` `\t` `\r` `\"` `\\`) — the double-escaped-arguments
-/// failure mode where the model ships literal `\n` sequences instead of newlines. `None` when
-/// nothing changed (the rung is then skipped). Unknown escapes pass through untouched.
 fn json_unescape(s: &str) -> Option<String> {
     if !s.contains('\\') {
         return None;
@@ -4814,9 +4176,6 @@ fn json_unescape(s: &str) -> Option<String> {
     changed.then_some(out)
 }
 
-/// R6: the best-scoring window of the file vs `old` (mean per-line Jaro-Winkler on trimmed
-/// lines), quoted with line numbers so the model's retry copies REAL bytes. `None` below the 0.55
-/// similarity floor ("no similar region" is more honest than a random quote).
 fn nearest_miss(content: &str, old: &str) -> Option<String> {
     let lines: Vec<&str> = content.lines().collect();
     let ol: Vec<&str> = old.lines().collect();
@@ -4856,16 +4215,12 @@ fn nearest_miss(content: &str, old: &str) -> Option<String> {
     ))
 }
 
-/// Find full-line blocks in `content` that match `old` under a per-line normalization. Returns the
-/// byte range [start, end) of each matching block (line-aligned: from the first matched line's
-/// start through the last matched line's end, excluding the trailing newline).
 fn normalized_blocks(content: &str, old: &str, norm: fn(&str) -> String) -> Vec<(usize, usize)> {
     let old_norm: Vec<String> = old.lines().map(norm).collect();
     let k = old_norm.len();
     if k == 0 {
         return Vec::new();
     }
-    // Byte spans of every line in content (line content excludes the '\n').
     let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut start = 0usize;
     for (idx, ch) in content.char_indices() {
@@ -4889,15 +4244,7 @@ fn normalized_blocks(content: &str, old: &str, norm: fn(&str) -> String) -> Vec<
     out
 }
 
-/// R5.5: find blocks matching `old` when blank lines are IGNORED on both sides — the model added or
-/// dropped an empty line inside the block, so its fixed line count no longer aligns and every rung
-/// above (which needs exactly `k` consecutive lines) misses. The comparison is over the trimmed,
-/// NON-blank lines only; the returned byte range still covers the WHOLE spanned region in the file
-/// (interior blank lines included), so splicing `new` in redefines it wholesale. Returns each
-/// matching block's `[start, end)` (line-aligned, excluding the trailing newline). A block whose
-/// non-blank content is empty proves nothing → no ranges (the caller then falls through to R6).
 fn blank_insensitive_blocks(content: &str, old: &str) -> Vec<(usize, usize)> {
-    // The signature we match: `old`'s non-blank lines, trimmed.
     let want: Vec<String> = old
         .lines()
         .map(|l| l.trim().to_string())
@@ -4907,7 +4254,6 @@ fn blank_insensitive_blocks(content: &str, old: &str) -> Vec<(usize, usize)> {
     if k == 0 {
         return Vec::new();
     }
-    // Byte spans of every line in content (line content excludes the '\n').
     let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut start = 0usize;
     for (idx, ch) in content.char_indices() {
@@ -4918,8 +4264,6 @@ fn blank_insensitive_blocks(content: &str, old: &str) -> Vec<(usize, usize)> {
     }
     spans.push((start, content.len()));
 
-    // Index the NON-blank lines (trimmed text + which content-line they came from), so a matched run
-    // of `k` non-blank lines can be mapped back to the first/last physical line for the byte span.
     let nonblank: Vec<(usize, String)> = spans
         .iter()
         .enumerate()
@@ -4940,24 +4284,13 @@ fn blank_insensitive_blocks(content: &str, old: &str) -> Vec<(usize, usize)> {
     out
 }
 
-/// A compact **unified diff** of an edit: common leading/trailing lines are trimmed away (so a big
-/// block collapses to just its changed window), the removed lines are prefixed `-`, the added lines
-/// `+`, and a couple of context lines (prefixed with a space) bracket the change, under a
-/// `@@ -N,c +N,c @@` hunk header carrying the window's 1-based file line. Gives the model
-/// cheap verifiability AND is what the TUI renders as the side-by-side diff panes — the lines
-/// are `^[-+]`-prefixed at column 0 so the display can pick them out unambiguously. Both sides are
-/// capped so a giant replacement can't flood the result.
-///
-/// Callers pass the SMALL changed region (single form: `applied.before`/`after`; batch form: each
-/// per-edit before/after), so the prefix/suffix trim is enough — no full LCS needed.
 fn diff_preview(before: &str, after: &str, base_line: usize) -> String {
-    const CTX: usize = 2; // context lines kept on each side of the change
-    const MAX_SIDE: usize = 40; // cap removed / added lines shown per side
+    const CTX: usize = 2;
+    const MAX_SIDE: usize = 40;
 
     let b: Vec<&str> = before.lines().collect();
     let a: Vec<&str> = after.lines().collect();
 
-    // Longest common prefix, then longest common suffix that doesn't overlap the prefix.
     let mut p = 0;
     while p < b.len() && p < a.len() && b[p] == a[p] {
         p += 1;
@@ -4973,10 +4306,6 @@ fn diff_preview(before: &str, after: &str, base_line: usize) -> String {
     let added = &a[p..a.len() - s];
 
     let mut out = String::new();
-    // `@@ -N,c +N,c @@` hunk header anchoring the window in the FILE (`base_line` = 1-based file
-    // line of `before`'s first line; 0 = unknown → header omitted). Counts are the true window
-    // sizes even when the visual cap below elides lines — the `…` note says what was cut. Gives
-    // the model a line anchor for follow-up edits and gives the TUI its gutter numbers.
     let lead = p.min(CTX);
     if base_line > 0 {
         let start = base_line + p - lead;
@@ -4987,7 +4316,6 @@ fn diff_preview(before: &str, after: &str, base_line: usize) -> String {
             lead + added.len() + trail
         ));
     }
-    // leading context (from the shared prefix)
     for line in &b[p.saturating_sub(CTX)..p] {
         out.push_str(&format!(" {line}\n"));
     }
@@ -5006,7 +4334,6 @@ fn diff_preview(before: &str, after: &str, base_line: usize) -> String {
     if added.len() > MAX_SIDE {
         out.push_str(&format!("…({} more lines added)\n", added.len() - MAX_SIDE));
     }
-    // trailing context (from the shared suffix)
     let suf_start = b.len() - s;
     for line in &b[suf_start..(suf_start + CTX).min(b.len())] {
         out.push_str(&format!(" {line}\n"));
@@ -5014,10 +4341,6 @@ fn diff_preview(before: &str, after: &str, base_line: usize) -> String {
     out.trim_end_matches('\n').to_string()
 }
 
-// ── shell_run ────────────────────────────────────────────────────────────────
-
-/// Restore detection is broader than target proof. Only a simple direct Git command without
-/// routing options has a cwd-bound target; wrappers/chains/alternate worktrees fail before spawn.
 fn shell_restore_preflight(command: &str, ctx: Option<&ExecutionContext>) -> Result<bool> {
     if !crate::agent::cmd_guard::delegated_restore_command(command) {
         return Ok(false);
@@ -5066,7 +4389,6 @@ fn shell_restore_preflight(command: &str, ctx: Option<&ExecutionContext>) -> Res
     Ok(true)
 }
 
-/// Exclusion belongs to the physical tree and actual pipe readers, never the async observer.
 struct ShellOwnership {
     _physical: crate::core::workspace_txn::PhysicalEffectLease,
     _ctx: Option<ExecutionContext>,
@@ -5101,7 +4423,6 @@ fn spawn_shell_drain<R: std::io::Read + Send + 'static>(
     Ok(rx)
 }
 
-/// Also runs on early error/unwind. Unknown containment never becomes a fabricated exit proof.
 struct ShellSettlement {
     lifetime: Option<std::sync::Arc<ShellLifetime>>,
     child: std::sync::Arc<Mutex<std::process::Child>>,
@@ -5123,7 +4444,6 @@ impl ShellSettlement {
 impl Drop for ShellSettlement {
     fn drop(&mut self) {
         let Some(lifetime) = self.lifetime.clone() else {
-            // Gate OFF retains legacy serial cleanup, with no process-long exclusion claim.
             let mut child = self.child.lock().unwrap_or_else(|error| error.into_inner());
             crate::core::proctree::kill_tree(&mut child, &self.containment);
             return;
@@ -5131,7 +4451,7 @@ impl Drop for ShellSettlement {
         let child = self.child.clone();
         let containment = self.containment.clone();
         let Some(waiter) = self.waiter.take() else {
-            return; // The normal return already proved the reaped tree empty.
+            return;
         };
         let _ = std::thread::Builder::new()
             .name("shell-settlement".into())
@@ -5148,14 +4468,11 @@ impl Drop for ShellSettlement {
                             lifetime.prove_tree_settled();
                             break;
                         }
-                        // A killed tree empties at once. A descendant that left the containment
-                        // boundary never does; stop observing and let the final ownership drop
-                        // quarantine it rather than spin for the session.
                         Ok(Some(false)) if std::time::Instant::now() < deadline => {
                             std::thread::sleep(Duration::from_millis(40))
                         }
                         Ok(Some(false)) => break,
-                        Ok(None) | Err(_) => break, // Final ownership drop quarantines unknown trees.
+                        Ok(None) | Err(_) => break,
                     }
                 }
             });
@@ -5166,8 +4483,6 @@ pub(super) struct ShellRun {
     root: PathBuf,
 }
 
-/// Recognize only an entire, literal browser-open action. An accepted URL is
-/// passed as a single argument to the OS launcher, never interpreted by a shell.
 fn browser_open_url(command: &str, os: &str) -> Option<url::Url> {
     fn word(line: &str) -> Option<(&str, &str)> {
         let (word, tail) = line.split_once([' ', '\t'])?;
@@ -5251,8 +4566,6 @@ fn browser_open_url(command: &str, os: &str) -> Option<url::Url> {
             literal
         }
         _ => {
-            // Compound commands, expansions, globbing and redirections stay on
-            // the ordinary shell path with its normal effect tracking.
             if !argument
                 .bytes()
                 .all(|ch| ch.is_ascii_alphanumeric() || b":/._-~=#".contains(&ch))
@@ -5397,9 +4710,6 @@ impl Tool for ShellRun {
     fn name(&self) -> &str {
         "shell_run"
     }
-    /// The full command line and the directory it runs in — the header clips a command to
-    /// its first word, and `python deploy.py --prod --force-delete` approved as `deploy.py`
-    /// is the audit's first finding.
     fn preview(&self, args: &Value) -> Option<crate::agent::tools::ApprovalPreview> {
         let command = args.get("command")?.as_str()?;
         let dir = match args.get("cwd").and_then(|v| v.as_str()) {
@@ -5483,7 +4793,6 @@ impl Tool for ShellRun {
             Some(c) => confine(&self.root, c, true)?,
             None => self.root.clone(),
         };
-        // Resolve/warm repository identity before physical admission, never nested under that gate.
         let restore_root = if restore {
             let actual = crate::core::workspace_txn::WorkspaceIdentity::discover_cached(&dir)?
                 .canonical_root;
@@ -5497,10 +4806,6 @@ impl Tool for ShellRun {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let timeout = Duration::from_secs(shell_timeout_secs());
-        // One construction path for every model-run command: the sandbox runner wraps the platform
-        // shell (same `cmd /C chcp 65001>nul` / `sh -c` shape as always), scrubs the environment,
-        // arms the platform backend, and refuses outright where policy says so (strict without
-        // kernel backing, unattended without opt-in).
         let request = match &browser_url {
             Some(url) => browser_open_request(url.clone(), dir.clone(), self.root.clone())?,
             None => crate::sandbox::request::SandboxRequest::shell(
@@ -5512,20 +4817,10 @@ impl Tool for ShellRun {
         };
         let mut sbx =
             crate::sandbox::runner::prepare_std(request.network(network).wall_timeout(timeout))?;
-        // stdin = null (not inherited): on Windows a shared console-input handle lets `cmd.exe`
-        // (and the CRT) call SetConsoleMode on OUR input buffer and reset it on exit — clearing
-        // ENABLE_MOUSE_INPUT and re-enabling QuickEdit. That silently kills the retained TUI's mouse
-        // capture, so after a shell command the wheel leaks back through as ↑/↓ keys and the
-        // transcript can no longer be scrolled (the "can't scroll during/after a task" bug). A null
-        // stdin means the child never touches the console input handle, so our mode survives. The
-        // command already runs non-interactively (drained pipes, wall-clock timeout), so it has no
-        // legitimate use for the terminal's stdin anyway.
         sbx.command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // Fresh physical admission is never borrowed from inherited/scoped writer bookkeeping.
-        // The executor excludes shell_run from its central physical gate to avoid double admission.
         let strict_lifetime = crate::agent::workflow::SCOPED_NATIVE_PARALLEL_ENABLED;
         let physical = if strict_lifetime {
             Some(if restore {
@@ -5554,11 +4849,6 @@ impl Tool for ShellRun {
             sbx.finish(crate::sandbox::runner::Outcome::Cancelled);
             return Ok("error: command cancelled before shell spawn".to_string());
         }
-        // Contain the tree BEFORE anything can go wrong with it: on Windows we spawn a `cmd.exe`
-        // wrapper, so killing our direct child leaves the real work (cargo, node, a dev server)
-        // orphaned — still running, and still holding the write end of the pipes below.
-        // Opaque command admission invalidates proof even if it later fails or detaches.
-        // This is after all typed refusal/cancellation paths, never derived from exit text.
         if let Some(ctx) = ctx.as_ref().filter(|_| workspace_effect) {
             ctx.note_task_effects_at(Some(&dir));
         }
@@ -5573,8 +4863,6 @@ impl Tool for ShellRun {
             Err(error) => {
                 if !error.cleanup_verified() {
                     let note = error.to_string();
-                    // An unproved protected-spawn cleanup retains actual child/job, sandbox and
-                    // physical/context ownership. Never convert it into a settled spawn failure.
                     std::mem::forget((error, physical, ctx, sbx, _restore_guard));
                     return Err(
                         anyhow::Error::new(crate::agent::tools::ToolEffectsUnsettled(
@@ -5602,8 +4890,6 @@ impl Tool for ShellRun {
                 quarantine_shell,
             ))
         });
-        // Gate OFF never seats long-lived writer/context ownership or permanent quarantine.
-        // Gate ON registers every actual worker before any can publish settlement.
         let out_lifetime = lifetime.as_ref().map(|lifetime| lifetime.drain());
         let err_lifetime = lifetime.as_ref().map(|lifetime| lifetime.drain());
         let mut settlement = ShellSettlement {
@@ -5612,8 +4898,6 @@ impl Tool for ShellRun {
             child: child.clone(),
             containment: containment.clone(),
         };
-        // The actual readers publish directly. A timed-out observer leaves their ownership
-        // intact until they finish rather than starting a second thread to join each reader.
         let out = spawn_shell_drain("shell-stdout", out_pipe, out_lifetime)?;
         let err = spawn_shell_drain("shell-stderr", err_pipe, err_lifetime)?;
 
@@ -5635,9 +4919,6 @@ impl Tool for ShellRun {
                     break None;
                 }
                 Ok(None) => {
-                    // User pressed Esc (cooperative cancel) — kill the tree now instead of blocking
-                    // the whole turn up to the timeout. This is what makes Esc responsive during a
-                    // long command (the confirmed "can't cancel while a tool runs" bug).
                     let cancel_requested =
                         cancel.as_ref().is_some_and(|token| token.is_cancelled());
                     if cancel_requested {
@@ -5651,10 +4932,6 @@ impl Tool for ShellRun {
                         crate::core::proctree::kill_tree(&mut child, &containment);
                         break None;
                     }
-                    // Tell the user what is taking so long, once every 30s. The working pill already
-                    // animates and counts elapsed seconds, so liveness is covered — what it cannot
-                    // say is WHICH command is still out, or that a ceiling is approaching. Without
-                    // that, a 2-minute build and a wedged process look identical from the outside.
                     let waited = start.elapsed().as_secs();
                     if waited >= next_note {
                         note_slow_command(command, waited, timeout.as_secs());
@@ -5668,14 +4945,7 @@ impl Tool for ShellRun {
                 }
             }
         };
-        // Wrapper completion is not tree completion; terminate remaining contained descendants.
-        // The detached settlement monitor owns the proof and retains all gates on uncertainty.
         crate::core::proctree::terminate_tree(&containment);
-        // Never join a pipe reader unbounded. If containment failed (or a descendant escaped the job
-        // via its own detached wrapper) an orphan can still hold the write end, and `read_to_end`
-        // only returns on EOF = last writer closed — a wait that a wedged process never ends. A
-        // reproduction of exactly this blocked >12s on a 45s sleeper. Take whatever the readers have
-        // finished within the grace window; a lost tail beats a frozen agent.
         let deadline = Instant::now() + DRAIN_GRACE;
         let out = out.recv_timeout(deadline.saturating_duration_since(Instant::now()));
         let err = err.recv_timeout(deadline.saturating_duration_since(Instant::now()));
@@ -5683,13 +4953,9 @@ impl Tool for ShellRun {
         let mut stdout = out.unwrap_or_default();
         let stderr = err.unwrap_or_default();
         if status.is_some() {
-            // End the physical lease before returning a normal exit, including a nonzero exit.
-            // A pending pipe still holds its own token and therefore retains the lease.
             settlement.settle_reaped_tree();
         }
         if pipes_cut {
-            // Say so rather than presenting a truncated log as complete — the model would otherwise
-            // reason from output it cannot tell is partial.
             stdout.push_str(
                 "\n[output truncated: a surviving child process still held the pipe open; \
                  the command's own result above may be incomplete]",
@@ -5711,11 +4977,7 @@ impl Tool for ShellRun {
         match status {
             None if cancelled => Ok("error: command cancelled by the user (Esc)".to_string()),
             None => {
-                // Surface stderr too (the success branch already does) so a killed build's diagnostics
-                // aren't lost to the model — they're often the most useful part of a timeout.
                 let secs = shell_timeout_secs();
-                // Report the kill's real reach. Claiming "whole tree" when containment was
-                // unavailable would hide a live orphan from the one person who could stop it.
                 let scope = if containment.is_contained() {
                     "killed, whole process tree"
                 } else {
@@ -5754,24 +5016,9 @@ impl Tool for ShellRun {
     }
 }
 
-/// Read a child pipe to a string (best-effort; used on a drain thread).
-///
-/// Reads RAW BYTES then decodes lossily — NOT `read_to_string`, which returns `Err` and leaves
-/// the buffer EMPTY on the first invalid-UTF-8 byte. On non-English Windows, `cmd`/PowerShell emit
-/// output in the OEM/ANSI codepage (CP437/850/1258, etc.), so `dir` listings and accented
-/// filenames are not valid UTF-8 → `read_to_string` would silently drop the ENTIRE output and the
-/// agent would see a blank result. Lossy decoding keeps the ASCII structure (paths, sizes, the
-/// listing layout) and only the odd accented byte degrades to `�`.
-///
-/// BOUNDED IN RAM, not just in the transcript: the old `read_to_end` buffered the child's whole
-/// output before `truncate_result` ever saw it, so one `cat`ed multi-gigabyte file OOMed the CLI
-/// (the `process` tool ring-buffers at ingest; this path forgot to). Head + tail are kept —
-/// build/test logs put the verdict at the end — with a marker naming what fell out.
 pub(crate) fn drain<R: std::io::Read>(pipe: Option<R>) -> String {
-    /// First bytes kept verbatim (the command header, the first error).
-    const HEAD: usize = 1 << 20; // 1 MB
-    /// Last bytes kept verbatim (the exit summary, the failing test names).
-    const TAIL: usize = 1 << 20; // 1 MB
+    const HEAD: usize = 1 << 20;
+    const TAIL: usize = 1 << 20;
     let Some(mut p) = pipe else {
         return String::new();
     };
@@ -5801,7 +5048,6 @@ pub(crate) fn drain<R: std::io::Read>(pipe: Option<R>) -> String {
             .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
     };
     if dropped == 0 {
-        // Decode once when no bytes are missing so a UTF-8 character spanning the split survives.
         head.extend_from_slice(&tail);
         return decode(head);
     }
@@ -5814,28 +5060,13 @@ pub(crate) fn drain<R: std::io::Read>(pipe: Option<R>) -> String {
     out
 }
 
-// ── git_inspect ──────────────────────────────────────────────────────────────
-
-/// Wall-clock cap for one `git_inspect` query. Generous for `blame` on a large file; a read-only
-/// query that needs longer is a query to narrow, not to wait on.
 const GIT_INSPECT_TIMEOUT: Duration = crate::core::git_ops::INSPECT_TIMEOUT;
 
-/// Transcript cap for one `git_inspect` result (chars). A whole-tree `git diff` can be megabytes;
-/// the drain threads already bound RAM, this bounds what rides the conversation.
 const GIT_INSPECT_MAX_CHARS: usize = 20_000;
 
-/// Default / ceiling for `log`'s commit count.
 const GIT_LOG_DEFAULT: usize = 20;
 const GIT_LOG_CAP: usize = 100;
 
-/// Read-only git queries for sub-agents that hold NO shell. Without this, the read-only roles are
-/// blind to version control: a `nemesis` (reviewer) dispatch cannot see the diff it was asked to
-/// review, and a `metis` (planner) cannot check what recently changed. The action set is a CLOSED
-/// enum mapped to fixed argv (exec form, no shell anywhere), with the two model-supplied strings
-/// (`path`, `rev`) validated here — so mutation is impossible by construction, not by prompt.
-///
-/// Shell-capable scopes get it too (it rides `subagent_read_only_base`): redundant next to
-/// `shell_run`, but a uniform base keeps the read-only classification in one place.
 struct GitInspect {
     root: PathBuf,
 }
@@ -5845,9 +5076,6 @@ impl GitInspect {
     }
 }
 
-/// Accept a revision / range argument (`HEAD~3`, `main..HEAD`, `a1b2c3`, `v0.6.6`, `@{u}`,
-/// `HEAD:src/lib.rs`). Refuses anything that could read as a git OPTION (leading `-`) or smuggle
-/// bytes past the argv boundary (whitespace/control chars), and anything absurdly long.
 fn valid_git_rev(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 200
@@ -5891,8 +5119,6 @@ impl Tool for GitInspect {
                 ));
             }
         };
-        // Git resolves literal paths against the explicitly bound workspace. Avoid canonicalizing
-        // file arguments into Windows verbatim paths, which Git may not accept.
         let path = match args.get("path").and_then(|v| v.as_str()).map(str::trim) {
             None | Some("") => None,
             Some(p)
@@ -5919,7 +5145,6 @@ impl Tool for GitInspect {
         if action == "reflog" && path.is_some() {
             return Ok("error: reflog records ref movement, not file history; omit path".into());
         }
-        // Fixed argv per action; literal pathspecs are enforced by the shared inspection profile.
         let mut argv: Vec<String> = Vec::new();
         match action {
             "status" => argv.extend(["status".into(), "--short".into(), "--branch".into()]),
@@ -6009,7 +5234,6 @@ impl Tool for GitInspect {
             argv.push(p.clone());
         }
 
-        // The shared profile uses the resolved Git executable and the consuming sandbox runner.
         let sbx = crate::core::git_ops::prepare_inspection(&self.root, argv)?;
         git_inspect_result(action, sbx.output_bounded(GIT_INSPECT_TIMEOUT, DRAIN_GRACE))
     }
@@ -6087,10 +5311,7 @@ fn git_inspect_result(
     Ok(out.trim_end().to_string())
 }
 
-// ── skill_load ───────────────────────────────────────────────────────────────
-
 struct SkillLoad {
-    // Parent tools can change during a session; a child's registry is frozen per dispatch.
     scoped_tools: Option<HashSet<String>>,
 }
 impl Tool for SkillLoad {
@@ -6129,23 +5350,18 @@ impl Tool for SkillLoad {
                         sk.key()
                     );
                 }
-                // Voyager reinforcement: a real load is organic reuse — bump `uses` so a repeatedly
-                // useful skill floats to the top of the always-on index and survives its line cap.
-                // Best-effort: a bump failure (repo-shipped skill, or I/O) must never break the load.
-                let _ = crate::skills::record_use_loaded(&sk);
-                // Hebbian cross-kind link: this procedure fired alongside the facts recalled for the
-                // turn, so wire them together. That is what later lets the facts of a NEW turn name
-                // the skills that mattered last time — the "used together" signal is not derivable
-                // from either store's contents, exactly like the fact-to-fact edges.
-                crate::skills::note_skill_cofire(sk.key());
+                if let Some(ctx) = crate::core::exec_ctx::current() {
+                    ctx.record_loaded_skill(sk.clone());
+                } else {
+                    let _ = crate::skills::record_use_loaded(&sk);
+                    crate::skills::note_skill_cofire(sk.key());
+                }
                 Ok(crate::skills::render_loaded(&sk))
             }
             None => bail!("no installed skill named '{name}' in this workspace"),
         }
     }
 }
-
-// ── skill_save ───────────────────────────────────────────────────────────────
 
 struct SkillSave;
 impl Tool for SkillSave {
@@ -6193,12 +5409,6 @@ impl Tool for SkillSave {
     }
 }
 
-// ── skill_refine ─────────────────────────────────────────────────────────────
-
-/// Voyager curriculum: improve an EXISTING skill's steps in place, archiving the prior version so
-/// nothing learned is lost and the usage track record carries forward. This is the "skills get
-/// better with experience" tool — distinct from `skill_save` (which mints a NEW skill and refuses
-/// to touch an existing one).
 struct SkillRefine;
 impl Tool for SkillRefine {
     fn name(&self) -> &str {
@@ -6240,12 +5450,6 @@ impl Tool for SkillRefine {
     }
 }
 
-// ── skill_forget ───────────────────────────────────────────────────────────────
-
-/// Retire a skill the curriculum has outgrown. The counterpart `skill_save`/`skill_refine` lacked:
-/// skills are minted AUTOMATICALLY by the end-of-turn secretary, so without a retire path the index
-/// only ever grows and a wrong or superseded procedure keeps costing prompt lines forever. Soft, like
-/// `memory_forget` — the file moves to `.archive/`, so this is reversible (`/skills` restores).
 struct SkillForget;
 impl Tool for SkillForget {
     fn name(&self) -> &str {
@@ -6285,11 +5489,6 @@ impl Tool for SkillForget {
     }
 }
 
-// ── persona_create ─────────────────────────────────────────────────────────────
-
-/// Mint (or overwrite) a character persona mid-chat and optionally become it. This is what lets
-/// "create a persona named X who is a grumpy detective, and be them" work conversationally — the
-/// model fills in name/role/voice/body from the request and calls this tool.
 struct PersonaCreate;
 impl Tool for PersonaCreate {
     fn name(&self) -> &str {
@@ -6391,7 +5590,6 @@ mod tests {
     use super::*;
 
     thread_local! {
-        // Opt-in only on the worker executing this test's real body; never a global scheduler hook.
         static NATIVE_BODY_HOOK: std::cell::RefCell<Option<NativeBodyHook>> = const { std::cell::RefCell::new(None) };
     }
 
@@ -6427,9 +5625,6 @@ mod tests {
         dir.canonicalize().unwrap()
     }
 
-    /// The default registry keys every file/shell tool off ONE root. A lane passes its own, so this
-    /// pins that an explicit root is honoured verbatim (canonicalized) rather than silently falling
-    /// back to the process cwd — the regression that would let one bot edit another bot's project.
     #[test]
     fn registry_root_comes_from_the_caller_when_supplied() {
         let root = temp_root("registry-root");
@@ -6439,8 +5634,6 @@ mod tests {
             std::env::current_dir().unwrap().canonicalize().unwrap(),
             "the temp root must differ from cwd or this test proves nothing"
         );
-        // `default_registry_in` is the shared constructor both the None and Some(root) paths use;
-        // asserting on it avoids needing live model credentials in a unit test.
         let r = default_registry_in(&resolved);
         assert!(
             r.names().iter().any(|n| n == "file_read"),
@@ -6450,11 +5643,7 @@ mod tests {
 
     #[test]
     fn whole_file_symbol_hint_fires_only_for_long_source_with_lsp() {
-        // Fires: long source file, LSP live, under the hard budget.
         assert!(whole_file_symbol_hint(true, true, 800).is_some());
-        // Silent: short file (nothing to save), non-source (no symbol tools apply),
-        // LSP off (the tools aren't registered), and at/over the hard budget (budget_view
-        // already warns there — no double nudge).
         assert!(whole_file_symbol_hint(true, true, FILE_READ_SYMBOL_HINT_LINES).is_none());
         assert!(whole_file_symbol_hint(false, true, 800).is_none());
         assert!(whole_file_symbol_hint(true, false, 800).is_none());
@@ -6487,7 +5676,6 @@ mod tests {
                 {"path": "missing.txt"}
             ]}))
             .unwrap();
-        // Whole file, a range slice, and an inline per-entry error — all in ONE result.
         assert!(out.contains("── a.txt ──"), "whole-file header: {out}");
         assert!(out.contains("alpha-3"), "whole-file body: {out}");
         assert!(out.contains("── b.txt:2-3 ──"), "range header: {out}");
@@ -6590,11 +5778,8 @@ mod tests {
 
     #[test]
     fn tool_schema_stays_within_budget() {
-        // The default registry is the CORE top-level surface. Delegation and persona tools are
-        // appended by `default_registry_with_task`; keeping this test explicit prevents a new core
-        // tool from silently consuming the budget reserved for those conditional additions.
-        const TOTAL_CEILING: usize = 31_000; // measured core surface after trimming file_glob
-        const PER_TOOL_CEILING: usize = 1_400; // no single tool should dwarf the rest
+        const TOTAL_CEILING: usize = 31_000;
+        const PER_TOOL_CEILING: usize = 1_400;
 
         let _lock = crate::core::config::TEST_HOME_LOCK
             .lock()
@@ -6618,7 +5803,6 @@ mod tests {
         rows.sort_by_key(|row| std::cmp::Reverse(row.1));
 
         let total: usize = rows.iter().map(|r| r.1).sum();
-        // A readable dump on failure so the diff that tripped the ratchet is obvious.
         let dump = || {
             let mut s = format!(
                 "tool schema: count={}, total={total} B (ceiling {TOTAL_CEILING})\n",
@@ -6635,8 +5819,6 @@ mod tests {
              description or gate a tool rather than raising the ceiling.\n{}",
             dump()
         );
-        // EVERY row, not just the largest: three tools at 1,399 B each used to pass unnoticed
-        // while the ratchet only policed the single worst offender.
         for (name, whole) in &rows {
             assert!(
                 *whole <= PER_TOOL_CEILING,
@@ -6649,13 +5831,9 @@ mod tests {
 
     #[test]
     fn top_level_delegation_and_lsp_surface_stays_within_budget() {
-        // The previous ratchet stopped at `default_registry_in`, but the actual interactive registry
-        // appends delegation/persona and (by default) LSP schemas afterwards. Measure that real
-        // maximal shape too; otherwise adding a 2 KB task schema can pass the 31 KB core test forever.
         const TOTAL_CEILING: usize = 45_000;
         const PER_TOOL_CEILING: usize = 2_400;
         let root = temp_root("schema-top-level");
-        // Include configured browser support even on hosts without a live browser profile.
         let mut registry = default_registry_for_browser(&root, true);
         registry.register(Box::new(PersonaCreate));
         registry.register(Box::new(crate::agent::task_tool::TaskTool::new(
@@ -6705,7 +5883,6 @@ mod tests {
             "top-level tool schema {total} B exceeds {TOTAL_CEILING} B:\n{}",
             dump()
         );
-        // Every row (not just the largest) — keep browser rows at the tighter core-tool ceiling.
         for (name, bytes) in &rows {
             let ceiling = if name.starts_with("browser_") {
                 1_400
@@ -6738,19 +5915,12 @@ mod tests {
 
     #[test]
     fn every_registered_tool_survives_repair_of_its_own_valid_shape() {
-        // The repair layer reads each tool's own schema, so every tool is covered by it — and the
-        // only way that claim stays true as tools are added is to check the WHOLE registry here.
-        // For every tool, build a VALID argument object from the schema's required keys (each string
-        // required key gets "x", each other-type key a fitting scalar) and assert `repair_args`
-        // returns None — i.e. the valid shape is untouched and nothing gets rewritten into an
-        // invalid one. A tool that can't even express a valid argument object (or whose repair
-        // renames something) fails loudly here, not in a user session.
         let root = temp_root("repair-surface");
         let reg = default_registry_in(&root);
         for tool in reg.tools() {
             let schema = tool.parameters();
             let Some(req) = schema.get("required").and_then(Value::as_array) else {
-                continue; // no required keys ⇒ repair never fires
+                continue;
             };
             let mut args = serde_json::Map::new();
             for key in req.iter().filter_map(Value::as_str) {
@@ -6777,8 +5947,6 @@ mod tests {
                 tool.name(),
                 repaired
             );
-            // And the schema must not be lying about what it requires (a schema naming a key the
-            // tool can't read would leave the model unable to call it correctly).
             let missing = crate::agent::tools::missing_required_strings(&schema, &args);
             assert!(
                 missing.is_empty(),
@@ -6807,17 +5975,12 @@ mod tests {
 
     #[test]
     fn confine_resolves_relative_and_reaches_outside_root() {
-        // Confinement was removed by user request: `confine` is now a pure path resolver, no escape
-        // check. A relative in-tree path still resolves; a `..` path that leaves `root` now RESOLVES
-        // (used to be rejected) so the agent can work on sibling projects the user points it at.
         let root = temp_root("confine");
         std::fs::write(root.join("ok.txt"), "hi").unwrap();
         assert!(
             confine(&root, "ok.txt", true).is_ok(),
             "in-tree path resolves"
         );
-        // A create-target (must_exist=false) that escapes the root no longer errors — it resolves to
-        // a path OUTSIDE root. Its parent (root's parent) exists, so canonicalize+rejoin succeeds.
         let escaped =
             confine(&root, "../ng-confine-escape.txt", false).expect("escape now resolves");
         assert!(
@@ -6829,9 +5992,6 @@ mod tests {
 
     #[test]
     fn diff_preview_is_a_trimmed_unified_diff() {
-        // A localized change in a longer block: the shared prefix/suffix collapse to ±2 context
-        // lines under a `@@` header anchored at the file line, and the change renders as column-0
-        // `-`/`+` lines (what the TUI's diff panes parse).
         let before = "1\n2\n3\n4\n5\nOLD\n7\n8\n9\n10";
         let after = "1\n2\n3\n4\n5\nNEW\n7\n8\n9\n10";
         let d = diff_preview(before, after, 1);
@@ -6839,7 +5999,6 @@ mod tests {
             d, "@@ -4,5 +4,5 @@\n 4\n 5\n-OLD\n+NEW\n 7\n 8",
             "window = header + ±2 context around the one changed line"
         );
-        // Unknown base (0) omits the header — the TUI then shows the rows without gutter numbers.
         let d0 = diff_preview(before, after, 0);
         assert!(
             !d0.contains("@@"),
@@ -6904,10 +6063,6 @@ mod tests {
 
     #[test]
     fn file_read_errors_on_missing_path() {
-        // NOTE: confinement was removed — a `../` path is NOT rejected for escaping the root. This
-        // errors only because the target doesn't exist (canonicalize fails). A `../` path that DOES
-        // exist is read successfully by design (see `confine`'s doc). This test guards the
-        // missing-file error, not a boundary that no longer exists.
         let root = temp_root("read-missing");
         let t = FileRead::new(root);
         assert!(t
@@ -6933,9 +6088,6 @@ mod tests {
 
     #[test]
     fn file_glob_literal_path_short_circuits_the_walk() {
-        // A structured pattern that names ONE literal path (separator present, no `*`/`?`) is
-        // answered by a single stat — the same output line as the exact-walk would produce, without
-        // walking anything.
         let root = temp_root("glob-literal");
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/a.rs"), "").unwrap();
@@ -6949,8 +6101,6 @@ mod tests {
         let dir = t.execute(&serde_json::json!({"pattern":"./src"})).unwrap();
         assert_eq!(dir, "src/", "directories keep the trailing slash: {dir}");
 
-        // A `..`-anchored literal reaches a real sibling file above the root exactly like the walk
-        // would — deterministic stat hit, no deep walk of the whole temp parent.
         let base = temp_root("glob-literal-parent");
         let child = base.join("proj");
         std::fs::create_dir_all(&child).unwrap();
@@ -6967,9 +6117,6 @@ mod tests {
 
     #[test]
     fn file_glob_literal_miss_falls_through_to_the_walk() {
-        // A literal structured pattern that does NOT exist must NOT return empty-handed from the
-        // short-circuit: it falls through so the walk can answer smart-case (`src/A.RS` for
-        // `src/a.rs`) — and, failing that, the fuzzy fallback suggests near names exactly as before.
         let root = temp_root("glob-literal-miss");
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/A.RS"), "").unwrap();
@@ -6978,8 +6125,6 @@ mod tests {
             .execute(&serde_json::json!({"pattern":"src/a.rs"}))
             .unwrap();
         if cfg!(any(windows, target_os = "macos")) {
-            // Case-insensitive filesystems: the stat itself hits `A.RS`, so the short-circuit
-            // answers with the queried casing — the fall-through only runs on Linux.
             assert_eq!(
                 out, "src/a.rs",
                 "stat resolves case-insensitively on this platform: {out}"
@@ -7002,14 +6147,9 @@ mod tests {
 
     #[test]
     fn file_glob_bare_name_never_short_circuits() {
-        // A BARE name (`Cargo.toml`) is deliberately a broad ranked search, NOT a stat of
-        // root.join(name) — a file sitting ABOVE the cwd must still be found. Guard that the
-        // short-circuit only fires for structured patterns.
         let base = temp_root("glob-bare");
         let ws = base.join("sub").join("proj");
         std::fs::create_dir_all(&ws).unwrap();
-        // The needle lives at `base/Cargo.toml` — outside the walk anchor's direct stat reach
-        // (root is the workspace), reachable only by the broad seed walk over ancestors.
         std::fs::write(base.join("Cargo.toml"), "").unwrap();
         let t = FileGlob::new(ws.canonicalize().unwrap());
         let out = t
@@ -7023,8 +6163,6 @@ mod tests {
 
     #[test]
     fn file_glob_includes_hidden_and_build_dirs() {
-        // Hidden files and heavy build dirs (target, node_modules, .git) are NO LONGER skipped —
-        // the user asked file_glob to see everything.
         let root = temp_root("glob-hidden");
         std::fs::create_dir_all(root.join("target/debug")).unwrap();
         std::fs::create_dir_all(root.join(".hidden")).unwrap();
@@ -7048,8 +6186,6 @@ mod tests {
 
     #[test]
     fn file_glob_ignore_true_honours_gitignore_and_prunes_build_dirs() {
-        // The default stays "see everything" (the maintainer asked for it); `ignore:true` opts into
-        // search_files' semantics for the structured walk.
         let root = temp_root("glob-ignore");
         std::fs::create_dir_all(root.join("target/debug")).unwrap();
         std::fs::create_dir_all(root.join("src")).unwrap();
@@ -7079,8 +6215,6 @@ mod tests {
 
     #[test]
     fn file_glob_reaches_outside_the_root() {
-        // A `../sibling/...` pattern must escape the working dir (confinement removed, #67). Anchor
-        // the tool at a subdir and glob back up into a sibling.
         let base = temp_root("glob-escape");
         std::fs::create_dir_all(base.join("proj_a")).unwrap();
         std::fs::create_dir_all(base.join("proj_b")).unwrap();
@@ -7097,8 +6231,6 @@ mod tests {
 
     #[test]
     fn file_glob_fuzzy_fallback_suggests_near_names() {
-        // No glob match → fall back to a fuzzy match on the file NAME (#68). A typo'd needle should
-        // still surface the real file among the closest suggestions.
         let root = temp_root("glob-fuzzy");
         std::fs::write(root.join("snake_game.js"), "").unwrap();
         std::fs::write(root.join("readme.md"), "").unwrap();
@@ -7115,7 +6247,6 @@ mod tests {
 
     #[test]
     fn file_glob_matches_directories_not_just_files() {
-        // "Find the X folder" must return the DIRECTORY itself, not only files under it.
         let root = temp_root("glob-dirs");
         std::fs::create_dir_all(root.join("src/mini_project")).unwrap();
         std::fs::write(root.join("src/mini_project/main.rs"), "").unwrap();
@@ -7131,9 +6262,6 @@ mod tests {
 
     #[test]
     fn file_glob_fuzzy_finds_parent_folder_by_near_name() {
-        // The workspace is often a subdir (e.g. .../mini_project/aizen). Asking for the parent
-        // folder by a separator-insensitive near name ("miniproject") must surface "mini_project"
-        // even though it lives ABOVE the anchor — a downward-only walk never reaches it.
         let base = temp_root("glob-parent");
         let ws = base.join("mini_project").join("aizen");
         std::fs::create_dir_all(&ws).unwrap();
@@ -7150,8 +6278,6 @@ mod tests {
 
     #[test]
     fn file_glob_smart_case_insensitive_by_default() {
-        // A lowercase pattern matches case-insensitively (a model types `readme.md`, means
-        // `README.md`); an uppercase letter in the pattern makes the match case-sensitive.
         let root = temp_root("glob-case");
         std::fs::write(root.join("README.md"), "").unwrap();
         let t = FileGlob::new(root);
@@ -7166,8 +6292,6 @@ mod tests {
 
     #[test]
     fn file_glob_ranks_exact_name_first() {
-        // With several matches, the EXACT-name file must sort to line 1 (best-first ranking, P1.3),
-        // so a model that reads only the first line still gets the right answer.
         let root = temp_root("glob-rank");
         std::fs::create_dir_all(root.join("a")).unwrap();
         std::fs::create_dir_all(root.join("b")).unwrap();
@@ -7186,8 +6310,6 @@ mod tests {
 
     #[test]
     fn file_glob_no_match_message_is_not_negative_prose() {
-        // A true no-match must NOT open with parenthetical negative prose (the old "(no exact
-        // match…)" that made models distrust the tool and shell out). It names where it looked.
         let root = temp_root("glob-nomatch");
         std::fs::write(root.join("alpha.rs"), "").unwrap();
         let t = FileGlob::new(root);
@@ -7225,7 +6347,6 @@ mod tests {
             .execute(&serde_json::json!({"path":"f.txt","number":true}))
             .unwrap();
         assert_eq!(out, "1|alpha\n2|beta\n3|gamma");
-        // default (no number) stays byte-exact so old_string round-trips into file_edit cleanly
         let plain = t.execute(&serde_json::json!({"path":"f.txt"})).unwrap();
         assert_eq!(plain, "alpha\nbeta\ngamma");
     }
@@ -7236,7 +6357,6 @@ mod tests {
         let body: String = (1..=50).map(|i| format!("row {i}\n")).collect();
         std::fs::write(root.join("f.txt"), &body).unwrap();
         let t = FileRead::new(root);
-        // Line cap of 10 on a 50-line range: the first ten rows, in order, then the marker.
         let out = t
             .read_one("f.txt", Some(1), Some(50), false, 10, 0, false)
             .unwrap();
@@ -7254,7 +6374,6 @@ mod tests {
             marker.contains("continue with start:11, end:50"),
             "{marker}"
         );
-        // `number:true` on the whole file goes through the same budget (it used to bypass it).
         let numbered = t.read_one("f.txt", None, None, true, 5, 0, false).unwrap();
         assert!(
             numbered.starts_with("1|row 1\n2|row 2\n3|row 3\n4|row 4\n5|row 5\n…[file_read:"),
@@ -7264,12 +6383,10 @@ mod tests {
             numbered.contains("continue with start:6, end:50"),
             "{numbered}"
         );
-        // Under budget: byte-exact, no marker (the old_string round-trip invariant).
         let small = t
             .read_one("f.txt", Some(3), Some(4), false, 10, 0, false)
             .unwrap();
         assert_eq!(small, "row 3\nrow 4");
-        // A byte cap on a range is honoured too.
         let bytes = t
             .read_one("f.txt", Some(1), Some(50), false, 0, 20, false)
             .unwrap();
@@ -7281,7 +6398,6 @@ mod tests {
 
     #[test]
     fn budget_view_under_cap_is_verbatim() {
-        // Small file with CRLF + trailing newline → byte-identical (the round-trip invariant).
         let c = "a\r\nb\r\nc\r\n";
         assert_eq!(budget_view(c, "f", 2000, 200_000), c);
     }
@@ -7289,7 +6405,7 @@ mod tests {
     #[test]
     fn budget_view_over_lines_marks_headtail_byte_exact() {
         let c = "L1\r\nL2\r\nL3\r\nL4\r\nL5\r\n";
-        let out = budget_view(c, "f.txt", 4, 0); // line cap 4, byte cap disabled
+        let out = budget_view(c, "f.txt", 4, 0);
         assert!(
             out.contains("over the 4-line read budget"),
             "loud marker: {out}"
@@ -7309,7 +6425,7 @@ mod tests {
     #[test]
     fn budget_view_over_bytes_one_long_line() {
         let c = "x".repeat(5000);
-        let out = budget_view(&c, "min.js", 0, 2048); // byte cap only; one giant line
+        let out = budget_view(&c, "min.js", 0, 2048);
         assert!(out.starts_with("[file_read:"), "marker first");
         assert!(out.contains("KB read budget"));
         assert!(out.contains("bytes omitted"));
@@ -7327,7 +6443,6 @@ mod tests {
 
     #[test]
     fn file_read_over_budget_via_execute() {
-        // The real consts (2000 lines): a whole-file read of a 2500-line file is trimmed + marked.
         let root = temp_root("read-budget");
         let big: String = (1..=2500)
             .map(|i| format!("line{i}"))
@@ -7350,7 +6465,6 @@ mod tests {
 
     #[test]
     fn file_read_explicit_range_skips_budget() {
-        // An explicit start/end on the SAME large file returns the exact range — never re-bounded.
         let root = temp_root("read-budget-range");
         let big: String = (1..=2500)
             .map(|i| format!("line{i}"))
@@ -7370,7 +6484,6 @@ mod tests {
 
     #[test]
     fn ladder_ws_normalized_matches_interior_spacing() {
-        // Interior spacing differs (`foo( a,  b )` vs `foo(a, b)`) — R2 trim can't fix that, R3 can.
         let content = "start\n    foo( a,  b );\nend\n";
         let a = apply_one_edit(content, "foo(a, b);", "bar(a, b);", false, "t").unwrap();
         assert_eq!(a.rung, "ws-norm");
@@ -7380,11 +6493,9 @@ mod tests {
 
     #[test]
     fn ladder_anchor_trim_only_when_context_shared() {
-        // First line of old == first line of new (pure context) but that line is WRONG in old
-        // ("fn mian" typo'd context) — dropping it from BOTH sides rescues the edit.
         let content = "fn main() {\n    body();\n}\n";
-        let old = "fn mian() {\n    body();"; // first line mis-copied
-        let new = "fn mian() {\n    new_body();"; // …but identical in new → shared context
+        let old = "fn mian() {\n    body();";
+        let new = "fn mian() {\n    new_body();";
         let a = apply_one_edit(content, old, new, false, "t").unwrap();
         assert_eq!(a.rung, "anchor-trim");
         assert!(a.content.contains("new_body();"), "{}", a.content);
@@ -7392,7 +6503,6 @@ mod tests {
             a.content.contains("fn main() {"),
             "the real context line is untouched"
         );
-        // NOT shared (the first line actually differs between old and new) → no R4, hard failure.
         let old2 = "fn mian() {\n    body();";
         let new2 = "fn other() {\n    new_body();";
         assert!(
@@ -7403,7 +6513,6 @@ mod tests {
 
     #[test]
     fn ladder_ambiguous_at_any_rung_refuses() {
-        // Two ws-normalized matches → hard error, must NOT fall through to a looser rung.
         let content = "foo( a );\nfoo(  a );\n";
         let err = apply_one_edit(content, "foo(a );", "bar();", false, "t")
             .unwrap_err()
@@ -7416,7 +6525,6 @@ mod tests {
 
     #[test]
     fn ladder_unescape_applies_pair() {
-        // The model shipped literal \n escapes in BOTH strings — R5 unescapes the pair together.
         let content = "alpha\nbeta\ngamma\n";
         let a = apply_one_edit(content, "alpha\\nbeta", "alpha\\nBETA", false, "t").unwrap();
         assert_eq!(a.rung, "unescape");
@@ -7425,11 +6533,8 @@ mod tests {
 
     #[test]
     fn ladder_blank_line_insensitive_match() {
-        // The file has a blank line INSIDE the block that the model's old_string omitted — every
-        // fixed-`k` rung misses (line counts differ), but R5.5 matches on the non-blank lines and
-        // splices the whole spanned region (blank included) so `new` redefines it.
         let content = "fn f() {\n    let a = 1;\n\n    let b = 2;\n}\n";
-        let old = "let a = 1;\n    let b = 2;"; // no blank between — 2 lines vs the file's 3
+        let old = "let a = 1;\n    let b = 2;";
         let new = "let a = 10;\n    let b = 20;";
         let a = apply_one_edit(content, old, new, false, "t").unwrap();
         assert_eq!(a.rung, "blank-norm");
@@ -7445,8 +6550,6 @@ mod tests {
 
     #[test]
     fn ladder_blank_norm_ambiguous_refuses() {
-        // Both occurrences have a blank INSIDE them, so old (no blank) misses every fixed-`k` rung
-        // and only R5.5 matches — twice → hard error, never a silent wrong splice.
         let content = "a = 1;\n\nb = 2;\nMID\na = 1;\n\nb = 2;\n";
         let err = apply_one_edit(content, "a = 1;\nb = 2;", "z = 9;", false, "t")
             .unwrap_err()
@@ -7502,7 +6605,6 @@ mod tests {
     #[test]
     fn file_edit_indentation_tolerant_fallback() {
         let root = temp_root("edit-indent");
-        // File uses 4-space indentation; the model's old_string uses 2 spaces (a real mismatch).
         std::fs::write(
             root.join("f.rs"),
             "fn main() {\n    let x = 1;\n    foo();\n}\n",
@@ -7512,12 +6614,11 @@ mod tests {
         let r = t
             .execute(&serde_json::json!({
                 "path": "f.rs",
-                "old_string": "  let x = 1;\n  foo();",      // wrong indentation, right content
+                "old_string": "  let x = 1;\n  foo();",
                 "new_string": "    let x = 2;\n    bar();"
             }))
             .unwrap();
         assert!(r.contains("indentation-tolerant"), "got: {r}");
-        // the unified diff preview shows the removed/added lines (column-0 -/+ markers)
         assert!(
             r.lines().any(|l| l.starts_with('-')),
             "diff shows a removed line: {r}"
@@ -7533,16 +6634,11 @@ mod tests {
     #[test]
     fn file_edit_preserves_crlf_via_tolerant_rung() {
         let root = temp_root("edit-crlf");
-        // A Windows (CRLF) file; the model's old_string is bare-LF with the wrong indent — a real
-        // mismatch the indent-tolerant rung rescues. The replaced line MUST stay CRLF, not silently
-        // degrade to a lone-LF line among CRLF neighbours (Windows mixed-ending corruption).
         std::fs::write(root.join("f.rs"), "a\r\n    b\r\nc\r\n").unwrap();
         let t = FileEdit::new(root.clone());
         t.execute(&serde_json::json!({"path":"f.rs","old_string":"  b","new_string":"X"}))
             .unwrap();
         let after = std::fs::read_to_string(root.join("f.rs")).unwrap();
-        // The invariant is line endings, not indentation (the indent rung reapplies leading space):
-        // the edited line is written with CRLF, and no lone-LF line survives anywhere.
         assert!(
             after.contains("X\r\n"),
             "edited line written with CRLF: {after:?}"
@@ -7555,19 +6651,14 @@ mod tests {
 
     #[test]
     fn preserve_eol_restores_boundary_and_internal_crlf() {
-        // CRLF block, bare-LF replacement, `\n` sits at the boundary → restore the trailing `\r`.
         assert_eq!(preserve_eol("X", "b\r", "\nc"), "X\r");
-        // Multi-line bare-LF new against a CRLF region → every internal break becomes CRLF too.
         assert_eq!(preserve_eol("X\nY", "b\r", "\nc"), "X\r\nY\r");
-        // LF file → untouched (byte-identical).
         assert_eq!(preserve_eol("X", "b", "\nc"), "X");
         assert_eq!(preserve_eol("X\nY", "b", "\nc"), "X\nY");
     }
 
     #[test]
     fn file_edit_replace_all_reaches_the_tolerant_rungs() {
-        // Two identically-drifted blocks (4-space file, 2-space old_string): replace_all used to
-        // live on the exact rung only, so the indent rung saw 2 blocks and refused.
         let root = temp_root("edit-replace-all-indent");
         let drifted = "fn a() {\n    foo();\n    baz();\n}\nfn b() {\n    foo();\n    baz();\n}\n";
         std::fs::write(root.join("f.rs"), drifted).unwrap();
@@ -7589,7 +6680,6 @@ mod tests {
             after,
             "fn a() {\n    bar();\n    baz();\n}\nfn b() {\n    bar();\n    baz();\n}\n"
         );
-        // Without replace_all the same call still refuses: the 1-match invariant holds.
         std::fs::write(root.join("g.rs"), drifted).unwrap();
         let e = t.execute(&serde_json::json!({
             "path": "g.rs",
@@ -7676,7 +6766,6 @@ mod tests {
             original,
             "nothing written"
         );
-        // The batch form honours dry_run too; the old create-new form is now refused.
         let r = t
             .execute(&serde_json::json!({
                 "path": "f.txt", "dry_run": true,
@@ -7705,7 +6794,6 @@ mod tests {
         let root = temp_root("edit-indent-dup");
         std::fs::write(root.join("f.txt"), "  a\nb\n    a\nb\n").unwrap();
         let t = FileEdit::new(root);
-        // "a\nb" matches two blocks once indentation is ignored → refuse, don't corrupt.
         let r =
             t.execute(&serde_json::json!({"path":"f.txt","old_string":"a\nb","new_string":"X"}));
         assert!(r.is_err(), "ambiguous tolerant match must refuse");
@@ -7760,50 +6848,38 @@ mod tests {
 
     #[test]
     fn write_tools_point_admission_at_the_target_not_the_cwd() {
-        // THE invariant behind the "run `git init`" misfire: the gate must look for a work tree
-        // where the write LANDS. A session rooted in a home directory editing a project two levels
-        // down asked about the wrong directory, found no repo, and told the user to `git init` —
-        // which, followed literally, inits the home directory. Every path-naming tool must name its
-        // own destination so the lookup happens in the project.
         let root = temp_root("target-dir");
         let proj = root.join("mini_project").join("web");
         std::fs::create_dir_all(proj.join("src")).unwrap();
 
-        // A relative path resolves under root, and the DIRECTORY (not the file) is reported.
         let w = FileWrite::new(root.clone());
         assert_eq!(
             w.workspace_target(&serde_json::json!({"path":"mini_project/web/src/app.js"})),
             Some(proj.join("src")),
             "file_write must point at the file's parent directory"
         );
-        // Same for a not-yet-existing file: the parent is what a repo lookup needs.
         assert_eq!(
             w.workspace_target(&serde_json::json!({"path":"mini_project/web/src/brand-new.js"})),
             Some(proj.join("src"))
         );
-        // An absolute path passes through unchanged (never re-anchored under root).
         let outside = temp_root("target-dir-abs");
         let abs = outside.join("x.txt");
         assert_eq!(
             w.workspace_target(&serde_json::json!({"path": abs.to_string_lossy()})),
             Some(outside.clone())
         );
-        // file_edit resolves the target dir the same whether single or batch (same `path` arg).
         assert_eq!(
             FileEdit::new(root.clone())
                 .workspace_target(&serde_json::json!({"path":"mini_project/web/src/app.js"})),
             Some(proj.join("src"))
         );
-        // file_move must snapshot the SOURCE — that is the side whose content disappears.
         assert_eq!(
             FileMove::new(root.clone()).workspace_target(
                 &serde_json::json!({"from":"mini_project/web/src/app.js","to":"other/app.js"})
             ),
             Some(proj.join("src"))
         );
-        // A malformed / absent path names no directory rather than guessing at one.
         assert_eq!(w.workspace_target(&serde_json::json!({})), None);
-        // shell_run names no path, so it keeps the cwd-relative behavior by declining to answer.
         assert_eq!(
             ShellRun::new(root).workspace_target(&serde_json::json!({"command":"ls"})),
             None
@@ -8236,7 +7312,6 @@ mod tests {
     fn file_write_creates_and_overwrites() {
         let root = temp_root("write");
         let t = FileWrite::new(root.clone());
-        // create
         let r = t
             .execute(
                 &serde_json::json!({"path":"a.txt","content":"one\ntwo\n","purpose":"project"}),
@@ -8247,7 +7322,6 @@ mod tests {
             std::fs::read_to_string(root.join("a.txt")).unwrap(),
             "one\ntwo\n"
         );
-        // overwrite an EXISTING non-empty file wholesale — the case that used to force `type NUL >`.
         let r2 = t
             .execute(&serde_json::json!({"path":"a.txt","content":"brand new\n"}))
             .unwrap();
@@ -8266,8 +7340,6 @@ mod tests {
     fn file_write_reaches_outside_but_needs_parent() {
         let root = temp_root("write-guard");
         let t = FileWrite::new(root.clone());
-        // Confinement was REMOVED: a `../` path now writes to the sibling location (its parent, the
-        // temp dir, exists) instead of being refused. Clean up the file we create outside root.
         let outside = root.parent().unwrap().join("evil.txt");
         let _ = std::fs::remove_file(&outside);
         assert!(t
@@ -8275,7 +7347,6 @@ mod tests {
             .is_ok());
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "x");
         let _ = std::fs::remove_file(&outside);
-        // The one remaining guard: writing into a non-existent subdir still errors (parent must exist).
         assert!(t
             .execute(&serde_json::json!({"path":"nope/deep.txt","content":"x","purpose":"project"}))
             .is_err());
@@ -8283,7 +7354,6 @@ mod tests {
 
     #[test]
     fn multi_edit_applies_ordered_edits() {
-        // The batch (`edits`) form of file_edit, formerly the separate multi_edit tool.
         let root = temp_root("medit-order");
         std::fs::write(root.join("f.txt"), "alpha beta gamma").unwrap();
         let t = FileEdit::new(root.clone());
@@ -8306,7 +7376,6 @@ mod tests {
 
     #[test]
     fn multi_edit_sequential_sees_prior_result() {
-        // Edit #2 targets text PRODUCED by edit #1 (evolving-buffer proof).
         let root = temp_root("medit-evolve");
         std::fs::write(root.join("f.txt"), "one").unwrap();
         let t = FileEdit::new(root.clone());
@@ -8326,7 +7395,6 @@ mod tests {
 
     #[test]
     fn multi_edit_atomic_rollback_on_failure() {
-        // Edit #1 valid, #2 absent → whole call fails and the file equals the ORIGINAL (atomicity).
         let root = temp_root("medit-atomic");
         std::fs::write(root.join("f.txt"), "keep me exactly").unwrap();
         let t = FileEdit::new(root.clone());
@@ -8383,7 +7451,6 @@ mod tests {
             std::fs::read_to_string(root.join("f.txt")).unwrap(),
             "Z Z Z | Y"
         );
-        // A non-unique edit WITHOUT replace_all aborts atomically.
         std::fs::write(root.join("g.txt"), "a a").unwrap();
         let r = t.execute(&serde_json::json!({
             "path": "g.txt",
@@ -8395,8 +7462,6 @@ mod tests {
 
     #[test]
     fn multi_edit_indent_tolerant_per_edit() {
-        // A 2-line block with wrong indentation on BOTH lines isn't an accidental exact substring,
-        // so it genuinely exercises the indentation-tolerant fallback (mirrors the single-edit test).
         let root = temp_root("medit-indent");
         std::fs::write(
             root.join("f.rs"),
@@ -8419,8 +7484,6 @@ mod tests {
 
     #[test]
     fn file_edit_without_either_form_names_both() {
-        // A call with neither `new_string` nor `edits` must not be told only "missing new_string" —
-        // that hides the batch form from a model that was reaching for it.
         let root = temp_root("fe-neither");
         std::fs::write(root.join("f.txt"), "hi").unwrap();
         let t = FileEdit::new(root);
@@ -8476,7 +7539,6 @@ mod tests {
 
     #[test]
     fn multi_edit_empty_old_string_errs() {
-        // Mid-edit create-new is meaningless; apply_one_edit rejects an empty old_string.
         let root = temp_root("medit-emptyold");
         std::fs::write(root.join("f.txt"), "hi").unwrap();
         let t = FileEdit::new(root.clone());
@@ -8494,16 +7556,13 @@ mod tests {
 
     #[test]
     fn file_edit_batch_and_single_dispatch_by_edits_presence() {
-        // The merged tool: `edits` present → batch; absent → single old_string/new_string.
         let root = temp_root("fe-dispatch");
         let p = root.join("f.txt");
         std::fs::write(&p, "one two").unwrap();
         let t = FileEdit::new(root.clone());
-        // single form
         t.execute(&serde_json::json!({"path":"f.txt","old_string":"one","new_string":"1"}))
             .unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "1 two");
-        // batch form
         t.execute(&serde_json::json!({
             "path":"f.txt",
             "edits":[{"old_string":"1","new_string":"ONE"},{"old_string":"two","new_string":"TWO"}]
@@ -8512,7 +7571,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "ONE TWO");
     }
 
-    /// Every new native-preparation test owns all workspace, home and process roots.
     fn native_preparation_fixture() -> (
         crate::core::file_placement::tests::TestDir,
         ExecutionContext,
@@ -8552,7 +7610,6 @@ mod tests {
         let root = parent.placement().unwrap().workspace_root().to_path_buf();
         let path = args["path"].as_str().unwrap();
         let target = root.join(path);
-        // Derive each child independently from the parent, not by cloning a sibling's identity.
         let ctx = crate::agent::task_tool::child_execution_context(parent, owner, &root, name)
             .with_native_scope(
                 crate::core::native_scope::NativeWriteScope::resolve(&root, &[path.into()])
@@ -8600,7 +7657,6 @@ mod tests {
             let _lease = self.acquire().unwrap();
             let output = self.tool.execute_prepared(&self.prepared).unwrap().text;
             if self.tool.name() != "file_read" {
-                // Still inside the same final lease. Successful settlement leaves no pending intent.
                 assert!(
                     crate::core::native_journal::reconcile(&self.resources()[0].0)
                         .unwrap()
@@ -8643,7 +7699,6 @@ mod tests {
             entered_tx
                 .send((tool.to_string(), target.to_path_buf()))
                 .unwrap();
-            // Timeout is only a deadlock watchdog, never evidence of exclusion or overlap.
             release_rx.recv_timeout(Duration::from_secs(15)).unwrap();
         });
         (hook, entered, release)
@@ -8689,8 +7744,6 @@ mod tests {
             (first_name.into(), first_target)
         );
         let second = spawn_native_body(second, temp.path());
-        // Neither body is released until BOTH actual bodies have reported arrival. The writer
-        // rendezvous is before Storage::open: journal serialization must not fake a body conflict.
         assert_eq!(
             second
                 .entered
@@ -8731,7 +7784,6 @@ mod tests {
                     std::fs::read_to_string(root.join("b.txt")).unwrap(),
                     "BETA\n"
                 );
-                // Parent can select the exact owner; a sibling owns no records for this file.
                 crate::core::workspace_txn::with_test_lock_home(temp.path(), || {
                     crate::core::native_journal::with_test_storage(temp.path(), || {
                         crate::core::exec_ctx::with_current(parent.clone(), || {
@@ -8848,7 +7900,6 @@ mod tests {
                         with_native_body_hook(hook, || {
                             match second.acquire() {
                                 Ok(lease) => {
-                                    // Regression must enter the REAL second body, not a fake closure.
                                     second.tool.execute_prepared(&second.prepared).unwrap();
                                     drop(lease);
                                     panic!("same-file conflicting body was admitted");
@@ -8867,8 +7918,6 @@ mod tests {
                                 }
                             }
                             retry_rx.recv_timeout(Duration::from_secs(15)).unwrap();
-                            // A preceding writer changes identity/content. Explicit fresh preparation
-                            // is required after releasing it, rather than silently refreshing approval.
                             second.prepared =
                                 second.tool.prepare_call(&second.args, &second.ctx).unwrap();
                             second.execute()
@@ -9093,7 +8142,6 @@ mod tests {
             std::fs::metadata(&target).unwrap().len(),
             oversized.len() as u64
         );
-        // Both source and replacement fit individually; their minified-line diff does not.
         std::fs::write(&target, "a".repeat(PREPARED_EDIT_MAX_BYTES * 3 / 4)).unwrap();
         assert!(format!(
             "{:#}",
@@ -9318,7 +8366,6 @@ mod tests {
         let args = serde_json::json!({
             "from":"source.txt", "to":"new/target.txt", "purpose":"project", "create_dirs":true
         });
-        // Explicit preparation must capture its caller, even with a different ambient placement.
         let prepared = crate::core::exec_ctx::with_current(moved.clone(), || {
             tool.prepare_call(&args, &original).unwrap()
         });
@@ -9328,7 +8375,6 @@ mod tests {
         );
         for context in [ExecutionContext::default(), moved.clone(), returned.clone()] {
             let mut altered = prepared.clone();
-            // Public dispatch fields cannot replace the context retained by the native body.
             altered.workspace_binding = context.workspace_binding().cloned();
             let error =
                 crate::core::exec_ctx::with_current(context, || tool.execute_prepared(&altered))
@@ -9432,8 +8478,6 @@ mod tests {
         let write_args = serde_json::json!({"path":target,"content":"overwrite\n"});
         let edit_args =
             serde_json::json!({"path":target,"old_string":"reserved","new_string":"overwrite"});
-        // Freeze before this fixture storage becomes reserved; execution must revalidate, not
-        // trust a previously authorized destination or an exposed footprint changed to Global.
         let preparation_home = temp.path().join("other-home");
         let (mut write_call, mut edit_call) =
             crate::core::native_journal::with_test_storage(&preparation_home, || {
@@ -9578,7 +8622,7 @@ mod tests {
         let pipe = observer.drain();
         let tree_waiter = observer.drain();
         let actual_worker = observer.clone();
-        drop(observer); // Models async observer select cancellation/drop, not actual process exit.
+        drop(observer);
         assert_eq!(released.load(Ordering::SeqCst), 0);
         actual_worker.prove_tree_settled();
         drop(tree_waiter);
@@ -9604,7 +8648,7 @@ mod tests {
         }
         fn quarantine(owner: Owner) {
             QUARANTINED.fetch_add(1, Ordering::SeqCst);
-            std::mem::forget(owner); // Test-only generic quarantine; no process/OS lock was created.
+            std::mem::forget(owner);
         }
         let released = std::sync::Arc::new(AtomicUsize::new(0));
         let lifetime = std::sync::Arc::new(crate::agent::process::SettlementLifetime::new(
@@ -9614,7 +8658,7 @@ mod tests {
         let pipe = lifetime.drain();
         drop(lifetime);
         assert_eq!(released.load(Ordering::SeqCst), 0);
-        drop(pipe); // EOF alone is deliberately not tree-quiescence proof.
+        drop(pipe);
         assert_eq!(QUARANTINED.load(Ordering::SeqCst), 1);
         assert_eq!(released.load(Ordering::SeqCst), 0);
     }
@@ -9913,7 +8957,6 @@ mod tests {
                         .output
                         .clone();
                     prepared.args["new_string"] = serde_json::json!("unapproved");
-                    // Exact frozen output proves no post-write LSP feedback was appended in this lane.
                     assert_eq!(
                         edit.execute_prepared(&prepared).unwrap().text,
                         frozen_output
@@ -9928,7 +8971,6 @@ mod tests {
                             b"fn edited() {}\n"
                         ))
                     );
-                    // Caller retains the same exclusive resource lease during reconciliation.
                     assert!(!crate::core::native_journal::reconcile(&resources[0].0)
                         .unwrap()
                         .iter()
@@ -9991,7 +9033,6 @@ mod tests {
                         parent.task().unwrap().effect_epoch() > epoch,
                         "failed child live mutation must stale parent proof before returning"
                     );
-                    // A possibly-applied tool does not report successful fresh observation.
                     assert_eq!(
                         crate::core::read_ledger::observed(&target),
                         Some(observed.clone())
@@ -10063,7 +9104,6 @@ mod tests {
             let expected_output = frozen.output.clone();
             assert_eq!(frozen.content, "ALPHA beta\n");
             assert!(preview.diff.as_deref().unwrap().contains("ALPHA"));
-            // Original arguments are not the authority once approved replacement bytes are frozen.
             prepared.args["path"] = serde_json::json!(root.join("unapproved.txt"));
             prepared.args["new_string"] = serde_json::json!("UNAPPROVED");
             prepared.args["edits"] =
@@ -10096,7 +9136,6 @@ mod tests {
             let preview = prepared.preview.as_ref().unwrap().clone();
             let expected = prepared.file.as_ref().unwrap().expected.clone();
             std::fs::write(&target, "alpha peer\n").unwrap();
-            // Even refreshing the session ledger cannot authorize re-matching a stale approval.
             FileRead::new(root.clone())
                 .execute(&serde_json::json!({"path":"f.txt"}))
                 .unwrap();
@@ -10371,8 +9410,6 @@ mod tests {
 
     #[test]
     fn file_write_noop_on_identical_content_does_not_touch_disk() {
-        // W16: overwriting a file with the bytes it already holds must not rewrite it (no mtime
-        // churn) and must return the no-op marker (so the loop won't arm the verify gate).
         let root = temp_root("fw-noop");
         let p = root.join("f.txt");
         std::fs::write(&p, "same\n").unwrap();
@@ -10392,16 +9429,12 @@ mod tests {
 
     #[test]
     fn file_write_refuses_to_overwrite_what_changed_after_this_session_read_it() {
-        // The cross-session clobber `compare_and_atomic_write` cannot see: its fingerprint is taken
-        // microseconds before the write, so a peer window's rewrite passes the CAS and vanishes. The
-        // read ledger is the anchor — read, let someone else rewrite, and the full overwrite refuses.
         let root = temp_root("fw-stale");
         let p = root.join("shared.rs");
         std::fs::write(&p, "fn a() {}\n").unwrap();
         FileRead::new(root.clone())
             .execute(&serde_json::json!({"path": "shared.rs"}))
             .unwrap();
-        // Another window (or an external editor) rewrites it while we were thinking.
         std::fs::write(&p, "fn a() {}\nfn peer_work() {}\n").unwrap();
         let err = FileWrite::new(root.clone())
             .execute(
@@ -10415,8 +9448,6 @@ mod tests {
             "fn a() {}\nfn peer_work() {}\n",
             "the peer's work must still be on disk"
         );
-        // Re-reading is the documented recovery: now the session knows what is there, and the same
-        // write goes through.
         FileRead::new(root.clone())
             .execute(&serde_json::json!({"path": "shared.rs"}))
             .unwrap();
@@ -10429,9 +9460,6 @@ mod tests {
 
     #[test]
     fn a_sessions_own_edit_does_not_make_its_next_write_look_like_interference() {
-        // The write tools update the ledger after a successful write: the bytes we just wrote ARE
-        // what this session now knows to be there. Without that, a session's second write to a file
-        // it edited itself would be refused as a conflict with its own work.
         let root = temp_root("fw-selfedit");
         let p = root.join("mine.rs");
         std::fs::write(&p, "one\n").unwrap();
@@ -10452,7 +9480,6 @@ mod tests {
 
     #[test]
     fn file_write_empty_new_file_is_a_real_op() {
-        // A create with empty content is a genuine op (the file did not exist) — not a no-op.
         let root = temp_root("fw-newempty");
         let t = FileWrite::new(root.clone());
         let r = t
@@ -10467,7 +9494,6 @@ mod tests {
 
     #[test]
     fn file_edit_noop_when_old_equals_new() {
-        // W16: old_string == new_string produces byte-identical content → no write, no-op marker.
         let root = temp_root("fe-noop");
         let p = root.join("f.txt");
         std::fs::write(&p, "alpha beta\n").unwrap();
@@ -10488,7 +9514,6 @@ mod tests {
 
     #[test]
     fn multi_edit_noop_when_edits_net_to_original() {
-        // W16: two edits that cancel out (X→Y then Y→X) net to the original → no write, no-op marker.
         let root = temp_root("me-noop");
         let p = root.join("f.txt");
         std::fs::write(&p, "one two three\n").unwrap();
@@ -10547,7 +9572,6 @@ mod tests {
         std::fs::write(root.join("a.txt"), "A\n").unwrap();
         std::fs::write(root.join("b.txt"), "B\n").unwrap();
         let t = FileMove::new(root.clone());
-        // Default: refuse to overwrite an existing destination.
         let err = t
             .execute(&serde_json::json!({"from": "a.txt", "to": "b.txt", "purpose": "project"}))
             .unwrap_err();
@@ -10555,7 +9579,6 @@ mod tests {
             format!("{err:#}").contains("already exists"),
             "got: {err:#}"
         );
-        // Both files must be untouched after the refusal.
         assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "A\n");
         assert_eq!(std::fs::read_to_string(root.join("b.txt")).unwrap(), "B\n");
     }
@@ -10583,7 +9606,6 @@ mod tests {
         let root = temp_root("fmv-mkdirs");
         std::fs::write(root.join("a.txt"), "hi\n").unwrap();
         let t = FileMove::new(root.clone());
-        // Destination parent (`nested/deep/`) does not exist yet.
         let no_parent = t.execute(
             &serde_json::json!({"from": "a.txt", "to": "nested/deep/b.txt", "purpose": "project"}),
         );
@@ -10591,7 +9613,6 @@ mod tests {
             no_parent.is_err(),
             "missing parent errors without create_dirs"
         );
-        // With create_dirs it makes the parents and moves.
         let r = t
             .execute(&serde_json::json!({"from": "a.txt", "to": "nested/deep/b.txt", "create_dirs": true, "purpose": "project"}))
             .unwrap();
@@ -10636,8 +9657,6 @@ mod tests {
 
     #[test]
     fn file_move_is_destructive_and_arms_verify_gate() {
-        // The verify gate arms on is_destructive() (not a tool-name list), so file_move must report
-        // destructive to be verified like file_edit/file_write.
         assert!(FileMove::new(PathBuf::from(".")).is_destructive());
         assert!(!FileMove::new(PathBuf::from(".")).is_concurrency_safe());
     }
@@ -10647,13 +9666,10 @@ mod tests {
         use crate::core::persist::atomic_write;
         let root = temp_root("atomic-write");
         let target = root.join("f.txt");
-        // Fresh create.
         atomic_write(&target, b"first\n").unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "first\n");
-        // Overwrite.
         atomic_write(&target, b"second\n").unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "second\n");
-        // No sibling temp file survives (the rename consumed it, no failure path leaked one).
         let leftovers: Vec<_> = std::fs::read_dir(&root)
             .unwrap()
             .filter_map(|e| e.ok())
@@ -10671,7 +9687,6 @@ mod tests {
         let target = root.join("script.sh");
         atomic_write(&target, b"#!/bin/sh\n").unwrap();
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // A rewrite must carry the executable bit over (temp files are created 0644 by default).
         atomic_write(&target, b"#!/bin/sh\necho hi\n").unwrap();
         let mode = std::fs::metadata(&target).unwrap().permissions().mode();
         assert_eq!(
@@ -10684,8 +9699,6 @@ mod tests {
 
     #[test]
     fn file_write_is_atomic_and_leaves_no_temp() {
-        // The file_write tool goes through atomic_write; a successful overwrite must leave the target
-        // holding exactly the new bytes and no staging temp behind.
         let root = temp_root("fw-atomic");
         std::fs::write(root.join("a.txt"), "old\n").unwrap();
         let t = FileWrite::new(root.clone());
@@ -10710,8 +9723,6 @@ mod tests {
 
     #[test]
     fn file_move_overwrite_leaves_no_stash_behind() {
-        // The overwrite path stashes the old destination out of the way, moves, then deletes the
-        // stash. On success no `.aizen-stash.` sibling may survive.
         let root = temp_root("fmv-stash");
         std::fs::write(root.join("a.txt"), "A\n").unwrap();
         std::fs::write(root.join("b.txt"), "B\n").unwrap();
@@ -10730,8 +9741,6 @@ mod tests {
 
     #[test]
     fn file_move_overwrite_dir_replaces_contents() {
-        // Overwriting a directory must leave the destination holding the SOURCE tree, not a merge
-        // with the old destination's files (the stash removes the old dst entirely before the move).
         let root = temp_root("fmv-dir-overwrite");
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/new.txt"), "new\n").unwrap();
@@ -10765,13 +9774,6 @@ mod tests {
 
     #[test]
     fn shell_run_timeout_returns_promptly_even_with_a_surviving_grandchild() {
-        // The end-to-end form of the hang: a command whose real work lives in a grandchild used to
-        // time out, kill only the `cmd.exe` wrapper, and then block FOREVER in `oh.join()` because
-        // the orphan still held the pipe's write end. The tool must come back on its own.
-        //
-        // Timing is the assertion. A 10s cap (the clamp floor) plus the 2s drain grace bounds the
-        // honest worst case well under the 40s the grandchild would otherwise sleep, so a regression
-        // shows up as a failure rather than a suite that never finishes.
         let _g = crate::core::config::TEST_HOME_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -10806,8 +9808,6 @@ mod tests {
 
     #[test]
     fn shell_timeout_env_is_clamped_to_a_sane_band() {
-        // A cap that can be set to 0 (or to a week) is not a cap. The band keeps the agent loop
-        // responsive no matter what the environment says.
         let _g = crate::core::config::TEST_HOME_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -10837,9 +9837,6 @@ mod tests {
 
     #[test]
     fn drain_keeps_output_on_invalid_utf8() {
-        // Regression: `read_to_string` returns Err and leaves the buffer EMPTY on the first
-        // invalid-UTF-8 byte, so non-English Windows `dir` output (OEM codepage) was dropped
-        // wholesale and the agent saw a blank result. Lossy decode must keep the ASCII structure.
         let bytes = b"Directory of C:\\\nfile-\xe9\xff.txt\n2 files".to_vec();
         let got = drain(Some(std::io::Cursor::new(bytes)));
         assert!(got.contains("Directory of"), "ASCII structure preserved");
@@ -10863,7 +9860,6 @@ mod tests {
         let t = PersonaCreate;
         assert!(t.is_destructive(), "writes to ~/.aizen → approval-gated");
 
-        // default activate=true → minted AND becomes active
         let out = t
             .execute(&serde_json::json!({
                 "name": "Sherlock",
@@ -10881,7 +9877,6 @@ mod tests {
         let p = crate::persona::load("sherlock").expect("persona card written");
         assert_eq!(p.role, "a sharp consulting detective");
 
-        // activate=false → authored for later, active persona unchanged
         let out2 = t
             .execute(
                 &serde_json::json!({"name":"Watson","body":"A loyal chronicler.","activate":false}),
@@ -10894,7 +9889,6 @@ mod tests {
             "still Sherlock"
         );
 
-        // missing required body → error (no half-formed card)
         assert!(t.execute(&serde_json::json!({"name":"Empty"})).is_err());
 
         std::env::remove_var("AIZEN_HOME");
@@ -10903,9 +9897,6 @@ mod tests {
 
     #[test]
     fn every_subagent_scope_gets_a_scratch_plan_but_never_the_top_level_todo() {
-        // W17: a sub-agent can track its own multi-step plan (todo_write present in every scope via
-        // the read-only base) — but it's the per-instance ScopedTodo, NOT the process-global
-        // TodoWrite (which is top-level only, sharing the user's list + scroll region).
         let root = std::env::temp_dir();
         for role in [
             "daedalus",
@@ -10927,7 +9918,6 @@ mod tests {
                 "role {role} has a scratch plan"
             );
         }
-        // A specialist (empty tools = coder scope) also gets it.
         let spec = agent_registry(
             &crate::agents::AgentDef {
                 name: "S".into(),
@@ -10950,8 +9940,6 @@ mod tests {
             spec.get("todo_write").is_some(),
             "specialist has a scratch plan"
         );
-        // The scratch plan is a scratch plan — writing to it never touches the process-global list
-        // (proven per-instance in todo::tests; here we only assert presence + read-only classification).
         assert!(
             crate::agent::task_tool::dispatch_is_read_only(&role_registry("planner", &root)),
             "todo_write does not make a read-only role a writer (it's not workspace mutation)"
@@ -10960,10 +9948,6 @@ mod tests {
 
     #[test]
     fn shell_capable_roles_get_the_scoped_process_pool() {
-        // `shell_run`'s timeout message tells a child to re-run a long command with `process`. That
-        // advice was unreachable while the tool was top-level only, so the child could only re-run
-        // the command that had just timed out. The pool is execution-scope keyed, so granting it here
-        // does not let one child observe or kill a sibling's handles.
         let root = std::env::temp_dir();
         for role in ["daedalus", "themis", "coder", "tester"] {
             assert!(
@@ -10991,8 +9975,6 @@ mod tests {
     #[test]
     fn pantheon_capability_grants_follow_the_role_table() {
         let root = std::env::temp_dir();
-        // Every role (and the unknown fallback) carries the read-only git window — that is the
-        // whole point of git_inspect: a reviewer with no shell can still see the diff.
         for role in [
             "daedalus",
             "argus",
@@ -11006,7 +9988,6 @@ mod tests {
             let r = role_registry(role, &root);
             assert!(r.get("git_inspect").is_some(), "{role} has git_inspect");
         }
-        // Web research is a per-role grant now: argus and mnemosyne work entirely locally.
         for role in ["argus", "mnemosyne"] {
             assert!(
                 role_registry(role, &root).get("web_search").is_none(),
@@ -11019,12 +10000,9 @@ mod tests {
                 "{role} keeps web research"
             );
         }
-        // The unknown fallback stays conservative: no web either.
         assert!(role_registry("unknown-role", &root)
             .get("web_search")
             .is_none());
-        // session_recall is the historian's instrument alone — and mnemosyne stays read-only
-        // (the memory WRITE trio is top-level only; nothing here may mutate memory).
         assert!(role_registry("mnemosyne", &root)
             .get("session_recall")
             .is_some());
@@ -11044,10 +10022,6 @@ mod tests {
             crate::agent::task_tool::dispatch_is_read_only(&role_registry("mnemosyne", &root)),
             "mnemosyne is read-only → fans out"
         );
-        // Legacy aliases land on the same scopes as their canonical names. Compared on the
-        // STABLE surface only: skill_*/lsp_*/symbol_*/repo_map registration is gated on global
-        // state (skills existing, LSP enabled) that parallel tests legitimately flip between the
-        // two builds — equality over those names is a race, not a property of the role table.
         let stable_names = |role: &str| -> Vec<String> {
             role_registry(role, &root)
                 .names()
@@ -11073,8 +10047,6 @@ mod tests {
                 "{legacy} == {canon}"
             );
         }
-        // A specialist keeps web unconditionally (its `tools:` can only name destructive grants,
-        // so there would be no way to ask for web back).
         let spec = agent_registry(
             &crate::agents::AgentDef {
                 name: "S".into(),
@@ -11185,15 +10157,11 @@ mod tests {
 
     #[test]
     fn git_inspect_runs_real_queries_through_the_sandbox_runner() {
-        // End-to-end proof of the exec path (SandboxRequest::exec → spawn → drain): a real repo,
-        // real commits, and the closed argv actually reaching git. Skipped where git is absent.
         if std::process::Command::new("git")
             .arg("--version")
             .output()
             .is_err()
         {
-            // A developer box without git may skip; CI may not — a skipped end-to-end proof
-            // there is a green check that proved nothing (E6.2, quality plan Q4).
             assert!(
                 std::env::var("CI").is_err(),
                 "CI must have git on PATH for the git_inspect end-to-end test"
@@ -11232,7 +10200,6 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
 
         let t = GitInspect::new(dir.clone());
-        // A dirty tree shows in status; the uncommitted edit shows in diff; log names the commit.
         let status = inspect(&t, serde_json::json!({"action": "status"}));
         assert!(
             status.contains("a.txt"),
@@ -11254,11 +10221,8 @@ mod tests {
         assert_eq!(inventory.as_array().unwrap().len(), 1);
         let reflog = inspect(&t, serde_json::json!({"action": "reflog"}));
         assert!(reflog.contains("first"), "reflog: {reflog}");
-        // The path is literal, not a wildcard selecting unrelated files.
         let literal = inspect(&t, serde_json::json!({"action": "diff", "path": "*.txt"}));
         assert_eq!(literal, "no differences");
-        // A configured external diff actually runs without the inspection profile. The tool must
-        // still return Git's patch, not repository-configured executable output.
         git(&["config", "diff.external", "echo git-external-sentinel"]);
         let control = std::process::Command::new("git")
             .args(["diff", "--ext-diff"])
@@ -11289,7 +10253,6 @@ mod tests {
             serde_json::json!({"action": "show", "rev": "HEAD:a.txt"}),
         );
         assert_eq!(safe_show, "one");
-        // A non-repo directory surfaces git's own error as a soft error, not a panic.
         let outside = fixture.path().join("outside");
         std::fs::create_dir(&outside).unwrap();
         let err = inspect(
@@ -11301,30 +10264,25 @@ mod tests {
 
     #[test]
     fn git_inspect_validates_its_argv_boundary() {
-        // Pure-validation paths: no git spawn happens for any of these.
         let t = GitInspect::new(std::env::temp_dir());
         let rej = |args: serde_json::Value| {
             let out = t.execute(&args).unwrap();
             assert!(out.starts_with("error:"), "expected refusal, got: {out}");
             out
         };
-        // An option smuggled as a rev/path must never reach argv.
         rej(serde_json::json!({"action": "log", "rev": "--output=/tmp/pwn"}));
         rej(serde_json::json!({"action": "diff", "rev": "HEAD; rm -rf ."}));
         rej(serde_json::json!({"action": "diff", "path": "--work-tree=/etc"}));
-        // blame without a path is refused up front.
         rej(serde_json::json!({"action": "blame"}));
         rej(serde_json::json!({"action": "worktrees", "rev": "HEAD"}));
         rej(serde_json::json!({"action": "branches", "path": "a.txt"}));
         rej(serde_json::json!({"action": "reflog", "path": "a.txt"}));
-        // Read-only classification: never destructive, parallel-safe, no workspace effect.
         assert!(!t.is_destructive());
         assert!(t.is_concurrency_safe());
         assert_eq!(
             t.workspace_effect(&serde_json::json!({"action":"status"})),
             WorkspaceEffect::None
         );
-        // Ranges and revisions a real reviewer needs all pass validation.
         for rev in [
             "HEAD~3",
             "main..HEAD",
@@ -11399,7 +10357,6 @@ mod deferral_tests {
         assert!(adv(&r, "tool_search"), "the door is advertised");
         assert!(r.advertised_names().len() < before);
         assert!(r.deferred_entries().iter().all(|(_, o)| o == "builtin"));
-        // Idempotent: a second pass (the registry is rebuilt every turn) changes nothing.
         let names = r.advertised_names();
         defer_builtins_for_shape(&mut r, Some(TurnShape::SmallEdit));
         assert_eq!(r.advertised_names(), names);
@@ -11446,8 +10403,6 @@ mod deferral_tests {
 
     #[test]
     fn coding_turn_advertised_schema_fits_the_lean_budget() {
-        // The top-level surface with delegation, persona and LSP registered — the maximal shape —
-        // after the coding-turn deferral. Measured 28.2 KB on 2026-09-15 (42.2 KB before).
         const CEILING: usize = 32_000;
         let root = root("lean");
         let mut r = default_registry_in(&root);

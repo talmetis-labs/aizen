@@ -1,5 +1,3 @@
-//! Bounded, nonsecret provider configuration. These values never grant host authority.
-
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -23,8 +21,6 @@ impl<'de> Deserialize<'de> for SettingDefinition {
     fn deserialize<D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> std::result::Result<Self, D::Error> {
-        // `flatten` plus `deny_unknown_fields` rejects valid tagged-enum fields. Remove only the
-        // two shared fields, then let the strict tagged variant validate every remaining key.
         let mut object = serde_json::Map::<String, Value>::deserialize(deserializer)?;
         let label = object
             .remove("label")
@@ -89,34 +85,31 @@ pub fn validate_key(key: &str) -> Result<()> {
         "setting key must be lowercase ASCII snake_case"
     );
     ensure!(
-        !matches!(
-            key,
-            "prepared_job"
-                | "graph_recording"
-                | "graph_expansion"
-                | "management"
-                | "capabilities"
-                | "granted_capabilities"
-                | "permissions"
-                | "authority"
-                | "budgets"
-                | "generation"
-                | "data_root"
-                | "workspace_root"
-                | "cwd"
-                | "user_id"
-                | "device_id"
-                | "device_aliases"
-                | "workspace_id"
-                | "session_id"
-                | "turn_id"
-                | "boundary_id"
-                | "host_llm"
-                | "network"
-                | "learning"
-                | "turn_model_learning"
-                | "guarded_execution"
-        ),
+        !matches!(key, |"prepared_job"| "graph_recording"
+            | "graph_expansion"
+            | "model_roots"
+            | "management"
+            | "capabilities"
+            | "granted_capabilities"
+            | "permissions"
+            | "authority"
+            | "budgets"
+            | "generation"
+            | "data_root"
+            | "workspace_root"
+            | "cwd"
+            | "user_id"
+            | "device_id"
+            | "device_aliases"
+            | "workspace_id"
+            | "session_id"
+            | "turn_id"
+            | "boundary_id"
+            | "host_llm"
+            | "network"
+            | "learning"
+            | "turn_model_learning"
+            | "guarded_execution"),
         "setting key is reserved for host policy"
     );
     Ok(())
@@ -257,7 +250,6 @@ pub fn validate_overrides(values: &BTreeMap<String, Value>) -> Result<()> {
     Ok(())
 }
 
-/// Consent is validated identically for CLI, UI and the final manager commit.
 pub fn validate_grant(
     manifest: &super::manifest::Manifest,
     grant: &super::settings::ExecutionGrant,
@@ -336,10 +328,9 @@ pub struct ProviderBudgets {
 impl Default for ProviderBudgets {
     fn default() -> Self {
         Self {
-            // Leave automatic injection opt-in. Explicit scoped searches keep their response budget.
-            context_tokens: 0,
+            context_tokens: 1024,
             recall_tokens: 1024,
-            recall_inject_tokens: 0,
+            recall_inject_tokens: 300,
             recall_limit: 12,
             max_records: 100,
         }

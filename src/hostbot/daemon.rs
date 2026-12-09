@@ -321,6 +321,7 @@ struct LaneCtx {
     route: String,
     /// Chat id, `Display`ed (platform-agnostic: Telegram `i64`, Discord `u64`).
     chat: String,
+    sender: Option<String>,
     approval_route: Option<crate::core::exec_ctx::ApprovalRoute>,
     /// This lane's working directory.
     root: std::path::PathBuf,
@@ -362,20 +363,50 @@ async fn run_serve_turn(
     // This lane owns the context for its entire lifetime, including commands and persistence.
     crate::agent::todo::begin_user_turn();
     crate::agent::todo::current_context().finish_turn(crate::agent::todo::TurnEnd::Interrupted);
-    let context_window =
-        crate::core::model_context::discover(&crate::core::cli_config::ResolvedEndpoint {
-            base_url: base_url.to_string(),
-            api_key: api_key.to_string(),
-            model: model.to_string(),
-        })
-        .await
-        .tokens;
+    let turn_cancel = crate::core::cancel::TurnCancel::new();
+    let ep = crate::core::cli_config::ResolvedEndpoint {
+        base_url: base_url.to_string(),
+        api_key: api_key.to_string(),
+        model: model.to_string(),
+    };
+    let exec_ctx = crate::core::exec_ctx::ExecutionContext::new(conversation_id(
+        platform_name,
+        &lane.route,
+        &lane.chat,
+    ))
+    .with_persona(lane.persona.clone())
+    .with_task(crate::agent::todo::current_context())
+    .with_approval_route(lane.approval_route.clone());
+    let automation = exec_ctx.permits_automation();
+    let intent_audit = if let Some(sender) = lane.sender.as_deref().filter(|_| automation) {
+        agent::intent_profile::IntentAudit::prepare(
+            &lane.root,
+            Some([platform_name, &lane.route, &lane.chat, sender]),
+            task,
+            exec_ctx.clone(),
+            turn_cancel.clone(),
+        )
+        .await?
+    } else {
+        None
+    };
+    let context_window = if automation
+        && !intent_audit
+            .as_ref()
+            .is_some_and(|audit| audit.skips_heavy_warmup())
+    {
+        crate::core::model_context::discover(&ep).await.tokens
+    } else {
+        crate::core::model_context::resolve(&ep).tokens
+    };
     let lead = crate::agent::compact::leading_system_count(history);
     // Default-ON lazy LSP (same as REPL/agent CLI) so remote coding turns get symbol tools. Armed —
     // and the registry built — BEFORE the prompt bundle: building the registry publishes this lane's
     // live tool surface, which is what the bundle's tool-routing map is generated from.
     crate::agent::lsp::LSP.set_request_timeout(AgentConfig::default().lsp_request_timeout_secs);
-    let _ = crate::agent::lsp::LSP.enable();
+    if automation && !intent_audit.as_ref().is_some_and(|audit| audit.skips_lsp()) {
+        let _ = crate::agent::lsp::LSP.enable();
+    }
     let registry = agent::builtin::default_registry_with_task(
         http.clone(),
         base_url.to_string(),
@@ -388,15 +419,6 @@ async fn run_serve_turn(
     // A brand-new or legacy-restored thread is a conversation boundary and may adopt pending
     // memory. Ordinary messages in an established thread must keep the active core byte-stable.
     // The bundle states THIS lane's cwd and wears THIS lane's persona.
-    let turn_cancel = crate::core::cancel::TurnCancel::new();
-    let exec_ctx = crate::core::exec_ctx::ExecutionContext::new(conversation_id(
-        platform_name,
-        &lane.route,
-        &lane.chat,
-    ))
-    .with_persona(lane.persona.clone())
-    .with_task(crate::agent::todo::current_context())
-    .with_approval_route(lane.approval_route.clone());
     crate::core::memory_context::strip_history(history);
     let memory_key = format!("hostbot:{platform_name}:{}:{}", lane.route, lane.chat);
     let user_turn_id = crate::core::types::UserTurnId::new()?;
@@ -494,7 +516,11 @@ async fn run_serve_turn(
         lane_effort.clone(),
         &learning_config,
     );
-    let chat = move |msgs: Vec<Message>, defs: Vec<crate::core::types::ToolDef>| {
+    let intent_projection = intent_audit.as_ref();
+    let chat = move |mut msgs: Vec<Message>, defs: Vec<crate::core::types::ToolDef>| {
+        if let Some(audit) = intent_projection {
+            audit.apply(&mut msgs);
+        }
         let effort = lane_effort.clone();
         let config = learning_config.clone();
         async move {
@@ -574,6 +600,17 @@ async fn run_serve_turn(
             Err(_) => crate::ui::tui::note_line(
                 "Memory provider learning unavailable; coding result preserved.",
             ),
+        }
+        if let Some(audit) = intent_audit.filter(|_| matches!(outcome.stop, StopReason::Done)) {
+            let used_tools = agent::intent_profile::IntentAudit::observed_turn_tools(history);
+            audit
+                .remember(
+                    agent::intent_profile::IntentRoute::Workspace,
+                    used_tools,
+                    cfg.exec_ctx.clone(),
+                    cfg.cancel.clone(),
+                )
+                .await?;
         }
     }
     cap_session(history, SERVE_SESSION_MAX_MSGS);
@@ -719,6 +756,7 @@ async fn lane_worker_scoped<P: Platform>(
         let ctx = LaneCtx {
             route: route.clone(),
             chat: chat.to_string(),
+            sender: message.sender_id.clone(),
             approval_route: platform.supports_approval().then(|| {
                 crate::core::exec_ctx::ApprovalRoute {
                     route: route.clone(),

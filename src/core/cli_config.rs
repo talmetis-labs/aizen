@@ -325,12 +325,6 @@ pub struct RoleModelConfig {
     pub reasoning_effort: Option<String>,
 }
 
-/// The routable roles. `summarizer` = compaction summaries; `subagent_default` = the task
-/// tool's fallback model; `oracle` = the self-review reviewer (stronger model recommended);
-/// `apply` = reserved for a future fast-apply edit model (config-only today). `pantheon` pins
-/// one of the seven built-in sub-agent roles (`nemesis`, `argus`, … — legacy aliases accepted
-/// as keys) to its own provider/model: above `subagent_default`, below an explicit per-dispatch
-/// `model`. Env `AIZEN_<ROLE>_MODEL` / `_BASE_URL` / `_API_KEY` override it like any other role.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct RolesConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -341,18 +335,19 @@ pub struct RolesConfig {
     pub oracle: Option<RoleModelConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apply: Option<RoleModelConfig>,
-    /// Per built-in sub-agent role pins, keyed by role name (see [`crate::agent::roles::ROLES`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computer_use: Option<RoleModelConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pantheon: Option<std::collections::BTreeMap<String, RoleModelConfig>>,
 }
 
 impl RolesConfig {
-    /// Any role configured? Used to drop the whole `roles` object when its last sub-field is cleared.
     pub fn has_any(&self) -> bool {
         self.summarizer.is_some()
             || self.subagent_default.is_some()
             || self.oracle.is_some()
             || self.apply.is_some()
+            || self.computer_use.is_some()
             || self.pantheon.as_ref().is_some_and(|m| !m.is_empty())
     }
 
@@ -383,14 +378,13 @@ impl RolesConfig {
         }
     }
 
-    /// Every configured entry with its label — the four routable slots, then the Pantheon map
-    /// — so "which roles reference provider X" is one walk that cannot forget a slot.
     pub fn entries(&self) -> Vec<(String, &RoleModelConfig)> {
         let mut out: Vec<(String, &RoleModelConfig)> = [
             ("subagent_default", &self.subagent_default),
             ("summarizer", &self.summarizer),
             ("oracle", &self.oracle),
             ("apply", &self.apply),
+            ("computer_use", &self.computer_use),
         ]
         .into_iter()
         .filter_map(|(label, slot)| slot.as_ref().map(|r| (label.to_string(), r)))
@@ -408,6 +402,7 @@ impl RolesConfig {
             &mut self.summarizer,
             &mut self.oracle,
             &mut self.apply,
+            &mut self.computer_use,
         ] {
             if let Some(r) = slot.as_mut() {
                 out.push(r);
@@ -448,10 +443,6 @@ pub struct ResolvedEndpoint {
     pub model: String,
 }
 
-/// Resolve a role's endpoint. Per-field precedence: `AIZEN_<ROLE>_MODEL/BASE_URL/API_KEY` env >
-/// `roles.<role>.*` config > the main endpoint. `api_key_ref` supports `env:VAR` indirection.
-/// A built-in sub-agent role name (`nemesis`, or a legacy alias) reads `roles.pantheon`; any
-/// other unknown role name ⇒ the main endpoint unchanged.
 pub fn resolve_role(role: &str, main: &ResolvedEndpoint) -> ResolvedEndpoint {
     let up = role.to_ascii_uppercase();
     let cfg = load();
@@ -460,6 +451,7 @@ pub fn resolve_role(role: &str, main: &ResolvedEndpoint) -> ResolvedEndpoint {
         "subagent_default" => r.subagent_default.clone(),
         "oracle" => r.oracle.clone(),
         "apply" => r.apply.clone(),
+        "computer_use" => r.computer_use.clone(),
         _ => r.pantheon_entry(role).cloned(),
     });
     let profile = rc
@@ -470,6 +462,7 @@ pub fn resolve_role(role: &str, main: &ResolvedEndpoint) -> ResolvedEndpoint {
     let key_from_ref = |r: &RoleModelConfig| {
         r.api_key_ref
             .as_ref()
+            .filter(|s| !s.trim().is_empty())
             .and_then(|k| match k.strip_prefix("env:") {
                 Some(var) => env_nonempty(var),
                 None => Some(k.clone()),
@@ -477,11 +470,19 @@ pub fn resolve_role(role: &str, main: &ResolvedEndpoint) -> ResolvedEndpoint {
     };
     ResolvedEndpoint {
         model: env_nonempty(&format!("AIZEN_{up}_MODEL"))
-            .or_else(|| rc.as_ref().and_then(|r| r.model.clone()))
+            .or_else(|| {
+                rc.as_ref()
+                    .and_then(|r| r.model.clone())
+                    .filter(|s| !s.trim().is_empty())
+            })
             .or_else(|| profile.as_ref().map(|p| p.model.clone()))
             .unwrap_or_else(|| main.model.clone()),
         base_url: env_nonempty(&format!("AIZEN_{up}_BASE_URL"))
-            .or_else(|| rc.as_ref().and_then(|r| r.base_url.clone()))
+            .or_else(|| {
+                rc.as_ref()
+                    .and_then(|r| r.base_url.clone())
+                    .filter(|s| !s.trim().is_empty())
+            })
             .or_else(|| profile.as_ref().map(|p| p.base_url.clone()))
             .unwrap_or_else(|| main.base_url.clone()),
         api_key: env_nonempty(&format!("AIZEN_{up}_API_KEY"))
@@ -491,7 +492,6 @@ pub fn resolve_role(role: &str, main: &ResolvedEndpoint) -> ResolvedEndpoint {
     }
 }
 
-/// Resolve a role's wire effort from one config snapshot, without consulting the parent's override.
 pub fn role_reasoning_effort_in(
     cfg: &CliConfig,
     role: &str,
@@ -502,6 +502,7 @@ pub fn role_reasoning_effort_in(
         "subagent_default" => roles.subagent_default.as_ref(),
         "oracle" => roles.oracle.as_ref(),
         "apply" => roles.apply.as_ref(),
+        "computer_use" => roles.computer_use.as_ref(),
         _ => roles.pantheon_entry(role),
     });
     entry
@@ -812,11 +813,12 @@ pub fn update_check_enabled(cfg: &CliConfig) -> bool {
     cfg.update_check.unwrap_or(true)
 }
 
-/// Is any override configured for `role` (config or env)? Consumers that should stay OFF without
-/// an explicit oracle (e.g. self-review's oracle mode) check this instead of comparing endpoints.
 pub fn role_configured(role: &str) -> bool {
     let up = role.to_ascii_uppercase();
-    if env_nonempty(&format!("AIZEN_{up}_MODEL")).is_some() {
+    if env_nonempty(&format!("AIZEN_{up}_MODEL")).is_some()
+        || env_nonempty(&format!("AIZEN_{up}_BASE_URL")).is_some()
+        || env_nonempty(&format!("AIZEN_{up}_API_KEY")).is_some()
+    {
         return true;
     }
     let cfg = load();
@@ -827,13 +829,16 @@ pub fn role_configured(role: &str) -> bool {
             "subagent_default" => r.subagent_default.as_ref(),
             "oracle" => r.oracle.as_ref(),
             "apply" => r.apply.as_ref(),
+            "computer_use" => r.computer_use.as_ref(),
             _ => r.pantheon_entry(role),
         })
         .is_some_and(|r| {
-            r.provider.is_some()
-                || r.model.is_some()
-                || r.base_url.is_some()
-                || r.api_key_ref.is_some()
+            r.provider.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || r.model.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || r.base_url.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || r.api_key_ref
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
         })
 }
 
@@ -3186,5 +3191,44 @@ mod effort_routing_tests {
             effort_model_in(&back, "low").as_deref(),
             Some("cheap-model")
         );
+    }
+
+    #[test]
+    fn computer_use_role_round_trips_and_resolves_non_empty_fields() {
+        let _g = crate::core::config::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("aizen-cu-role-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::env::set_var("AIZEN_HOME", &dir);
+        let roles = RolesConfig {
+            computer_use: Some(RoleModelConfig {
+                model: Some("cu-fast".into()),
+                base_url: Some("".into()),
+                api_key_ref: Some("env:AIZEN_TEST_CU_KEY".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(roles.has_any());
+        save(&CliConfig {
+            roles: Some(roles),
+            ..Default::default()
+        })
+        .unwrap();
+        let main = ResolvedEndpoint {
+            base_url: "https://main/v1".into(),
+            api_key: "main-key".into(),
+            model: "main-model".into(),
+        };
+        std::env::set_var("AIZEN_TEST_CU_KEY", "cu-key");
+        let resolved = resolve_role("computer_use", &main);
+        std::env::remove_var("AIZEN_TEST_CU_KEY");
+        assert_eq!(resolved.model, "cu-fast");
+        assert_eq!(resolved.base_url, "https://main/v1");
+        assert_eq!(resolved.api_key, "cu-key");
+        assert!(role_configured("computer_use"));
+        std::env::remove_var("AIZEN_HOME");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

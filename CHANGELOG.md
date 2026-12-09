@@ -7,6 +7,12 @@ development log lives in that monorepo's history.
 
 ## [Unreleased]
 
+## [0.7.13] — 2026-12-08
+
+- Route requests by intent profile (workspace, focused lookup, or computer surface) and record reusable intent profiles with Mnemos when enabled.
+- Speed up Desktop Computer Use with direct-action execution, consent-aware turn-zero pre-observation, stricter action validation, and combined act-and-readback observations that avoid duplicate screen reads.
+- Clean up completed-turn Memory payloads by stripping Desktop task envelopes and unevidenced handles, and refine post-turn learning and skill storage handling.
+
 ## [0.7.12] — 2026-12-03
 
 - Fit batches of reference images within the provider request budget while preserving the original attachments. Retry eligible oversized vision requests with smaller images.

@@ -119,6 +119,7 @@ fn overrides_reject_wrong_types_ranges_and_host_authority() {
         "prepared_job",
         "graph_recording",
         "graph_expansion",
+        "model_roots",
         "data_root",
         "host_llm",
         "management",
@@ -234,17 +235,14 @@ fn manifest_schema_is_optional_strict_and_duplicate_free() {
 #[test]
 fn recall_is_on_demand_by_default_and_explicit_injection_remains_bounded() {
     let defaults: ProviderBudgets = serde_json::from_value(json!({})).unwrap();
-    assert_eq!(defaults.context_tokens, 0);
+    assert_eq!(defaults.context_tokens, 1024);
     assert_eq!(defaults.recall_tokens, 1024);
-    assert_eq!(defaults.recall_injection(), 0);
+    assert_eq!(defaults.recall_injection(), 300);
     let saved: ProviderBudgets = serde_json::from_value(json!({
-        "context_tokens": 1024, "recall_inject_tokens": 300
+        "context_tokens": 0, "recall_inject_tokens": 0
     }))
     .unwrap();
-    assert_eq!(
-        (saved.context_tokens, saved.recall_injection()),
-        (1024, 300)
-    );
+    assert_eq!((saved.context_tokens, saved.recall_injection()), (0, 0));
     assert_eq!(defaults.recall_count(), 12);
     let mut budgets = ProviderBudgets {
         recall_tokens: 80,

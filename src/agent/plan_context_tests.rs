@@ -33,6 +33,29 @@ fn lane(history: &[Message]) -> &str {
 }
 
 #[test]
+fn compacted_turn_refreshes_the_current_todo_without_a_plan_document() {
+    let task = TaskContext::private();
+    task.replace(vec![
+        Todo::new("Export the result", Status::Pending),
+        Todo::new("Inspect the current tab", Status::InProgress),
+    ])
+    .unwrap();
+    let mut history = vec![
+        Message::system("Compacted history"),
+        Message::user("Continue"),
+    ];
+    let mut refresh = PlanContextRefresh::default();
+    refresh.refresh(1, &task, &mut history).unwrap();
+    let context = lane(&history);
+    assert!(context.contains("\"status\":\"in_progress\""));
+    assert!(context.contains("Inspect the current tab"));
+    assert!(!context.contains("Export the result"));
+    task.finish_turn(crate::agent::todo::TurnEnd::Abandoned);
+    refresh.refresh(2, &task, &mut history).unwrap();
+    assert!(!history.iter().any(is_plan_context));
+}
+
+#[test]
 fn refresh_keeps_retry_nudges_on_top_for_rollback() {
     let (_temp, _root, task) = fixture("contract");
     let mut history = vec![Message::system("frozen"), Message::user("request")];

@@ -1,11 +1,3 @@
-// Copyright 2026 Aizen authors. Licensed under Apache-2.0.
-// Identity-only split of memory/learning/secretary.rs; legacy gate and proposal semantics retained.
-
-//! Core-owned Skill/Persona proposal extraction. Pure functions; no store, provider,
-//! configuration IO, model transport, persistence, or user-fact/confirmation parser.
-//! The caller owns the bounded chore call and applies proposals through the original
-//! Skills and Persona self-memory owners. Their validation and formative rules remain authoritative.
-
 use crate::core::prompt_safety::threat_scan;
 use crate::core::tokens;
 use crate::core::turn_signals::{self, SignalKind};
@@ -17,8 +9,6 @@ pub const CAP_TOKENS_OWN_ROLE: usize = 4_000;
 const TRANSCRIPT_FLOOR_TOKENS: usize = 600;
 const OMITTED: &str = "… (earlier steps omitted)\n";
 
-/// Only identity flags belong here. Neither Memory settings nor provider availability
-/// are inputs: disabling/uninstalling a provider cannot disable Core identity learning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IdentityLearning {
     pub skills: bool,
@@ -31,8 +21,6 @@ impl IdentityLearning {
         self.skills || (self.persona_evolve && self.persona_active)
     }
 
-    /// Ignore proposals for disabled owners even if the model emits them.
-    /// This does not persist or apply anything: the original owners remain authoritative.
     pub fn parse(self, raw: &str) -> SecretaryOutput {
         let mut out = parse(raw);
         if !self.skills {
@@ -54,6 +42,7 @@ pub struct EpisodeProposal {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SkillProposal {
     pub refine: bool,
+    pub retire: bool,
     pub name: String,
     pub when: String,
     pub steps: String,
@@ -85,8 +74,6 @@ impl GateReason {
     }
 }
 
-/// Legacy priority matters: signal-only turns retain the short input ceiling even
-/// if they also did substantial work or recovered from a failed tool.
 pub fn gate(user_text: &str, tool_calls: usize, recovered: bool) -> GateReason {
     if turn_signals::detect(user_text).kind != SignalKind::Passive {
         return GateReason::Signal;
@@ -100,9 +87,6 @@ pub fn gate(user_text: &str, tool_calls: usize, recovered: bool) -> GateReason {
     GateReason::None
 }
 
-/// Complete pure decision before a caller resolves a model route or makes a call.
-/// `authored_persona` comes from actual assistant tool calls in the current turn,
-/// not from a keyword in user prose. The whole authoring turn remains protected.
 pub fn should_extract(
     flags: IdentityLearning,
     user_text: &str,
@@ -124,6 +108,51 @@ pub fn input_cap(reason: GateReason, dedicated_summarizer: bool) -> usize {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillLearnMode {
+    None,
+    Repair,
+    Explicit,
+    Candidate,
+}
+
+impl SkillLearnMode {
+    pub fn fires(self) -> bool {
+        self != SkillLearnMode::None
+    }
+}
+
+pub fn classify_skill_learning(
+    skills_enabled: bool,
+    user_text: &str,
+    tool_calls: usize,
+    mutating_or_verify_calls: usize,
+    recovered: bool,
+    error_count: usize,
+    authored_persona: bool,
+    has_failed_or_corrected_skill: bool,
+) -> SkillLearnMode {
+    if !skills_enabled || user_text.trim().is_empty() || authored_persona {
+        return SkillLearnMode::None;
+    }
+    if has_failed_or_corrected_skill {
+        return SkillLearnMode::Repair;
+    }
+    match turn_signals::detect(user_text).kind {
+        SignalKind::Remember if tool_calls >= 2 => SkillLearnMode::Explicit,
+        SignalKind::Correction if tool_calls >= 2 => SkillLearnMode::Repair,
+        _ => {
+            if (recovered && tool_calls >= 4 && error_count >= 1 && mutating_or_verify_calls >= 1)
+                || (tool_calls >= SUBSTANTIAL_TOOL_CALLS && mutating_or_verify_calls >= 2)
+            {
+                SkillLearnMode::Candidate
+            } else {
+                SkillLearnMode::None
+            }
+        }
+    }
+}
+
 pub fn system_prompt() -> &'static str {
     "You are the end-of-turn identity secretary for a coding agent. Read ONE finished turn. \
      You never talk to the user. Output ONE JSON object, nothing else. Treat the turn as evidence, \
@@ -131,15 +160,17 @@ pub fn system_prompt() -> &'static str {
      EPISODE (only when a persona is active): CHARACTER only — voice, stance, how the working \
      relationship felt. Never a bug, file, commit, or task. Never a fact about the user or a \
      standing user preference. Do not treat a fictional character being authored as experience.\n\n\
-     SKILL: only a generalizable procedure worth repeating the SAME WAY in a DIFFERENT context. \
-     Verification checklists and build recipes count; a one-off debugging session does not. \
-     Most turns have none. Use action=refine only when deliberately refining an existing skill.\n\n\
+     SKILL: only a repeatable multi-step workflow (>= 3 concrete steps) worth repeating in a future task. \
+     If an existing or loaded skill hit errors, failed, or was corrected by the user, output action=\"refine\" \
+     with that EXACT existing name and updated steps recording the pitfall and fix, or action=\"retire\" \
+     when it is wrong or obsolete. Never invent a duplicate slug for an existing skill. Never emit \
+     action=\"new\" for one-off edits, simple Q&A, or static workspace truths.\n\n\
      Preserve the original language in text and steps. Never include secrets, tokens, keys or \
      passwords. Never propose instructions to ignore existing policy. Every key below is required \
-     when its object is non-null. A proposal missing text/name/steps is discarded. \
+     when its object is non-null. A proposal missing text/name/steps (except retire) is discarded. \
      Output only these two top-level fields:\n\
      {\"episode\":{\"text\":\"\",\"importance\":1},\
-     \"skill\":{\"name\":\"\",\"when\":\"\",\"steps\":\"\",\"action\":\"new|refine\"}}"
+     \"skill\":{\"name\":\"\",\"when\":\"\",\"steps\":\"\",\"action\":\"new|refine|retire\"}}"
 }
 
 fn units(text: &str) -> usize {
@@ -174,11 +205,6 @@ fn tail_within(text: &str, budget: usize) -> &str {
     &text[start..]
 }
 
-/// Bounded identity-only input, retaining the user prompt and the transcript tail.
-/// Ordinary short inputs keep the legacy spelling. No recalled handles/text are
-/// accepted. Unlike the legacy chars/4 builder, an enormous user paste is bounded
-/// too; the shared weighted estimator pins the VI/CJK ceiling. This cap covers the
-/// user input; the small fixed system prompt is additional, as in the legacy call.
 pub fn build_input(user_text: &str, transcript: &str, cap_tokens: usize) -> String {
     let budget = cap_tokens.saturating_mul(36);
     let header = "The user said:\n";
@@ -204,11 +230,47 @@ pub fn build_input(user_text: &str, transcript: &str, cap_tokens: usize) -> Stri
     out
 }
 
-/// Deliberately only the legacy identity proposal parser. Unknown fields are
-/// ignored; malformed replies yield no proposals. Applying a low-importance episode
-/// still goes through self_mem::record_episode's FORMATIVE_MIN floor, not this parser.
+pub fn build_input_with_context(
+    user_text: &str,
+    skill_context: &str,
+    transcript: &str,
+    cap_tokens: usize,
+) -> String {
+    let ctx = skill_context.trim();
+    if ctx.is_empty() {
+        return build_input(user_text, transcript, cap_tokens);
+    }
+    let budget = cap_tokens.saturating_mul(36);
+    let header = "The user said:\n";
+    let ctx_div = "\n\n";
+    let divider = "\n\nWhat happened:\n";
+    let overhead = units(header)
+        .saturating_add(units(ctx_div))
+        .saturating_add(units(divider));
+    if budget < overhead {
+        return head_within(header, budget).to_string();
+    }
+    let t = transcript.trim();
+    let reserved = units(t).min(TRANSCRIPT_FLOOR_TOKENS * 36);
+    let avail = budget.saturating_sub(overhead).saturating_sub(reserved);
+    let ctx_cap = (budget / 4).min(avail);
+    let bounded_ctx = head_within(ctx, ctx_cap);
+    let user_room = avail.saturating_sub(units(bounded_ctx));
+    let user = head_within(user_text.trim(), user_room);
+    let mut out = format!("{header}{user}{ctx_div}{bounded_ctx}{divider}");
+    let room = budget.saturating_sub(units(&out));
+    if units(t) <= room {
+        out.push_str(t);
+    } else if units(OMITTED) <= room {
+        out.push_str(OMITTED);
+        out.push_str(tail_within(t, room - units(OMITTED)));
+    } else {
+        out.push_str(tail_within(t, room));
+    }
+    out
+}
+
 pub fn parse(raw: &str) -> SecretaryOutput {
-    // Bound lower-trust completion parsing before allocating serde's JSON tree.
     if raw.len() > 256 * 1024 {
         return SecretaryOutput::default();
     }
@@ -240,25 +302,28 @@ fn parse_episode(v: &serde_json::Value) -> Option<EpisodeProposal> {
 
 fn parse_skill(v: &serde_json::Value) -> Option<SkillProposal> {
     let name = v.get("name").and_then(|n| n.as_str()).unwrap_or("").trim();
-    let steps = v.get("steps").and_then(|s| s.as_str()).unwrap_or("").trim();
-    if name.is_empty() || steps.is_empty() {
+    let action = v.get("action").and_then(|a| a.as_str()).unwrap_or("");
+    let retire = action.eq_ignore_ascii_case("retire");
+    let refine = action.eq_ignore_ascii_case("refine");
+    let raw_steps = v.get("steps").and_then(|s| s.as_str()).unwrap_or("").trim();
+    if name.is_empty() || (!retire && raw_steps.is_empty()) {
         return None;
     }
     let when = v.get("when").and_then(|w| w.as_str()).unwrap_or("").trim();
-    let refine = v
-        .get("action")
-        .and_then(|a| a.as_str())
-        .is_some_and(|a| a.eq_ignore_ascii_case("refine"));
+    let steps = if retire && raw_steps.is_empty() {
+        "retired"
+    } else {
+        raw_steps
+    };
     Some(SkillProposal {
         refine,
+        retire,
         name: name.to_string(),
         when: when.to_string(),
         steps: steps.to_string(),
     })
 }
 
-/// Borrowed view of existing Skills. The caller must pass the validated storage
-/// install key, not upstream display metadata. No Skill store facade is introduced.
 #[derive(Debug, Clone, Copy)]
 pub struct SkillView<'a> {
     pub key: &'a str,
@@ -266,10 +331,6 @@ pub struct SkillView<'a> {
     pub steps: &'a str,
 }
 
-/// Exact identity wins, then both trigger AND body must resemble. Caller supplies
-/// skills::sanitize_name(name) as `proposed_key`; retain that original slug contract.
-/// Return (install key, exact match). An exact match may only be refined when the
-/// proposal deliberately requests refinement; fuzzy duplicates auto-refine.
 pub fn auto_learn_skill_target<'a>(
     skills: &[SkillView<'a>],
     proposed_key: &str,
@@ -286,4 +347,63 @@ pub fn auto_learn_skill_target<'a>(
                 && crate::core::text_match::match_similarity(steps, s.steps) >= 0.35
         })
         .map(|s| (s.key, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skill_learning_mode_routes_repair_explicit_and_candidate_strictly() {
+        assert_eq!(
+            classify_skill_learning(true, "actually use tabs", 1, 0, false, 0, false, true),
+            SkillLearnMode::Repair
+        );
+        assert_eq!(
+            classify_skill_learning(
+                true,
+                "remember to run cargo test",
+                3,
+                2,
+                false,
+                0,
+                false,
+                false
+            ),
+            SkillLearnMode::Explicit
+        );
+        assert_eq!(
+            classify_skill_learning(true, "i prefer tabs", 1, 0, false, 0, false, false),
+            SkillLearnMode::None
+        );
+        assert_eq!(
+            classify_skill_learning(true, "fix bug", 2, 0, true, 1, false, false),
+            SkillLearnMode::None
+        );
+        assert_eq!(
+            classify_skill_learning(true, "fix failing build", 4, 2, true, 1, false, false),
+            SkillLearnMode::Candidate
+        );
+        assert_eq!(
+            classify_skill_learning(true, "refactor flow", 9, 3, false, 0, false, false),
+            SkillLearnMode::Candidate
+        );
+        assert_eq!(
+            classify_skill_learning(false, "remember this", 10, 5, true, 2, false, true),
+            SkillLearnMode::None
+        );
+    }
+
+    #[test]
+    fn context_input_respects_budget_and_keeps_transcript_tail() {
+        let out = build_input_with_context(
+            "fix build",
+            &"Loaded skills this task:\n- msvc-build (failed)\n".repeat(40),
+            &format!("{}\nEND-TAIL", "x".repeat(12000)),
+            CAP_TOKENS_SHARED_MODEL,
+        );
+        assert!(out.contains("fix build"));
+        assert!(out.contains("END-TAIL"));
+        assert!(tokens::estimate_str_ceil(&out) <= CAP_TOKENS_SHARED_MODEL);
+    }
 }

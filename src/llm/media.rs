@@ -215,8 +215,14 @@ pub fn validate_reference_vision(policy: VisionPolicy) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Metadata-only selection shared by admission, projection and estimation. No tool payload is
-/// base64-encoded until this selection is materialized by a wire builder.
+pub(crate) fn project_tool_image_limit(surface_bound: bool, has_user_images: bool) -> usize {
+    if surface_bound && !has_user_images {
+        2
+    } else {
+        MAX_REQUEST_IMAGES
+    }
+}
+
 pub struct ImageSelectionPlan {
     pub user_images: Vec<(usize, usize)>,
     pub tool_images: Vec<ProjectedToolImage>,
@@ -229,6 +235,20 @@ pub struct ImageSelectionPlan {
 }
 impl ImageSelectionPlan {
     pub fn new(messages: &[Message], policy: VisionPolicy, destination: Option<&str>) -> Self {
+        Self::new_with_surface(
+            messages,
+            policy,
+            destination,
+            crate::agent::computer::bound(),
+        )
+    }
+
+    pub(crate) fn new_with_surface(
+        messages: &[Message],
+        policy: VisionPolicy,
+        destination: Option<&str>,
+        surface_bound: bool,
+    ) -> Self {
         let mut plan = Self {
             user_images: Vec::new(),
             tool_images: Vec::new(),
@@ -262,6 +282,7 @@ impl ImageSelectionPlan {
                 );
             }
         }
+        let max_images = project_tool_image_limit(surface_bound, !plan.user_images.is_empty());
         let mut count = plan.user_images.len();
         let mut bytes = plan.user_source_bytes;
         let mut hashes = BTreeSet::new();
@@ -295,11 +316,15 @@ impl ImageSelectionPlan {
                             Some("tool image not sent: vision support for this endpoint/model is unknown; not visually reviewed")
                         } else if !pinned && hashes.contains(&meta.sha256) {
                             None
-                        } else if count >= MAX_REQUEST_IMAGES
+                        } else if count >= max_images
                             || bytes.saturating_add(meta.byte_len) > MAX_REQUEST_IMAGE_BYTES
                         {
                             plan.required_tool_omitted |= pinned;
-                            Some("tool image omitted by request limit (4 images / 16 MiB); not visually reviewed")
+                            Some(if max_images == 2 {
+                                "tool image omitted by request limit (2 images / 16 MiB); not visually reviewed"
+                            } else {
+                                "tool image omitted by request limit (4 images / 16 MiB); not visually reviewed"
+                            })
                         } else {
                             count += 1;
                             bytes += meta.byte_len;
@@ -2581,5 +2606,34 @@ pub(crate) mod tests {
             .as_deref()
             .unwrap()
             .contains("limit"));
+    }
+
+    #[test]
+    fn surface_bound_plan_caps_tool_images_at_two_when_no_user_images() {
+        assert_eq!(project_tool_image_limit(false, false), MAX_REQUEST_IMAGES);
+        assert_eq!(project_tool_image_limit(false, true), MAX_REQUEST_IMAGES);
+        assert_eq!(project_tool_image_limit(true, false), 2);
+        assert_eq!(project_tool_image_limit(true, true), MAX_REQUEST_IMAGES);
+
+        let messages = vec![
+            Message::assistant_tool_calls(vec![call("x")]),
+            Message::tool_observation("x", "tool", (0..5).map(image).collect()),
+        ];
+        let surface_plan =
+            ImageSelectionPlan::new_with_surface(&messages, VisionPolicy::Supported, None, true);
+        assert_eq!(surface_plan.tool_images.len(), 2);
+        assert_eq!(surface_plan.tool_images[0].image_index, 0);
+        assert_eq!(surface_plan.tool_images[1].image_index, 1);
+
+        let normal_plan =
+            ImageSelectionPlan::new_with_surface(&messages, VisionPolicy::Supported, None, false);
+        assert_eq!(normal_plan.tool_images.len(), MAX_REQUEST_IMAGES);
+
+        let mut with_user = vec![Message::user_with_images("ref", vec![image(99).data_url()])];
+        with_user.extend(messages);
+        let user_and_surface =
+            ImageSelectionPlan::new_with_surface(&with_user, VisionPolicy::Supported, None, true);
+        assert_eq!(user_and_surface.user_images.len(), 1);
+        assert_eq!(user_and_surface.tool_images.len(), 3);
     }
 }

@@ -1,50 +1,8 @@
-//! Turn-scoped execution context — the explicit carrier of per-turn/per-conversation identity that
-//! a tool body needs, threaded across the `spawn_blocking` boundary the way [`crate::core::cancel`]
-//! already threads the cancellation token.
-//!
-//! # Why this exists
-//!
-//! Tool bodies run on a `spawn_blocking` worker thread (`src/agent/mod.rs`), so any per-turn fact a
-//! tool needs must either be captured into the `move` closure or seeded into a thread-local INSIDE
-//! that closure — a plain process-global read gives whatever the driver thread last set, which bleeds
-//! across turns the moment two turns interleave. Today exactly one turn runs at a time per process
-//! (the REPL is serial; the `serve` daemon handles messages serially), so the bleed is latent rather
-//! than live — but the browser tools already key their per-conversation session registry off
-//! [`crate::core::convo::active()`], so the conversation id is the one piece of context a tool body
-//! genuinely reads across the hop. This module makes that read authoritative: the loop pins an
-//! `ExecutionContext` for the turn, seeds it into the thread-local inside the same closure that seeds
-//! the cancel token, and [`crate::core::convo::active()`] prefers it over the process-global slot.
-//!
-//! # What lives here, and what deliberately does not
-//!
-//! The context carries per-turn facts whose reader would otherwise have to consult a process-global:
-//! the conversation id (read by the browser session registry inside a tool body) and the approval
-//! route (read by the approval gate on the driver). Both are read far from where they are set.
-//!
-//! Two other per-turn facts are deliberately NOT here, because they already have a direct owner and a
-//! second copy would just be a second source of truth to keep in sync:
-//!   * the workspace root → `AgentConfig::workspace_root`, read via `AgentConfig::effective_root`;
-//!     the placement snapshot is derived from it at execution, not a second mutable authority;
-//!   * the reasoning-effort tier → passed explicitly to `client::chat_with_tools_effort`.
-//!
-//! How to READ each field, which differs by where the code runs:
-//!   * inside a tool body (`spawn_blocking` worker) → [`current`], seeded by the executor;
-//!   * on the driver (the approval gate) → through `AgentConfig::exec_ctx`, because the driver never
-//!     pushes itself onto the thread-local stack.
-//!
-//! Every field is `Option`: `None` means "no per-turn override — fall back to the process-global /
-//! config value", which is exactly what the REPL and one-shot CLI paths want.
-
 use crate::core::convo::ConversationId;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-/// Volatile ownership accounting for one speculative attempt.
-///
-/// This is deliberately separate from `Arc::strong_count`: each executable context fork owns a
-/// carrier, and the coordinating owner waits for all carriers to retire before releasing attempt
-/// resources. It is a closure condition, not a durable lifecycle receipt.
 #[derive(Debug)]
 pub(crate) struct AttemptCarrierRegistry {
     live: AtomicUsize,
@@ -93,7 +51,6 @@ impl AttemptCarrierRegistry {
     }
 }
 
-/// One executable-context ownership carrier. It is neither serializable nor model-controlled.
 #[derive(Debug)]
 pub(crate) struct AttemptCarrier {
     registry: Arc<AttemptCarrierRegistry>,
@@ -113,8 +70,6 @@ impl Drop for AttemptCarrier {
     }
 }
 
-/// Actual delegated workspace changes, independent of a child's final report or success status.
-/// Inherited collectors see descendants' writes; siblings keep separate per-dispatch collectors.
 #[derive(Debug, Default)]
 pub(crate) struct WorkspaceChanges {
     paths: std::sync::Mutex<Vec<std::path::PathBuf>>,
@@ -142,9 +97,6 @@ impl WorkspaceChanges {
     }
 }
 
-/// Where a destructive-op approval prompt for THIS turn should be delivered: the hosted-bot route
-/// (sub-bot name) and the platform chat id, rendered as a string so this stays platform-agnostic
-/// (Telegram `i64`, Discord `u64`). The Telegram platform maps `route` back to that bot's token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalRoute {
     pub route: String,
@@ -152,9 +104,6 @@ pub struct ApprovalRoute {
     pub sender_id: Option<String>,
 }
 
-/// Host-only provenance for prepared calls. It identifies one immutable placement, not live Git
-/// ancestry or a mutable session focus. Moving to another placement mints a new token; existing
-/// children retain their original one. Full focus must additionally settle/rebind all host scopes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WorkspaceBinding {
     generation: u64,
@@ -180,8 +129,6 @@ impl WorkspaceBinding {
     }
 }
 
-/// A host-only placement snapshot that retains prepared-call provenance when a fresh turn is built.
-/// It carries no task, policy, admission, resource scope, or authority from the originating turn.
 #[derive(Debug, Clone)]
 pub(crate) struct WorkspacePlacement {
     placement: crate::core::file_placement::PlacementContext,
@@ -208,80 +155,44 @@ fn next_workspace_generation() -> u64 {
     }
 }
 
-/// Immutable per-turn identity. Cheap to clone (one `Arc` bump); shared by a top-level turn and every
-/// delegated sub-agent that inherits it.
 #[derive(Debug)]
 struct Inner {
-    /// The conversation this turn serves — a REPL session slug, or a `serve`
-    /// `platform:route:chat` triple. Scopes per-conversation resources (the browser session).
     conversation: Option<ConversationId>,
-    /// One concrete agent/tool-execution scope within a conversation. Top-level turns inherit the
-    /// conversation id; each delegated child derives its own id so stateful tools such as `process`
-    /// cannot list/read/kill a sibling's handles.
     resource_scope: Option<String>,
-    /// Whether tool bodies may emit progress lines into the parent transcript. Delegated children run
-    /// quiet and publish progress through the orchestration board instead.
     trace_visible: bool,
-    /// Persona this turn speaks as, layered over the global `config.persona`. `None` ⇒ the global one.
     persona: Option<String>,
-    /// Where an approval prompt goes this turn. `None` ⇒ the platform's process-global fallback.
     approval_route: Option<ApprovalRoute>,
-    /// The delegated child this context runs — role and brief subject (`daedalus · fix parser`)
-    /// — so an approval it raises says who is asking. `None` for a top-level turn.
     dispatch_label: Option<String>,
-    /// Conversation-owned design state; cloned handles share a task, delegated children fork it.
     design: Option<crate::agent::design::DesignContext>,
-    /// Owned checklist authority; never resolved through a process-global task list.
     task: Option<crate::agent::todo::TaskContext>,
-    /// Frozen conversation permission, independent of private/reset task state.
     policy: Option<crate::core::session_control::ExecutionPolicy>,
-    /// Kept by every executable fork until the last physical worker settles.
     policy_lease: Option<Arc<crate::core::session_control::PolicyLease>>,
-    /// Single native document operation, armed only inside its guarded write closure.
     plan_write_proof: Option<Arc<crate::agent::planning_write::PlanWriteProof>>,
-    /// Live-tree ancestors receive effect invalidation, never observation/check authority.
     task_effect_sinks: Vec<crate::agent::todo::TaskContext>,
-    /// Immutable destination roots/run scope pinned from AgentConfig::effective_root by executor.
     placement: Option<crate::core::file_placement::PlacementContext>,
-    /// Immutable workspace placement and controller generation. A child inherits this binding unless
-    /// an explicit owned-worktree fork supplies a new placement/generation.
     binding: Option<WorkspaceBinding>,
-    /// Clone within one logical run; explicitly fork for a delegated child or fresh user work.
     recovery: crate::core::run_recovery::RunRecovery,
-    /// Only the coordinating parent may restore workspace state; delegation revokes this permanently.
     restore_authorized: bool,
-    /// Exact file authority, inherited monotonically across retries and nested contexts.
     native_scope: Option<crate::core::native_scope::NativeWriteScope>,
     workspace_activities: Vec<Arc<crate::core::workspace_txn::WorkspaceActivity>>,
     workspace_changes: Vec<Arc<WorkspaceChanges>>,
-    /// Retain the separately registered Git task owner through every physical child worker.
     owned_git_task: Option<Arc<crate::core::git_ops::OwnedTask>>,
-    /// Lifetime-only controller retention for Git preparation/inspection workers, not native authority.
     owned_task_allocation_owner: Option<Arc<crate::core::git_ops::OwnedTaskAllocationOwner>>,
     #[cfg(test)]
     native_body_probe: Option<crate::agent::builtin::NativeBodyTestProbe>,
-    /// Physical execution keeps admission charged while any blocking tool worker still owns it.
     attempt_slot: Option<Arc<crate::agent::task_tool::SubagentSlot>>,
-    /// Weak launch admission only; the controller owns physical body joins separately.
     tool_workers: Option<crate::agent::tools::workers::ToolWorkerProducer>,
     writer_leases: Vec<crate::core::workspace_txn::WorkspaceWriterLease>,
-    /// Retention of an already-admitted synchronous body, never admission for a second body.
     physical_effect_leases: Vec<crate::core::workspace_txn::PhysicalEffectLease>,
-    /// Absolute parent run deadline inherited across delegation and retries, never refreshed.
     deadline: Option<std::time::Instant>,
-    /// Only installed on the top-level process start/wait worker for this call.
     process_wait: Option<Arc<crate::core::cancel::TurnCancel>>,
-    /// Volatile selected-reference consent; never recovered from serialized attachment metadata.
     references: Option<crate::core::reference_media::ReferenceAccess>,
-    /// Current completed tool image groups for this one resource scope; never a session/global index.
     tool_images: Arc<std::sync::Mutex<Vec<crate::core::tool_media::ToolImage>>>,
+    loaded_skills: Arc<std::sync::Mutex<Vec<crate::skills::Skill>>>,
     visual: Arc<std::sync::Mutex<crate::core::visual_context::VisualContext>>,
     media: Arc<crate::core::media_budget::MediaBudget>,
-    /// Keep the owned fixture directory alive until this context's lock leases have dropped.
     #[cfg(test)]
     test_lock_namespace: Option<crate::core::workspace_txn::TestLockNamespace>,
-    /// Last field: retire the carrier only after this context's resource fields have dropped.
-    /// This ordering still does not prove release of raw handles cloned outside the context.
     attempt_carrier: Option<AttemptCarrier>,
 }
 
@@ -320,6 +231,7 @@ impl Default for Inner {
             process_wait: None,
             references: None,
             tool_images: Arc::new(std::sync::Mutex::new(Vec::new())),
+            loaded_skills: Arc::new(std::sync::Mutex::new(Vec::new())),
             visual: Arc::new(std::sync::Mutex::new(Default::default())),
             media: Arc::new(Default::default()),
             #[cfg(test)]
@@ -328,7 +240,6 @@ impl Default for Inner {
     }
 }
 
-/// A native read's pre-operation owner/requirement/epoch, never constructible from tool output.
 pub(crate) struct TaskObservation {
     task: crate::agent::todo::TaskContext,
     token: crate::agent::todo::EvidenceToken,
@@ -338,21 +249,16 @@ pub(crate) struct TaskObservation {
 
 impl TaskObservation {
     pub(crate) fn record(self, fingerprint: &crate::core::persist::FileFingerprint) {
-        // Evidence admission is best-effort: a stale token/capacity refusal must not turn a
-        // successful file read into a misleading tool failure, nor fabricate completion.
         let _ = self
             .task
             .record_file_observation(self.token, self.target, &self.path, fingerprint);
     }
 }
 
-/// Cloneable handle to one turn's execution context. Threaded through [`crate::agent::AgentConfig`]
-/// and seeded into a thread-local inside the `spawn_blocking` closure so tool bodies read it.
 #[derive(Debug, Clone)]
 pub struct ExecutionContext(Arc<Inner>);
 
 impl ExecutionContext {
-    /// Build a context for a turn serving `conversation`.
     pub fn new(conversation: ConversationId) -> Self {
         Self(Arc::new(Inner {
             resource_scope: Some(conversation.to_string()),
@@ -362,7 +268,6 @@ impl ExecutionContext {
         }))
     }
 
-    /// The conversation this turn serves. Read by `convo::active()` inside tool bodies.
     #[cfg_attr(not(any(feature = "browser", test)), allow(dead_code))]
     pub fn conversation(&self) -> ConversationId {
         self.0
@@ -370,12 +275,6 @@ impl ExecutionContext {
             .clone()
             .unwrap_or_else(|| ConversationId::new("default"))
     }
-
-    // ── per-turn overrides ────────────────────────────────────────────────────────────
-    //
-    // Builders take `self` and return a new `Arc` rather than mutating: the context is shared with
-    // already-spawned tool bodies, so an in-place edit would retroactively change a running turn's
-    // view. Chain them at the turn boundary, before the context is handed to `AgentConfig`.
 
     fn with(&self, f: impl FnOnce(&mut Inner)) -> Self {
         let mut next = Inner {
@@ -411,6 +310,7 @@ impl ExecutionContext {
             process_wait: self.0.process_wait.clone(),
             references: self.0.references.clone(),
             tool_images: self.0.tool_images.clone(),
+            loaded_skills: self.0.loaded_skills.clone(),
             visual: self.0.visual.clone(),
             media: self.0.media.clone(),
             #[cfg(test)]
@@ -463,7 +363,6 @@ impl ExecutionContext {
         self.with(|i| i.attempt_carrier = Some(registry.acquire()))
     }
 
-    /// Retain admission across the blocking worker boundary, not just the observing future.
     pub(crate) fn with_attempt_slot(
         &self,
         slot: Arc<crate::agent::task_tool::SubagentSlot>,
@@ -489,15 +388,13 @@ impl ExecutionContext {
         self.with(|i| i.writer_leases.push(lease))
     }
 
-    /// Give a delegated child an isolated resource namespace without changing lifetime ownership.
     pub fn with_resource_scope(&self, scope: impl Into<String>) -> Self {
         let scope = scope.into();
         self.with(|i| {
             if i.resource_scope.as_deref() != Some(scope.as_str()) {
                 i.tool_images = Arc::new(std::sync::Mutex::new(Vec::new()));
+                i.loaded_skills = Arc::new(std::sync::Mutex::new(Vec::new()));
                 i.visual = Arc::new(std::sync::Mutex::new(Default::default()));
-                // Child scratch work must never acquire the parent's checklist authority.
-                // Keep only an invalidation sink: a failed child can still have changed live files.
                 if let Some(parent) = i.task.take() {
                     if i.policy.is_none() {
                         i.policy = Some(parent.control().policy());
@@ -519,7 +416,6 @@ impl ExecutionContext {
             i.resource_scope = Some(scope);
         })
     }
-    /// Resource namespace visible to stateful tool bodies.
     pub fn resource_scope(&self) -> String {
         self.0
             .resource_scope
@@ -528,7 +424,6 @@ impl ExecutionContext {
             .unwrap_or_else(|| "default".to_string())
     }
 
-    /// Control whether a tool body may append progress to the parent transcript.
     pub fn with_trace_visible(&self, visible: bool) -> Self {
         self.with(|i| i.trace_visible = visible)
     }
@@ -536,26 +431,20 @@ impl ExecutionContext {
         self.0.trace_visible
     }
 
-    /// Pin the persona this turn speaks as (`None` ⇒ fall back to the global `config.persona`).
     pub fn with_persona(&self, persona: Option<String>) -> Self {
         self.with(|i| i.persona = persona)
     }
-    /// The turn's persona override, if any.
     pub fn persona(&self) -> Option<String> {
         self.0.persona.clone()
     }
 
-    /// Pin where an approval prompt for this turn is delivered.
     pub fn with_approval_route(&self, route: Option<ApprovalRoute>) -> Self {
         self.with(|i| i.approval_route = route)
     }
 
-    /// Name the delegated child this context runs (role · brief subject), so an approval it
-    /// raises and the `/workflows` row say who is asking.
     pub fn with_dispatch_label(&self, label: Option<String>) -> Self {
         self.with(|i| i.dispatch_label = label)
     }
-    /// The delegated child's label, if this context runs one.
     pub fn dispatch_label(&self) -> Option<String> {
         self.0.dispatch_label.clone()
     }
@@ -579,7 +468,6 @@ impl ExecutionContext {
         self.policy().is_some_and(|policy| policy.is_planning())
     }
 
-    /// Freeze admission into the context so detached worker clones retain it after observer exit.
     pub(crate) fn admit_policy(&self) -> anyhow::Result<Self> {
         let policy = self
             .policy()
@@ -595,7 +483,6 @@ impl ExecutionContext {
         Ok(self.with(|i| i.policy_lease = Some(lease)))
     }
 
-    /// Host automation is not a model tool; it must consult the same immutable restriction.
     pub(crate) fn permits_automation(&self) -> bool {
         let owned = self
             .policy()
@@ -616,8 +503,6 @@ impl ExecutionContext {
         self.0.task.as_ref()
     }
 
-    /// Capture only an explicitly requested exact native file, before reading its bytes.
-    /// Relative requirements are resolved against the tool's pinned root, never process cwd.
     pub(crate) fn capture_task_observation(
         &self,
         path: &std::path::Path,
@@ -651,8 +536,6 @@ impl ExecutionContext {
         if let Some(captured) = std::iter::once(absolute).chain(relative).find_map(capture) {
             return Some(captured);
         }
-        // Windows canonicalizes reads to verbatim paths. The model/user sees a normal drive
-        // or UNC path. Issue the receipt for its original spelling only if both resolve identically.
         #[cfg(windows)]
         {
             use std::path::{Component, Prefix};
@@ -688,7 +571,6 @@ impl ExecutionContext {
         self.0.design.clone()
     }
 
-    /// Only the controller seats a grant. A changed resource scope cannot read inherited references.
     pub fn with_references(&self, access: crate::core::reference_media::ReferenceAccess) -> Self {
         self.with(|i| i.references = Some(access))
     }
@@ -701,7 +583,6 @@ impl ExecutionContext {
         self.references_checked().ok().flatten()
     }
 
-    /// Unlike optional lookup, preserves revoked/expired selection as an actionable failure.
     pub fn references_checked(
         &self,
     ) -> anyhow::Result<Option<crate::core::reference_media::ReferenceAccess>> {
@@ -796,8 +677,6 @@ impl ExecutionContext {
         Ok(())
     }
 
-    /// Replace the local snapshot from completed groups, retaining compacted originals only when
-    /// the same live scope already owned their reread handles. Saved boundaries grant no access.
     pub(crate) fn refresh_tool_images(&self, messages: &[crate::core::types::Message]) {
         let mut images = Vec::new();
         let mut bytes = 0usize;
@@ -888,8 +767,6 @@ impl ExecutionContext {
             .cloned()
     }
 
-    /// Pin native file destination roots at the execution boundary. Children explicitly fork this
-    /// snapshot with their actual workspace and resource scope; no workspace global is introduced.
     pub fn with_placement(&self, placement: crate::core::file_placement::PlacementContext) -> Self {
         self.with(|i| {
             if !i
@@ -903,7 +780,6 @@ impl ExecutionContext {
         })
     }
 
-    /// Capture workspace identity without retaining a previous turn's authority or admission.
     pub(crate) fn workspace_snapshot(&self) -> Option<WorkspacePlacement> {
         Some(WorkspacePlacement {
             placement: self.placement()?.clone(),
@@ -911,7 +787,6 @@ impl ExecutionContext {
         })
     }
 
-    /// A new turn in the same host session inherits the exact token, not a new same-path identity.
     pub(crate) fn with_workspace(&self, workspace: &WorkspacePlacement) -> Self {
         self.with(|i| {
             i.placement = Some(workspace.placement.clone());
@@ -927,8 +802,6 @@ impl ExecutionContext {
         &self,
         prepared: Option<&WorkspaceBinding>,
     ) -> anyhow::Result<()> {
-        // Legacy unbound standalone calls remain supported. Losing an existing bound provenance
-        // or moving an unbound prepared call into a bound execution context is not compatible.
         anyhow::ensure!(
             self.workspace_binding() == prepared,
             "prepared workspace binding is stale or missing; prepare again in this context"
@@ -940,8 +813,6 @@ impl ExecutionContext {
         self.0.placement.as_ref()
     }
 
-    /// Retain an already-admitted controller owner with inspection/preparation workers. This changes
-    /// no placement, binding, policy, native scope, writer admission, or restore authority.
     pub(crate) fn with_owned_task_allocation_owner(
         &self,
         owner: Arc<crate::core::git_ops::OwnedTaskAllocationOwner>,
@@ -949,8 +820,6 @@ impl ExecutionContext {
         self.with(|i| i.owned_task_allocation_owner = Some(owner))
     }
 
-    /// A fresh Git checkout does not mutate the parent's tree. Only the controller's native-only
-    /// lane may detach these effect collectors; inherited physical/policy guards remain retained.
     pub(crate) fn for_owned_git_task(
         &self,
         task: Arc<crate::core::git_ops::OwnedTask>,
@@ -989,7 +858,6 @@ impl ExecutionContext {
             }))
     }
 
-    /// Check the actual live allocation, never a reconstructed path, branch, or owner string.
     pub(crate) fn require_owned_git_task(
         &self,
         task: &Arc<crate::core::git_ops::OwnedTask>,
@@ -1041,8 +909,6 @@ impl ExecutionContext {
         self.0.native_body_probe.as_ref()
     }
 
-    /// Invalidate completion proof for each admitted opaque effect or actual native mutation.
-    /// This is ordered (every call advances the epoch), unlike the sticky path collector below.
     pub(crate) fn note_task_effects(&self) {
         let root = self
             .placement()
@@ -1087,14 +953,9 @@ impl ExecutionContext {
             self.note_workspace_changes(paths);
             return;
         }
-        // Writes can land outside placement, or in several projects at once (for example a move).
-        // Preserve every actual verification root instead of recording an unresolvable unknown or
-        // letting the last root stand in for all earlier effects. Deleted targets still have a parent.
         let mut roots = std::collections::BTreeSet::new();
         let mut workspace_paths = Vec::new();
         for path in paths {
-            // A script in this run's private scratch is an intermediate, not a separate
-            // project to build. Resolve the parent physically before applying this exception.
             if self.placement().is_some_and(|p| {
                 let scratch = p.scratch_root();
                 scratch.canonicalize().ok().is_some_and(|root| {
@@ -1190,7 +1051,6 @@ impl ExecutionContext {
         self.0.native_scope.as_ref()
     }
 
-    /// Delegation revokes workspace restore authority; builders and retries cannot regrant it.
     pub fn without_workspace_restore(&self) -> Self {
         self.with(|i| {
             i.restore_authorized = false;
@@ -1221,15 +1081,35 @@ impl ExecutionContext {
         self.with_recovery(crate::core::run_recovery::RunRecovery::default())
     }
 
-    /// The turn's approval route, if any.
     pub fn approval_route(&self) -> Option<ApprovalRoute> {
         self.0.approval_route.clone()
+    }
+
+    pub(crate) fn record_loaded_skill(&self, skill: crate::skills::Skill) {
+        let mut loaded = self
+            .0
+            .loaded_skills
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !loaded
+            .iter()
+            .any(|existing| existing.key() == skill.key() && existing.location == skill.location)
+        {
+            loaded.push(skill);
+        }
+    }
+
+    pub(crate) fn take_loaded_skills(&self) -> Vec<crate::skills::Skill> {
+        let mut loaded = self
+            .0
+            .loaded_skills
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *loaded)
     }
 }
 
 impl Default for ExecutionContext {
-    /// The shared `"default"` identity — right for a one-shot CLI run or any turn with no persistent
-    /// conversation thread. Matches the fallback [`crate::core::convo::active`] uses.
     fn default() -> Self {
         Self::new(ConversationId::new("default"))
     }
@@ -1240,19 +1120,10 @@ thread_local! {
         clippy::missing_const_for_thread_local,
         reason = "initializer is already const; Clippy 1.99 reports this macro invocation"
     )]
-    /// Stack of contexts active on THIS thread. A stack (not a single slot) so a nested
-    /// `with_current` — e.g. a tool that re-enters the agent loop — restores the outer context on
-    /// exit, exactly like [`crate::core::cancel`]'s token stack.
     static CURRENT: RefCell<Vec<ExecutionContext>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Run synchronous tool code with `ctx` as the active per-turn context, restored on return (even on
-/// panic, via the `Drop` guard). Must wrap the tool body INSIDE the `spawn_blocking` closure — a
-/// context pushed on the driver thread is invisible on the worker thread the body actually runs on.
 pub fn with_current<T>(ctx: ExecutionContext, f: impl FnOnce() -> T) -> T {
-    // A nested shared-body caller cannot erase the originating restriction by constructing a
-    // default/private context. Preserve its frozen view (including staleness), never reread a
-    // newer owner state that could widen permission.
     let parent = current();
     let inherited = crate::agent::planning::current_policy()
         .filter(|policy| policy.is_planning() || policy.validate_current().is_err());
@@ -1289,25 +1160,16 @@ pub fn with_current<T>(ctx: ExecutionContext, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Bind a captured context on each poll, never across an await on a shared runtime thread.
-/// The future owns the context (and any admission) even if its original observer returns early.
 pub(crate) fn with_current_future<F: std::future::Future>(
     ctx: ExecutionContext,
     future: F,
 ) -> impl std::future::Future<Output = F::Output> {
-    // Box before returning the wrapper, not on its first poll: an async fn would retain the
-    // entire unpolled child inline through nested agent/tool/runtime frames. Construction still
-    // neither polls the child nor binds CURRENT. The small async shell keeps the original
-    // completion behavior: Ready drops the inner future and context even if the shell is retained.
     let mut future = Box::pin(future);
     async move {
         std::future::poll_fn(move |cx| with_current(ctx.clone(), || future.as_mut().poll(cx))).await
     }
 }
 
-/// Controller-only synchronous completion of focus inside the currently executing REPL poll.
-/// The enclosing `with_current` still restores its caller on return. A queued ready submission may
-/// run before the next poll, so updating only the session handle would otherwise leave it on A.
 pub(crate) fn rebind_current_workspace(workspace: &WorkspacePlacement) {
     CURRENT.with(|slot| {
         if let Some(context) = slot.borrow_mut().last_mut() {
@@ -1316,14 +1178,10 @@ pub(crate) fn rebind_current_workspace(workspace: &WorkspacePlacement) {
     });
 }
 
-/// The context of the currently executing synchronous tool body, if any. `None` on a thread with no
-/// pinned turn (e.g. a caller reading before any `with_current` wrap) — callers fall back to their
-/// process-global slot.
 pub fn current() -> Option<ExecutionContext> {
     CURRENT.with(|slot| slot.borrow().last().cloned())
 }
 
-/// Actual synchronous native mutation, called before fallible post-write bookkeeping.
 pub(crate) fn note_native_mutation(path: &std::path::Path) {
     if let Some(ctx) = current() {
         ctx.note_native_mutation(&[path.to_path_buf()]);
@@ -1353,8 +1211,6 @@ mod tests {
         ) -> usize {
             std::mem::size_of::<F>()
         }
-        // Measure the type only. Constructing the deliberately large input on the test stack
-        // would conflate the regression with the stack space needed by the fixture itself.
         let bytes = future_type_bytes(with_current_future::<LargeFuture>);
         assert!(bytes <= 1024, "unpolled context wrapper is {bytes} bytes");
     }
@@ -1529,9 +1385,6 @@ mod tests {
     fn current_future_panicking_poll_matches_original_capture_retirement() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        // Exact pre-eager async wrapper body. A caught poll panic unwinds its inner poll_fn,
-        // even while the caller retains the outer future. Compare that contract, not the
-        // different lifetime of a bare PollFn. This grants no worker join or release proof.
         async fn reference_pre_eager_current_future<F: std::future::Future>(
             ctx: ExecutionContext,
             future: F,
@@ -1760,7 +1613,6 @@ mod tests {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
             let waiting = registry.wait_empty(deadline);
             tokio::pin!(waiting);
-            // Poll first with the carrier retained, then race retirement with the next poll.
             assert!(futures_util::poll!(&mut waiting).is_pending());
             assert_eq!(registry.live(), 1);
             release.send(()).unwrap();
@@ -1817,10 +1669,8 @@ mod tests {
         assert_eq!(task.effect_epoch(), base + 2);
         assert_eq!(child.task().unwrap().effect_epoch(), child_base + 2);
         assert_eq!(sibling.task().unwrap().effect_epoch(), sibling_base);
-        // Attribution-only calls do not invent another mutation or turn a no-op into a write.
         child.note_workspace_changes(&[path]);
         assert_eq!(task.effect_epoch(), base + 2);
-        // An explicitly reattached same owner is deduplicated from the inherited sink list.
         child.with_task(task.clone()).note_task_effects();
         assert_eq!(task.effect_epoch(), base + 3);
     }
@@ -1837,8 +1687,6 @@ mod tests {
             std::fs::write(root.join("Cargo.toml"), "[package]\n").unwrap();
         }
         std::fs::create_dir_all(plain.join(".aizen")).unwrap();
-        // Bound discovery to this unsupported fixture rather than any manifest in the tester's
-        // home directory above the system temporary directory. No runnable command is provided.
         std::fs::write(plain.join(".aizen/verify.json"), "{}").unwrap();
         let expected: std::collections::BTreeSet<_> = [&a, &b, &plain]
             .into_iter()
@@ -1859,8 +1707,6 @@ mod tests {
                 );
             }
             let epoch = task.effect_epoch();
-            // Targets may already have been deleted; parent roots must remain verifiable. Two paths
-            // in one project share a root, but an outside-project effect cannot collapse into it.
             ctx.note_native_mutation(&[
                 a.join("src/a.rs"),
                 a.join("src/deleted.rs"),
@@ -2115,8 +1961,6 @@ mod tests {
 
     #[test]
     fn a_fresh_context_carries_no_overrides() {
-        // Every per-turn field defaults to "no override" so the REPL / one-shot CLI keeps reading
-        // its process-global exactly as before. This is what makes P0 a no-behavior-change change.
         let ctx = ExecutionContext::new(ConversationId::new("repl:main"));
         assert_eq!(ctx.persona(), None);
         assert_eq!(ctx.approval_route(), None);
@@ -2449,14 +2293,11 @@ mod tests {
         assert_eq!(ctx.persona().as_deref(), Some("Aria"));
         assert_eq!(ctx.approval_route().unwrap().route, "work");
         assert_eq!(ctx.approval_route().unwrap().chat, "7");
-        // Chaining must not drop the identity the whole context is keyed on.
         assert_eq!(ctx.conversation().as_str(), "telegram:work:7");
     }
 
     #[test]
     fn a_builder_does_not_mutate_the_context_already_handed_out() {
-        // The context is shared with tool bodies that may already be running. A builder returns a
-        // NEW Arc, so a later override can't retroactively change a turn in flight.
         let original = ExecutionContext::new(ConversationId::new("repl:main"));
         let derived = original.with_persona(Some("Aria".into()));
         assert_eq!(original.persona(), None, "original is untouched");
@@ -2465,8 +2306,6 @@ mod tests {
 
     #[test]
     fn two_lane_contexts_stay_independent_on_one_thread() {
-        // The concurrency case this whole module exists for: two hosted-bot lanes must never read
-        // each other's approval route, or one bot's ✓/✗ prompt lands in the other bot's chat.
         let a = ExecutionContext::new(ConversationId::new("telegram:default:1"))
             .with_approval_route(Some(ApprovalRoute {
                 route: "default".into(),

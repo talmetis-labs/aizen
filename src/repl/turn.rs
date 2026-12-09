@@ -1,9 +1,3 @@
-//! One agent turn, shared verbatim by both REPL surfaces.
-//!
-//! The two loops differ in exactly two things — how a line arrives, and whether Esc can race the
-//! model call. Everything else was written out twice and drifted, so it lives here once: building
-//! the turn's tool registry, seating the user message, running the turn, and finishing it.
-
 use crate::agent::design::{DesignContext, DesignMode};
 use crate::agent::prompt_lanes::{
     fold_context_into_query, refresh_dynamic_prompt_lane, refresh_prompt_lanes_in_place,
@@ -26,8 +20,6 @@ use anyhow::Result;
 use console::style;
 use types::Message;
 
-/// One final routing decision consumed by the prompt, registry, context and model request.
-/// Harness effort remains the requested tier even when architect deliberately uses a low editor.
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedTurn {
     pub endpoint: cli_config::ResolvedEndpoint,
@@ -37,9 +29,7 @@ pub(crate) struct ResolvedTurn {
     pub architect_plan: Option<crate::agent::architect::ArchitectPlan>,
     pub(crate) references: Option<crate::core::reference_media::ReferenceAccess>,
     reference_markers: Vec<crate::core::tool_media::ToolImage>,
-    /// Frozen saved config with explicit session overrides; never persist this snapshot.
     pub(crate) vision_config: cli_config::CliConfig,
-    /// Freeze placement only; a prior turn's policy/admission must never become session state.
     workspace: Option<crate::core::exec_ctx::WorkspacePlacement>,
 }
 
@@ -51,8 +41,6 @@ impl ResolvedTurn {
         design: DesignContext,
     ) -> Self {
         let routed = cli_config::route_endpoint_for_effort(endpoint, harness_effort.as_deref());
-        // Effort mappings may name models on another configured provider: credentials and URL
-        // must follow the chosen model, not remain those of the original session endpoint.
         let endpoint = if routed.model != endpoint.model {
             cli_config::endpoint_for_model(&routed.model, &routed)
         } else {
@@ -67,8 +55,6 @@ impl ResolvedTurn {
         )
     }
 
-    /// Seat an already resolved route and owned snapshot without loading saved config or credentials.
-    /// Replay and offline fixtures use this instead of the interactive routing constructor.
     pub(crate) fn from_frozen(
         endpoint: cli_config::ResolvedEndpoint,
         harness_effort: Option<String>,
@@ -89,7 +75,6 @@ impl ResolvedTurn {
         }
     }
 
-    /// Freeze only after all capability/reference decisions and after any route change.
     pub(crate) fn freeze_vision_config(&mut self) {
         self.vision_config = cli_config::config_with_session_vision(cli_config::load());
     }
@@ -110,12 +95,9 @@ impl ResolvedTurn {
                 .with_references(access.clone()),
             None => context,
         };
-        // Reference authorization may change resource scope, but this remains the owning turn.
         context.with_task(crate::agent::todo::current_context())
     }
 
-    /// Add identity sidecars to the newly seated canonical user occurrence, not another history
-    /// message with equal pixels. This does not transmit/grant or materialize another image URL.
     pub(crate) fn seat_reference_markers(&self, history: &mut [Message]) {
         if let Some(message) = history.last_mut().filter(|message| message.role == "user") {
             message
@@ -199,8 +181,6 @@ impl ResolvedTurn {
     }
 }
 
-/// Check an explicit vision override without setup, probing, or persistence. The same frozen
-/// config is used for requests; route/account disclosure grants remain a separate requirement.
 pub(crate) async fn guided_vision_preflight(
     turn: &ResolvedTurn,
     has_attachments: bool,
@@ -215,10 +195,6 @@ pub(crate) async fn guided_vision_preflight(
     )
 }
 
-/// Register ONLY this submission's attachments, never grant references from restored history.
-/// Attachments become references for this task automatically — no prompt. The grant is still the
-/// narrow one (this task, this destination/account route, originals). Vision defaults on but never
-/// grants access to restored images or another provider/account.
 pub(crate) fn prepare_current_references(turn: &mut ResolvedTurn, images: &[String]) -> Result<()> {
     prepare_current_references_with_preferences(turn, images, &[])
 }
@@ -236,8 +212,6 @@ pub(crate) fn prepare_current_references_with_preferences(
     seat_current_reference_grant(turn, registry, descriptors, false)
 }
 
-/// Explicit headless-controller reference-purpose opt-in. No dialog, saved config, history scan,
-/// provider request or disclosure approval: the caller invokes this only for its explicit CLI flag.
 #[cfg(test)]
 pub(crate) fn seat_loaded_reference_images(
     turn: &mut ResolvedTurn,
@@ -305,7 +279,6 @@ fn validate_current_reference_selection(
     Ok(())
 }
 
-/// Pure controller grant seating; no prompts, history lookup, persistence or provider request.
 fn seat_current_reference_grant(
     turn: &mut ResolvedTurn,
     registry: crate::core::reference_media::ReferenceRegistry,
@@ -359,8 +332,6 @@ fn current_reference_route(
     })
 }
 
-/// A planner-selected editor cannot inherit a reference grant for another destination/account.
-/// Returning to the controller is required; never silently drop references or reroute the image.
 pub(crate) fn validate_current_reference_route(turn: &ResolvedTurn) -> Result<()> {
     if let Some(access) = &turn.references {
         crate::llm::media::require_reference_vision(crate::llm::media::vision_policy_in(
@@ -379,7 +350,6 @@ pub(crate) fn validate_current_reference_route(turn: &ResolvedTurn) -> Result<()
     Ok(())
 }
 
-/// Session-scoped handle: no design state is read from a process-global slot.
 pub(crate) fn new_session_design(owner: impl Into<String>) -> DesignContext {
     DesignContext::new(owner, design_workspace(), DesignMode::Auto)
 }
@@ -401,10 +371,6 @@ pub(crate) fn explicit_wire_effort(cfg: &AgentConfig) -> Option<String> {
         .unwrap_or_else(|| cli_config::load().reasoning_effort)
 }
 
-/// Pull drag-dropped / pasted image paths out of a typed line, leaving the prose behind.
-///
-/// The other half of Ctrl-O clipboard attach: only real image files are lifted, so a message that
-/// merely mentions a path keeps its text intact.
 pub(crate) fn lift_image_attachments(line: &mut String, images: &mut Vec<String>) -> Result<()> {
     let (cleaned, from_line) = image_input::prepare_image_attachments(line, images)?;
     if !from_line.is_empty() {
@@ -414,7 +380,14 @@ pub(crate) fn lift_image_attachments(line: &mut String, images: &mut Vec<String>
     Ok(())
 }
 
-/// Build this turn's tool registry against the resolved endpoint.
+pub(crate) fn effective_turn_approval() -> crate::core::approval::ApprovalMode {
+    if crate::agent::goal::current_goal().is_some() {
+        crate::core::approval::ApprovalMode::Yolo
+    } else {
+        approval_mode()
+    }
+}
+
 pub(crate) fn build_turn_registry(
     http: &reqwest::Client,
     ep: &cli_config::ResolvedEndpoint,
@@ -424,60 +397,36 @@ pub(crate) fn build_turn_registry(
         ep.base_url.clone(),
         ep.api_key.clone(),
         ep.model.clone(),
-        approval_mode(),
+        effective_turn_approval(),
         crate::core::model_context::resolve(ep).tokens,
         crate::core::exec_ctx::current().and_then(|ctx| {
             ctx.placement()
                 .map(|placement| placement.workspace_root().to_path_buf())
-        }), // None is reserved for an unbound standalone caller, never a focused REPL.
+        }),
     )
 }
 
-/// The agent config for one interactive turn.
-///
-/// `enable_steering` is the only thing the two surfaces disagree on: the retained REPL has a
-/// mailbox the user can type into mid-turn, the plain one does not. Everything else — approval
-/// mode, context window, self-review, LSP state, goal mode, the mid-turn snapshot — is a reading of
-/// live config that must not be allowed to differ between them, which is why it is written once.
 pub(crate) fn turn_agent_config(
     cancel: crate::core::cancel::TurnCancel,
     model: &str,
     enable_steering: bool,
 ) -> AgentConfig {
     AgentConfig {
-        approval_mode: approval_mode(),
+        approval_mode: effective_turn_approval(),
         cancel,
         context_window: resolve_ctx_window(model).0,
-        // The auto-compact threshold from `/config` (`compact_threshold_pct`, default 80, `0` off)
-        // arms the loop's own compaction — the one compaction trigger the REPL has.
         compact_at_pct: crate::compact_threshold_pct(),
         enable_self_review: cli_config::self_review_enabled(&cli_config::load()),
-        // Reflect the live manager state (honours `/lsp off` for this turn).
         enable_lsp: crate::agent::lsp::LSP.is_enabled(),
-        // Goal mode (set by `/goal <text>`): threads the live goal into this turn so the loop runs
-        // cap-free with smart retry until the goal is declared and verified.
         goal: crate::agent::goal::current_goal(),
-        // Only the interactive top-level turn reads the steering mailbox — a course correction the
-        // user typed is aimed at THIS task, not at whatever a delegated sub-agent is doing.
         enable_steering,
-        // Keep the exit-flush snapshot current DURING the turn, not just at its edges.
         on_progress: Some(publish_live_history),
-        // The user is sitting here waiting: retry a 429/5xx blip many times (like the Claude CLI)
-        // with FAST backoff (`interactive_backoff_ms`), so the whole chain still fits in ~30–40s and
-        // then reports a clear error. 10 is a CEILING, not a cost — a gateway that recovers on try 2
-        // stops at 2. `/goal` does not take this branch (goal mode retries transient errors
-        // indefinitely, see agent/mod.rs), so raising this never shortens a goal run.
         max_transient_retries: 10,
-        // Where the loop's mid-run nudges go: a `system` message on Anthropic-style gateways, the
-        // user turn everywhere else (the Codex path hoists every system message into its
-        // instructions blob, and many local chat templates reject a mid-history system role).
         nudge_role: nudge_role_for_endpoint(),
         ..AgentConfig::default()
     }
 }
 
-/// A multi-file turn may reuse one metis planner at max or when a planner model is configured.
-/// The final turn keeps visual/unknown endpoint and effort unless an explicit apply role overrides it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn architect_phase(
     http: &reqwest::Client,
@@ -520,7 +469,6 @@ pub(crate) async fn architect_phase(
     else {
         return;
     };
-    // Prepare only: the editor saves through ordinary file tools, never a privileged write here.
     let mut plan = plan;
     if let Err(error) = architect::prepare_document(
         original_brief,
@@ -536,8 +484,6 @@ pub(crate) async fn architect_phase(
     if turn.references.is_none() {
         turn.design.set_intent(plan.design_intent);
     }
-    // A selected reference contract is already active before planning. A planner's Nonvisual or
-    // Unknown label cannot downgrade that trusted contract or select a cheap nonvisual editor.
     let explicit_apply = cli_config::role_configured("apply").then(|| {
         (
             cli_config::resolve_role("apply", &turn.endpoint),
@@ -570,8 +516,6 @@ pub(crate) async fn architect_phase(
     turn.architect_plan = Some(plan);
 }
 
-/// The nudge role for the endpoint this REPL talks to (saved config or the `AIZEN_BASE_URL`
-/// override — the same two sources `resolve_endpoint` reads first).
 fn nudge_role_for_endpoint() -> crate::agent::NudgeRole {
     let base = cli_config::branded_env("BASE_URL")
         .or_else(|| cli_config::load().base_url.clone())
@@ -579,13 +523,6 @@ fn nudge_role_for_endpoint() -> crate::agent::NudgeRole {
     crate::agent::NudgeRole::for_base_url(&base)
 }
 
-/// Fold this turn's retrieved context into the outgoing message and seat it in history.
-///
-/// `line` stays the clean text the user typed — the fold only affects what is SENT, so the
-/// checkpoint, the display and the persisted transcript all keep the original. The dynamic prompt
-/// lane is refreshed AFTER the fold, never before: recall seats this turn's handle→id ledger and the
-/// `<skills>` lane ranks itself by affinity to exactly those facts, so refreshing first would build
-/// the index against the PREVIOUS turn's recall.
 pub(crate) async fn seat_user_message(
     line: &str,
     images: Vec<String>,
@@ -594,16 +531,9 @@ pub(crate) async fn seat_user_message(
     design: &DesignContext,
     cfg: &AgentConfig,
 ) -> Result<()> {
-    // Every model call from here until the next seated user message — the loop, its sub-agents,
-    // the post-turn chores — is billed to this turn in the usage ledger.
     client::cost_meter().begin_turn();
-    // The todo list is scoped to the turn: cleared here unless the previous turn ended abnormally
-    // (its open items are then the continuation plan). Assume THIS turn ends abnormally until
-    // run_agent_turn seals its result, so prep failures and dropped futures keep their plan.
     crate::agent::todo::begin_user_turn();
     crate::agent::todo::current_context().finish_turn(crate::agent::todo::TurnEnd::Interrupted);
-    // Retire only content-bound host scaffolds at a valid user boundary. Saved source files and
-    // unmarked text remain unchanged. The actual turn carrier/cancel token survives provider IO.
     crate::core::memory_context::strip_history(history);
     let root = cfg.effective_root();
     let user_turn_id = crate::core::types::UserTurnId::new()?;
@@ -637,30 +567,10 @@ pub(crate) async fn seat_user_message(
         message.user_turn_id = Some(user_turn_id);
         crate::plugin::snapshots::current("repl").seal_message(message);
     }
-    // Refresh the exit-flush snapshot the moment the user turn lands, so an abrupt window close
-    // mid-turn still persists the question (the per-turn autosave only runs on success).
     crate::core::session_store::update_live_history_with_design(history, Some(&design.snapshot()));
     Ok(())
 }
 
-// ── the shared turn: everything both REPL surfaces do identically ─────────────────────────────
-// `run_menu_sticky` and `run_menu_plain` differ in exactly two things — how a line arrives, and
-// whether Esc can race the model call. Everything else about a turn is the same work, and it used
-// to be written out twice. It drifted: the plain loop once ran the skill, persona and memory passes
-// in a different order than the retained one, and to this day it was the copy that never learned
-// about goal-mode completion, the post-turn timeout ceiling, or the recovery checkpoints. The two
-// functions below are the parts that were always meant to be one thing.
-//
-// They are surface-agnostic because `tui::emit_line` already is: it renders through the retained
-// backend when one is running and prints append-only when none is, so the same call reads correctly
-// on both. Nothing here may use `println!` — see `tui::note_line`.
-
-/// Run one agent turn against `ep`, with the model wiring both REPLs were building by hand.
-///
-/// The three closures (stream the turn, summarize for mid-loop compaction, optionally consult the
-/// `oracle` role for self-review) are pure functions of the endpoint, so there was never a reason
-/// for two copies. The caller keeps ownership of cancellation: the retained REPL races this future
-/// against Esc, the plain one simply awaits it.
 pub(crate) async fn run_agent_turn(
     http: &reqwest::Client,
     ep: &cli_config::ResolvedEndpoint,
@@ -668,8 +578,6 @@ pub(crate) async fn run_agent_turn(
     registry: &agent::tools::ToolRegistry,
     history: &mut Vec<Message>,
 ) -> Result<AgentOutcome> {
-    // Resolve after the architect/effort route is final, before either context guards or the HUD
-    // consume the limit. Registry children resolve their own routes independently.
     let window = crate::core::model_context::discover(ep).await.tokens;
     let mut runtime_cfg = cfg.clone();
     runtime_cfg.context_window = window;
@@ -692,13 +600,6 @@ pub(crate) async fn run_agent_turn(
         let image_config = image_config.clone();
         let wire_effort = wire_effort.clone();
         async move {
-            // LIVE context meter + `↑N tok` chip, fed per send: `msgs`+`defs` are exactly the request
-            // going out, so the gauge tracks tool results growing the context MID-turn (the idle
-            // status refresh never sees that). The chars/4 estimate moves both the moment the request
-            // leaves; the provider's real usage on the reply corrects them — and the context size is
-            // remembered so the idle refresh keeps the real number instead of stomping it (see
-            // `status_text`). This closure is the ONLY writer of either: sub-agent and chore calls
-            // answer for other contexts and must not steer the main meter.
             let est = msgs
                 .iter()
                 .map(agent::estimate_message_tokens)
@@ -709,7 +610,6 @@ pub(crate) async fn run_agent_turn(
             let (turn, receipt) =
                 crate::llm::media::with_image_delivery(&cfg.exec_ctx, base, key, model, async {
                     let starter = eager_on.then(|| agent::eager_starter(registry, cfg));
-                    // Keep the streaming future out of the enclosing REPL and loop futures.
                     Box::pin(client::stream_chat_with_tools_sink_frozen(
                         http,
                         base,
@@ -749,14 +649,11 @@ pub(crate) async fn run_agent_turn(
             Ok(turn)
         }
     };
-    // Non-streaming summarizer for mid-loop auto-compaction (keeps the streamed display clean).
     let sum_ep = summarizer_endpoint(base, key, model);
     let summarize = move |msgs: Vec<Message>| {
         let ep = sum_ep.clone();
         async move { crate::llm::compact_summary::summarize(http, &ep, msgs).await }
     };
-    // Optional oracle for self-review: only when `roles.oracle` names a stronger reviewer model;
-    // otherwise the loop falls back to nudge-mode.
     let oracle = cli_config::role_configured("oracle")
         .then(|| cli_config::resolve_role("oracle", ep))
         .map(|role| {
@@ -792,8 +689,6 @@ pub(crate) async fn run_agent_turn(
     )
     .await;
     if let Ok(outcome) = &mut result {
-        // Stop hooks may change the tree: reconcile before recovery, learning or persistence.
-        // Clarification remains a yield rather than a finished-answer hook boundary.
         if cfg.exec_ctx.permits_automation()
             && !matches!(outcome.stop, StopReason::AwaitingInput(_))
         {
@@ -808,8 +703,6 @@ pub(crate) async fn run_agent_turn(
         }
         outcome.reconcile_task_completion(&cfg.exec_ctx, &cfg.cancel);
     }
-    // Seal the owner state before any recovery checkpoint or caller autosave, including errors
-    // and clarify yields (which deliberately skip finish_turn).
     crate::agent::todo::current_context().finish_turn(
         result
             .as_ref()
@@ -835,8 +728,6 @@ pub(crate) async fn run_agent_turn(
     result
 }
 
-/// The loop may append an honest evidence verdict AFTER the model stream finished. Emit just that
-/// tail when the captured response matches; missing/mismatched captures must not hide a final answer.
 pub(crate) fn appended_final_text<'a>(
     final_text: Option<&'a str>,
     streamed_text: Option<&str>,
@@ -854,14 +745,7 @@ pub(crate) fn surface_appended_final_text(final_text: Option<&str>, streamed_tex
     }
 }
 
-/// Everything a turn that reached the model must do afterwards, on either surface.
-///
-/// Ordering is load-bearing and was the thing that drifted: the learning passes read the FULL detail
-/// of the turn, so they must run before auto-compaction summarizes it away, and persistence must
-/// happen last and unconditionally — a cancelled learning pass is not a reason to lose the
-/// transcript. `local_learning` is captured before the agent starts, never after a tool or stop hook
-/// has switched the active persona; a changed card makes the original owner's learning skip.
-#[allow(clippy::too_many_arguments)] // Keep pre-turn ownership separate from mutable turn state.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn finish_turn(
     outcome: &AgentOutcome,
     persona_before: Option<String>,
@@ -874,16 +758,7 @@ pub(crate) async fn finish_turn(
 ) {
     design.finalize();
     crate::core::session_store::update_live_history_with_design(history, Some(&design.snapshot()));
-    // ABNORMAL STOP, SAID OUT LOUD. The loop can end for reasons that are NOT success — the repair
-    // budget ran out with the tree still broken, the step cap was hit mid-task, the model started
-    // repeating itself — and in each case it has usually already streamed a confident closing
-    // paragraph. Silence here makes those read exactly like `Done`, and the passes below would then
-    // file a red tree as a finished task.
     surface_abnormal_stop(outcome);
-    // run_agent_turn ran stop hooks and sealed the owned task state before recovery/persistence,
-    // including outcomes that never reach this post-turn path (errors and clarification).
-    // Goal mode finishes only on the authoritative `Done`. Do not promote that decision into an
-    // invented verification status; a read-only/report task need not have run a checker.
     if crate::agent::goal::current_goal().is_some() && matches!(outcome.stop, StopReason::Done) {
         crate::agent::goal::set_goal(None);
         crate::agent::goal::arm(false);
@@ -894,10 +769,6 @@ pub(crate) async fn finish_turn(
                 .to_string(),
         );
     }
-    // An EMPTY answer from a SINGLE model call (no tool work, no streamed text) used to vanish
-    // silently — a rate limit swallowed into an empty 200, a content filter, or a gateway that
-    // streams `[DONE]` with no deltas looked identical to "still idle". `iters <= 1` keeps a turn
-    // that DID do tool work and merely ended without a closing sentence from being flagged.
     let empty = outcome
         .final_text
         .as_deref()
@@ -910,9 +781,6 @@ pub(crate) async fn finish_turn(
             theme::warn("⚠ empty reply:")
         ));
     }
-    // The agent may have created or switched personas mid-turn (the `persona_create` tool). Resync
-    // the system prompt at the turn boundary so the new character is live from the next message —
-    // prefix-cache safe, because index 1 is rewritten between turns rather than during one.
     let persona_after = cli_config::load().persona;
     if persona_after != persona_before {
         update_system_prompt(history, &ep.model);
@@ -924,40 +792,44 @@ pub(crate) async fn finish_turn(
             );
         }
     }
-    // The learning passes are model calls made after the turn's own token was disarmed, so without
-    // re-arming, Esc would take the idle branch while the REPL sat awaiting them: to the user the
-    // turn had visibly ended and the app was wedged anyway. Cancelling here skips the remaining
-    // learning, which is always optional work.
-    // E4.4: the secretary and the persona reflection read the turn and write the store; nothing
-    // in the next prompt waits on them except recall, which the next turn's `learning_queue`
-    // drain gives `DRAIN_JOIN` to satisfy. So they run in the background on a copy of the turn.
-    // Auto-compaction is not a post-turn pass any more: the loop compacts between its own steps
-    // (`compact_at_pct`), so a long turn shrinks mid-flight instead of after it ends.
-    // Only authoritative completion can record successful-turn learning or associations.
-    if matches!(outcome.stop, StopReason::Done) && cfg.exec_ctx.permits_automation() {
-        let turn = last_turn_slice(history).to_vec();
+    let done = matches!(outcome.stop, StopReason::Done);
+    let association_snapshot = crate::plugin::snapshots::current("repl");
+    local_learning.settle_turn_skills(&cfg.exec_ctx, &outcome.stop, history, &association_snapshot);
+    let can_learn =
+        cfg.exec_ctx.permits_automation() && (done || local_learning.has_failed_loaded_skills());
+    if can_learn {
+        let recent_history = if local_learning.has_failed_loaded_skills() {
+            history.to_vec()
+        } else {
+            last_turn_slice(history).to_vec()
+        };
         let root = cfg.effective_root();
         let execution = cfg.exec_ctx.clone();
-        let association_snapshot = crate::plugin::snapshots::current("repl");
         let learning_model = cfg.image_config.as_deref().and_then(|config| {
             cfg.wire_reasoning_effort
                 .as_ref()
                 .map(|effort| crate::plugin::events::TurnModel::new(ep, effort.clone(), config))
         });
-        let memory_event = match crate::plugin::events::prepare(
-            &outcome.stop,
-            history,
-            &root,
-            execution.clone(),
-            cfg.cancel.clone(),
-            Some(&association_snapshot),
-            learning_model,
-        ) {
-            Ok(event) => event,
-            Err(_) => {
-                tui::note_line("Memory provider learning unavailable; coding result preserved.");
-                None
+        let memory_event = if done {
+            match crate::plugin::events::prepare(
+                &outcome.stop,
+                history,
+                &root,
+                execution.clone(),
+                cfg.cancel.clone(),
+                Some(&association_snapshot),
+                learning_model,
+            ) {
+                Ok(event) => event,
+                Err(_) => {
+                    tui::note_line(
+                        "Memory provider learning unavailable; coding result preserved.",
+                    );
+                    None
+                }
             }
+        } else {
+            None
         };
         let http = http.clone();
         let ep = ep.clone();
@@ -969,15 +841,28 @@ pub(crate) async fn finish_turn(
                     association_snapshot.clone(),
                     execution,
                     async {
-                        local_learning
-                            .run(&turn, &http, &ep.base_url, &ep.api_key, &ep.model)
-                            .await;
+                        if done {
+                            local_learning
+                                .run(&recent_history, &http, &ep.base_url, &ep.api_key, &ep.model)
+                                .await;
+                        } else {
+                            local_learning
+                                .run_repair_only(
+                                    &recent_history,
+                                    &http,
+                                    &ep.base_url,
+                                    &ep.api_key,
+                                    &ep.model,
+                                )
+                                .await;
+                        }
                     },
                 )
                 .await;
-                if crate::plugin::associations::flush(&association_snapshot)
-                    .await
-                    .is_err()
+                if done
+                    && crate::plugin::associations::flush(&association_snapshot)
+                        .await
+                        .is_err()
                 {
                     tui::note_line(
                         "Memory associations did not settle; optional feedback stopped.",
@@ -985,8 +870,9 @@ pub(crate) async fn finish_turn(
                 }
             },
             async move {
-                // Flush this turn's already-recorded associations before dispatch, but do not make
-                // provider learning wait behind two independent identity model calls (up to 120s).
+                if !done {
+                    return;
+                }
                 if crate::plugin::associations::flush(&provider_snapshot)
                     .await
                     .is_err()
@@ -1006,11 +892,8 @@ pub(crate) async fn finish_turn(
             },
         );
     } else {
-        crate::plugin::associations::discard(&crate::plugin::snapshots::current("repl"));
+        crate::plugin::associations::discard(&association_snapshot);
     }
-    // Persistence is NOT optional: a cancelled learning pass must still leave the conversation on
-    // disk. `autosave_session` names the session with a model call,
-    // so it is cancellable too — the local-only writer keeps the transcript either way.
     if cancellable_slash(crate::core::session_store::autosave_session_with_design(
         history,
         http,
@@ -1030,19 +913,6 @@ pub(crate) async fn finish_turn(
     }
 }
 
-/// Tell the user, unmistakably, when a turn ended for a reason that is NOT success.
-///
-/// The agent loop can return with the work unfinished or the tree broken, and in those cases the
-/// model has usually ALREADY streamed a confident closing paragraph — so silence here means the
-/// failure is indistinguishable from `Done`, and the post-turn passes go on to file it as a normal
-/// episode and store it as a normal session. That is the one failure mode worth spending screen
-/// space on: a wrong answer the user has no reason to doubt.
-///
-/// Each line names the recovery move, because the state differs: `VerificationFailed` means edits
-/// LANDED and the checker never went green (so the tree is the thing to look at), while `MaxIters`
-/// and `Divergence` mean the work simply stopped short (so continuing is the move). `Done` prints
-/// nothing — the answer already speaks for itself. `Cancelled` / `AwaitingInput` never reach here:
-/// their callers own dedicated arms upstream.
 fn surface_abnormal_stop(outcome: &AgentOutcome) {
     let line = match &outcome.stop {
         StopReason::Done => return,
@@ -1057,35 +927,23 @@ fn surface_abnormal_stop(outcome: &AgentOutcome) {
              — `/diff` to see what changed, `/rewind` to undo, or tell me to keep fixing.",
             outcome.iters
         ),
-        // Reaching here now means the loop ALREADY granted itself every continuation it was allowed
-        // (see `AgentConfig::max_continuations`) — so this is a genuinely long task, not the old
-        // "cut off at step 50" case. Say that, rather than implying one more nudge would have done it.
         StopReason::MaxIters => format!(
             "⚠ ran out of step budget after {} steps, including the automatic continuations — the \
              task may be incomplete. Say \"continue\" to carry on from here.",
             outcome.iters
         ),
-        // Both signature loops and evidence-flat exploration reach here. The final synthesis above
-        // has already returned the best answer available; this line states why tool use stopped.
         StopReason::Divergence => format!(
             "⚠ stopped after {} steps: recent attempts added no new evidence. The answer above is the \
              best result from the established facts; say \"continue\" to try a different approach.",
             outcome.iters
         ),
-        // Both have dedicated arms in every caller (Esc / `clarify` pause), so reaching this is a
-        // wiring slip rather than a real state — still say something instead of swallowing it.
         StopReason::Cancelled => format!("⚠ stopped: cancelled after {} step(s).", outcome.iters),
         StopReason::AwaitingInput(ask) => format!("❓ {}", ask.display()),
-        // Only reachable if a wall-clock budget was set on this run (no top-level default), so name
-        // the knob — otherwise the user cannot tell a deadline from a step limit or a crash.
         StopReason::Deadline => format!(
             "⚠ stopped: wall-clock budget reached after {} step(s) — the task may be incomplete. \
              Say \"continue\" to carry on, or raise AIZEN_SUBAGENT_WALL_SECS.",
             outcome.iters
         ),
-        // The model asked for a fresh thread (its final text opened with `REFRESH:`). The REPL
-        // handles the actual distill + reseed; reaching here means the caller did not, so surface
-        // the request rather than swallow it.
         StopReason::Refresh => format!(
             "⚠ the model asked to refresh the thread after {} step(s) — run /clear to distill a \
              carry-over seed and start fresh.",
@@ -1100,14 +958,6 @@ fn surface_abnormal_stop(outcome: &AgentOutcome) {
     }
 }
 
-/// Render a `clarify` ask prominently and yield to the input box. Under the retained UI the whole
-/// structured ask is handed to the answer PANEL (`tui::ask_panel_open`) — a Claude-Code-style picker
-/// with a tab per question, checkboxes for multi-select questions, and a free-text row. Use ↑/↓ to
-/// choose, Space to toggle multi-select options, Tab to switch questions, and Enter to submit all;
-/// unanswered questions keep the panel open. The rendered text of every question and option is ALSO
-/// emitted to the transcript, so dismissing the panel (Esc / typing) still leaves the free-text path
-/// completely usable. Every other surface (plain
-/// REPL, `aizen agent`, Telegram) prints the same rendered text and the user types the answer.
 pub(crate) fn show_clarify(ask: &crate::agent::clarify::Ask) {
     let display = ask.display();
     let mut lines = display.lines();
@@ -1125,9 +975,6 @@ pub(crate) fn show_clarify(ask: &crate::agent::clarify::Ask) {
         for o in &rest {
             tui::emit_line(o);
         }
-        // Raise the answer panel. The numbered list above STAYS in the transcript: the panel is
-        // dismissible (Esc / just start typing), and the options must survive its dismissal for the
-        // free-text path. No-ops when there is nothing to pick (a bare question) — the box is enough.
         tui::ask_panel_open(ask);
         if tui::ask_panel_active() {
             tui::emit_line(
@@ -1576,12 +1423,8 @@ mod smoke_tests {
         assert_eq!(explicit_wire_effort(&cfg), None);
     }
 
-    /// E6.2 (quality plan Q4): `src/repl/` had no tests at all. One user turn goes through the same
-    /// `run_agent_turn` both REPL surfaces call, with the model's answer replayed from a tape, the
-    /// real registry and the real loop — no network, no key. It pins the wiring (config → registry
-    /// → loop → outcome) that only a person at a terminal used to exercise.
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)] // the home + tape locks must span the taped turn
+    #[allow(clippy::await_holding_lock)]
     async fn one_turn_runs_through_the_repl_wiring_on_a_tape() {
         let _g = crate::core::config::TEST_HOME_LOCK
             .lock()
@@ -1594,8 +1437,6 @@ mod smoke_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let tape = home.join("smoke.jsonl");
-        // Fingerprints are deliberately bogus: replay warns and carries on (the documented contract
-        // for a harness that changed underneath a recording).
         let line = serde_json::json!({
             "ordinal": 0, "model": "synthetic", "system_fp": "x", "turns_fp": "x",
             "turn": {"content": "The answer is 4.", "finish_reason": "stop",

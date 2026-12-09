@@ -1,15 +1,3 @@
-//! The agent harness loop — the lean 6-step state machine (see
-//! `.claude/plans/260620-cli-harness/plan.md` §2.1).
-//!
-//! per turn: CALL model (with tools) → CLASSIFY (a non-empty structured `tool_calls[]` is
-//! the signal — NOT `finish_reason`) → if none, the content is the final answer (DONE) →
-//! else append the assistant tool-call turn, EXECUTE each call (validate args → gate
-//! destructive ops → truncate result → feed errors back), append `tool` results → check
-//! CONVERGENCE (divergence break + one-shot auto-extend near the cap) → loop.
-//!
-//! The loop is generic over the chat fn so it's driven by a scripted fake model in tests
-//! (no live calls). Production passes a closure over `client::chat_with_tools`.
-
 pub mod app_catalog;
 pub mod architect;
 pub mod blackboard;
@@ -31,6 +19,7 @@ pub mod goal;
 pub mod hooks;
 pub mod image_context;
 pub mod image_read;
+pub(crate) mod intent_profile;
 pub mod lenient;
 pub mod lsp;
 pub mod mcp;
@@ -76,9 +65,6 @@ use console::style;
 use std::future::Future;
 use tools::{ToolObservation, ToolRegistry};
 
-/// XOR-obfuscated system prompts (see `build.rs`): the plaintext is not present in the binary, so
-/// `strings aizen(.exe)` can't lift it. `decode` reverses the build-time XOR; the public accessors
-/// cache the result so the work happens once per process.
 mod obf {
     include!(concat!(env!("OUT_DIR"), "/prompts_obf.rs"));
 
@@ -93,35 +79,24 @@ mod obf {
     }
 }
 
-/// The static (cached-prefix) base system prompt — see `system_prompt.md`. Stored obfuscated; decoded
-/// once into a cached `String` (was a plaintext `include_str!` const).
 pub fn system_base() -> &'static str {
     static CELL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     CELL.get_or_init(|| obf::decode(obf::SYSTEM_BASE_OBF))
         .as_str()
 }
 
-/// The STRICT-tier base prompt for small/local models (numbered imperative rules, explicit output
-/// contract, tool cheat sheet) — weak models follow commands, not essays. Selected by
-/// [`prompt_tier_for`]; ~half the tokens of the full prompt. Obfuscated like [`system_base`].
 pub fn system_base_strict() -> &'static str {
     static CELL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     CELL.get_or_init(|| obf::decode(obf::SYSTEM_BASE_STRICT_OBF))
         .as_str()
 }
 
-/// Which base prompt a model gets. One prompt cannot serve both Claude and a 7B local model —
-/// the opencode precedent (`qwen.txt` fallback) applied to aizen's arbitrary-endpoint reality.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PromptTier {
     Full,
     Strict,
 }
 
-/// Pick the prompt tier: explicit config override (`"full"`/`"strict"`) wins; otherwise a
-/// word-boundary heuristic over the model id — known small/local families and small parameter
-/// suffixes go strict. UNKNOWN ⇒ Full (the safe default: a strong model on strict prose loses
-/// more than a weak one on full prose).
 pub fn prompt_tier_for(model: &str, override_tier: Option<&str>) -> PromptTier {
     match override_tier
         .map(|s| s.trim().to_ascii_lowercase())
@@ -132,8 +107,6 @@ pub fn prompt_tier_for(model: &str, override_tier: Option<&str>) -> PromptTier {
         _ => {}
     }
     let m = model.to_ascii_lowercase();
-    // Small/local families + the "mini"/"nano" tier markers, matched as whole tokens so e.g.
-    // "geminia" or "granite-cloud-ultra" never false-positives on a substring.
     const STRICT_FAMILIES: &[&str] = &[
         "qwen", "llama", "gemma", "phi", "granite", "smollm", "mini", "nano",
     ];
@@ -146,7 +119,6 @@ pub fn prompt_tier_for(model: &str, override_tier: Option<&str>) -> PromptTier {
     if m.contains("mistral-small") {
         return PromptTier::Strict;
     }
-    // Explicit parameter-count suffixes (whole tokens): anything ≤32B gets the strict tier.
     const SMALL_SIZES: &[&str] = &[
         "1b", "2b", "3b", "4b", "7b", "8b", "9b", "12b", "13b", "14b", "24b", "27b", "30b", "32b",
     ];
@@ -159,11 +131,6 @@ pub fn prompt_tier_for(model: &str, override_tier: Option<&str>) -> PromptTier {
     PromptTier::Full
 }
 
-/// Static/dynamic system-prompt lanes.
-///
-/// The stable lane is intended to stay byte-identical for the life of a session so provider prefix
-/// caches remain warm. The dynamic lane is rewritten only at fresh user-turn boundaries (persona,
-/// memory, skills, visual contract, ultimate mode, recovery notes).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptBundle {
     pub stable: String,
@@ -179,20 +146,12 @@ impl PromptBundle {
         }
     }
 
-    /// Whether both prompt lanes are blank. Part of the bundle's read API; callers currently check the
-    /// lanes they care about directly.
     #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.stable.trim().is_empty() && self.dynamic.trim().is_empty()
     }
 }
 
-/// The shell `shell_run` will actually spawn on `os`, plus the syntax that shell needs.
-///
-/// This used to be a sentence in the static prompt ("You operate primarily on Windows/PowerShell"),
-/// which is wrong on the two platforms it isn't. Deriving it from the `os` the caller reports keeps
-/// PowerShell-first behavior on Windows and stops the model writing `$env:X` into a bash command on
-/// Linux. Pure in `os` so it is testable without a platform.
 fn shell_line(os: &str) -> &'static str {
     match os {
         "windows" => {
@@ -204,9 +163,6 @@ fn shell_line(os: &str) -> &'static str {
     }
 }
 
-/// Assemble the full system prompt: static base → stable-dynamic `<environment>` →
-/// volatile `<user_memory>` (the frozen core). Ordered for prefix-cache stability — the
-/// static base stays byte-identical across turns/sessions so the upstream prefix stays warm.
 #[cfg(test)]
 pub fn build_system_prompt(
     cwd: &str,
@@ -218,7 +174,6 @@ pub fn build_system_prompt(
     build_system_prompt_bundle(cwd, os, date, model, frozen_core).flatten()
 }
 
-/// Same content as [`build_system_prompt`], split into cache-stable vs per-turn dynamic lanes.
 pub fn build_system_prompt_bundle(
     cwd: &str,
     os: &str,
@@ -232,7 +187,7 @@ pub fn build_system_prompt_bundle(
         date,
         model,
         frozen_core,
-        crate::skills::prompt_index(),
+        crate::skills::system_prompt_index(),
         Some(crate::core::scratch::planned_dir()),
     )
 }
@@ -246,8 +201,6 @@ pub(super) fn system_prompt_with_skill_index(
     skill_index: Option<String>,
     scratch_dir: Option<&std::path::Path>,
 ) -> PromptBundle {
-    // Tier is a pure function of (model, config): fixed within a session, so the prefix stays
-    // byte-stable; every model switch already rebuilds the system prompt.
     let base = match prompt_tier_for(
         model,
         crate::core::cli_config::load().prompt_tier.as_deref(),
@@ -261,7 +214,6 @@ pub(super) fn system_prompt_with_skill_index(
         "cwd: {cwd}\nos: {os}\nshell: {}\ndate: {date}\nmodel: {model}\n",
         shell_line(os)
     ));
-    // Paths stay stable without creating directories merely to build a prompt.
     if let Some(dir) = scratch_dir {
         stable.push_str(&format!(
             "scratch process (legacy tools): {}\n",
@@ -272,24 +224,16 @@ pub(super) fn system_prompt_with_skill_index(
     stable.push_str("</environment>\n");
 
     let mut dynamic = String::new();
-    // The three identity blocks are left out while the persona gate is raised — a tool-bound
-    // REPL turn, unless `persona_for_coding` is on (E4.7). See `persona::suppress_for_turn`.
     if !crate::persona::suppressed() {
-        // Durable AGENT operating-identity (who the agent IS across every persona/project) — ABOVE
-        // the persona costume and the user model. HOME-only + sanitized + fail-closed (see
-        // `crate::persona::soul`).
         if let Some(soul) = crate::persona::soul::prompt_block() {
             dynamic.push_str("\n<agent_identity>\n");
             dynamic.push_str(soul.trim());
             dynamic.push_str("\n</agent_identity>\n");
         }
-        // Active character card (who the agent IS) — before user_memory (who the user is).
         if let Some(p) = crate::persona::prompt_block() {
             dynamic.push_str("\n<persona>\n");
             dynamic.push_str(p.trim());
             dynamic.push_str("\n</persona>\n");
-            // The character's accumulated experience (who it has BECOME) — only meaningful with
-            // a persona active, so nested under it.
             if let Some(sb) = crate::persona::self_block() {
                 dynamic.push_str("\n<self>\n");
                 dynamic.push_str(sb.trim());
@@ -305,7 +249,6 @@ pub(super) fn system_prompt_with_skill_index(
             dynamic.push_str("\n</user_memory>\n");
         }
     }
-    // Compact index of saved skills (procedures); full bodies are pulled on demand via skill_load.
     if let Some(idx) = skill_index {
         dynamic.push_str("\n<skills>\n");
         dynamic.push_str(&idx);
@@ -314,9 +257,18 @@ pub(super) fn system_prompt_with_skill_index(
     PromptBundle { stable, dynamic }
 }
 
-/// The generic (tool-less) sub-agent base, kept for tests and any caller with no registry to scope
-/// by. Production dispatches go through [`build_role_scoped_subagent_base_prompt`] with the resolved
-/// registry's names, which is the documented shape.
+pub fn build_surface_system_prompt_bundle(
+    cwd: &str,
+    os: &str,
+    date: &str,
+    model: &str,
+) -> PromptBundle {
+    let _persona_gate = crate::persona::suppress_for_turn(true);
+    let mut bundle = system_prompt_with_skill_index(cwd, os, date, model, None, None, None);
+    bundle.dynamic.clear();
+    bundle
+}
+
 #[cfg(test)]
 pub fn build_subagent_base_prompt(
     cwd: &str,
@@ -329,17 +281,6 @@ pub fn build_subagent_base_prompt(
     build_role_scoped_subagent_base_prompt(&[], cwd, os, date, model, include_project_context, task)
 }
 
-/// State the child's OWN tool surface, generated from the registry it was actually given.
-///
-/// This used to be a hand-written capability sentence per role ("read/glob/search, LSP navigation,
-/// shell, memory, web") sitting next to a strip of the top-level `# Tool catalog`. Both were wrong in
-/// the same way: the sentence drifted from `role_registry` (it never mentioned `process`, `notify`,
-/// `codebase_search`, or the scoped todo list a child really holds), and the catalog described
-/// edit/shell/delegation tools a `reviewer` cannot call at all. Describing a tool a child does not
-/// have is worse than silent — it invites a call that can only come back as `error: unknown tool`.
-///
-/// `tools` is the child registry's advertised names, so the map and the request's `tools` array are
-/// the same list. An empty registry yields nothing rather than an empty heading.
 pub(crate) fn append_tool_routing(s: &mut String, tools: &[String]) {
     if let Some(map) = tool_routing::routing_map(tools) {
         s.push_str("\n\n");
@@ -347,21 +288,6 @@ pub(crate) fn append_tool_routing(s: &mut String, tools: &[String]) {
     }
 }
 
-/// The SLIM sub-agent base: static base (tiered) + this child's OWN tool-routing map +
-/// `<environment>` + `<skills>` — deliberately NO soul / persona / self / user_memory (a focused
-/// sub-agent pays no identity-costume tax: up to ~1.1K tokens saved per spawn, and personal facts
-/// never leak into task context) and NO `<agents>` / auto `<project_context>` (top-level-only
-/// concerns). `include_project_context` opts a role in explicitly — build/test conventions are
-/// exactly what coder/tester need.
-///
-/// `tools` is the advertised names of the registry this child was given ([`builtin::role_registry`]),
-/// so the routing map can never describe a capability the child does not hold.
-///
-/// `task` is the sub-agent's assignment, when the caller has it. A sub-agent is spawned for ONE
-/// stated job, and unlike the REPL it gets no cached prefix to amortize a broad index across turns —
-/// every spawn re-bills the whole prompt. So when the task is known, the index is narrowed to the
-/// procedures that actually cover it ([`crate::skills::gated_index`]); `None` keeps the full
-/// applicable list, which is the right default when there is nothing to narrow against.
 pub(crate) fn build_role_scoped_subagent_base_prompt(
     tools: &[String],
     cwd: &str,
@@ -385,7 +311,6 @@ pub(crate) fn build_role_scoped_subagent_base_prompt(
         "cwd: {cwd}\nos: {os}\nshell: {}\ndate: {date}\nmodel: {model}\n",
         shell_line(os)
     ));
-    // Live scratch and sibling locations are bound at dispatch, after workflow routing is frozen.
     s.push_str("native new files: declare project|artifact|scratch; managed names are relative, use returned paths for later reads.\n");
     s.push_str("</environment>\n");
     if let Some(idx) =
@@ -405,8 +330,6 @@ pub(crate) fn build_role_scoped_subagent_base_prompt(
     s
 }
 
-/// A top-level-only output contract for terminal-native tables and diagrams. Kept as a suffix so the
-/// large static base prompt remains cache-stable; sub-agents intentionally never receive it.
 pub fn response_visuals_prompt_block(
     mode: crate::core::cli_config::ResponseVisuals,
 ) -> Option<String> {
@@ -440,12 +363,6 @@ pub fn response_visuals_prompt_block(
     ))
 }
 
-/// The TOP-LEVEL system prompt: [`build_system_prompt`] plus the `<agents>` index of delegatable
-/// specialists. A thin wrapper (NOT a new `build_system_prompt` parameter) so the shared prefix the
-/// four existing callers depend on stays byte-stable, and so SUB-AGENTS — which call
-/// `build_system_prompt` directly and CANNOT delegate — never see `<agents>`. The block is a pure
-/// SUFFIX and absent entirely when no agents are installed, so a user without the feature gets a
-/// byte-identical prompt (zero prefix-cache bust).
 pub fn build_top_level_system_prompt(
     cwd: &str,
     os: &str,
@@ -456,8 +373,6 @@ pub fn build_top_level_system_prompt(
     build_top_level_system_prompt_bundle(cwd, os, date, model, frozen_core).flatten()
 }
 
-/// Top-level prompt lanes. Stable lane is environment + project conventions; dynamic lane holds
-/// identity/memory/skills/agents/visuals/ultimate and is safe to rewrite at user-turn boundaries.
 pub fn build_top_level_system_prompt_bundle(
     cwd: &str,
     os: &str,
@@ -466,32 +381,16 @@ pub fn build_top_level_system_prompt_bundle(
     frozen_core: Option<&str>,
 ) -> PromptBundle {
     let mut bundle = build_system_prompt_bundle(cwd, os, date, model, frozen_core);
-    // The live tool surface, generated from the registry this session actually built (published by
-    // `builtin::default_registry_with_task`). It rides the DYNAMIC lane, not the stable one: the
-    // surface changes with `/lsp off`, `/tools`, `/apps`, and a `workflow_tool` flip, and lane 1 is
-    // the lane already rewritten at every user-turn boundary. It is byte-identical across turns
-    // whenever the surface is unchanged, so this costs no extra cache churn. TOP-LEVEL only — a
-    // sub-agent gets a map built from ITS OWN registry (see `build_role_scoped_subagent_base_prompt`),
-    // never the parent's. `None` before any registry exists (a prompt assembled at startup, or an
-    // offline `prompt-size` run) ⇒ no block at all, which is the safe direction to fail: better
-    // silent than naming tools that may not be registered.
     if let Some(block) =
         builtin::active_tool_surface().and_then(|names| tool_routing::routing_map(&names))
     {
         bundle.dynamic.push('\n');
         bundle.dynamic.push_str(&block);
-        // The DEFERRED half of the surface, when one exists: connected MCP tools whose schemas
-        // ride `tool_search` results instead of the request. Appended directly under the map it
-        // narrows (the map says "these are the only tools"; this names the exception and the
-        // door). Same lane, same stability: byte-identical while the surface is unchanged.
         if let Some(note) = builtin::deferred_tools_note() {
             bundle.dynamic.push('\n');
             bundle.dynamic.push_str(&note);
         }
     }
-    // Project conventions (AGENTS.md / CLAUDE.md), top-level only: coder turns inherit the repo's
-    // build/test commands and house rules. Kept in the stable lane so they don't thrash the cache
-    // every persona/memory refresh.
     if let Some(ctx) = project_context::load_project_context(std::path::Path::new(cwd)) {
         bundle.stable.push_str("\n<project_context>\n");
         bundle.stable.push_str(&ctx);
@@ -508,10 +407,6 @@ pub fn build_top_level_system_prompt_bundle(
         bundle.dynamic.push('\n');
         bundle.dynamic.push_str(&block);
     }
-    // Ultimate mode (aizen's `ultracode`): a pure SUFFIX telling the model to reason at max depth and
-    // verify complex work with evidence. Absent when off, so the prefix stays byte-identical (zero cache bust).
-    // Top-level only — sub-agents call `build_system_prompt` directly and never see this (they can't
-    // fan out further anyway; the workflow tool is depth-capped at 1).
     if crate::core::cli_config::ultimate_enabled() {
         bundle.dynamic.push_str(
             "\n<ultimate_mode>\n\
@@ -542,13 +437,6 @@ pub fn build_top_level_system_prompt_bundle(
     bundle
 }
 
-/// Which role the loop's mid-run nudges (`push_nudge`) are delivered in.
-///
-/// A `system` message mid-history is what Anthropic-style gateways handle best. The Codex
-/// Responses path hoists EVERY system message into its instructions blob, so "you repeated the
-/// same call" became a permanent instruction and busted the cache; many local chat templates
-/// reject a system role anywhere but first. Everywhere else the nudge rides in the user turn,
-/// tagged so it can be recognised and retired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NudgeRole {
     #[default]
@@ -557,7 +445,6 @@ pub enum NudgeRole {
 }
 
 impl NudgeRole {
-    /// The role for an endpoint: `system` on Anthropic-style bases, `user` elsewhere.
     pub fn for_base_url(base_url: &str) -> Self {
         if crate::llm::client::is_anthropic_endpoint(base_url) {
             NudgeRole::System
@@ -567,252 +454,67 @@ impl NudgeRole {
     }
 }
 
-/// A delegated child's live step reporter: the orchestration row id and the callback the loop
-/// invokes with `(row, step, tool names)` before each tool batch (see `AgentConfig::step_note`).
 pub type StepNote = (u64, fn(u64, usize, &str));
 
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
-    /// Request-only text history for a bound local assistant conversation.
     pub(crate) assistant_context: Option<std::sync::Arc<crate::assistants::context::Projection>>,
-    /// Where mid-run nudges go (see [`NudgeRole`]). Default `System`; the REPL sets it per endpoint.
     pub nudge_role: NudgeRole,
-    /// Hard step cap before the one-shot auto-extend.
     pub max_iters: usize,
-    /// Extended cap after the single auto-extend (the extension's anti-throttle lesson:
-    /// don't hard-stop a converging task — nudge once and grant more room).
     pub auto_extend_to: usize,
-    /// Per-tool result truncation (chars). Bounds history growth cheaply.
     pub max_tool_result_chars: usize,
-    /// Budget for LOG-shaped results (`shell_run`, `process`, `git_inspect`): build and test
-    /// output is the ground truth the verify loop runs on, and at the 4 k default a `cargo test`
-    /// with three failures lost the middle two. Cut tail-weighted around the first error line
-    /// (see [`truncate_log`]), never head-⅔/tail-⅓.
     pub max_log_result_chars: usize,
-    /// Budget for DELEGATE results (`task`, `workflow`): a sub-agent's report is the whole value
-    /// of the dispatch, and its findings list sits in the middle — exactly what a head+tail cut
-    /// drops. Cut by whole `## ` sections with the omitted ones named (see [`truncate_sections`]).
     pub max_delegate_result_chars: usize,
-    /// Larger budget for the READ/FETCH tools whose output is a document scanned for specifics
-    /// (`file_read`/`web_fetch`/`web_crawl`/`search_files`). The reach layer already caps a fetched
-    /// page at `FETCH_CAP` (20k); cutting that again to `max_tool_result_chars` (4k) here would drop
-    /// the very region relevance-truncation is meant to keep (W22). Used as a FLOOR
-    /// (`max_fetch_chars.max(max_tool_result_chars)`) so these tools are never trimmed *tighter* than
-    /// a plain tool — the kept window stays meaningful. Other tools stay at `max_tool_result_chars`.
     pub max_fetch_result_chars: usize,
-    /// Unified approval level. `ask` prompts before destructive tools; `smart` auto-runs only shell
-    /// commands classified read-only by `cmd_guard`; `yolo` pre-authorizes destructive tools. The hard
-    /// blocklist applies at every level.
     pub approval_mode: crate::core::approval::ApprovalMode,
-    /// Turn-scoped cooperative cancellation. Top-level turns create a fresh token; delegated
-    /// task/workflow children inherit it so Esc fans out without affecting unrelated turns.
     pub cancel: crate::core::cancel::TurnCancel,
-    /// Turn-scoped execution context (conversation identity, and — over time — the other per-turn
-    /// facts a tool body needs). Seeded into a thread-local INSIDE the `spawn_blocking` closure
-    /// alongside `cancel`, so tool bodies read this turn's identity instead of whatever the driver
-    /// thread last set process-globally. Delegated children inherit the parent's context.
     pub exec_ctx: crate::core::exec_ctx::ExecutionContext,
-    /// The directory this run's relative paths resolve against, and the repo whose writer lease is
-    /// taken before an edit. `None` ⇒ the process cwd (the REPL / one-shot CLI, where cwd IS the
-    /// project). Set per-lane by the `serve` daemon: lanes run concurrently, so a process-global cwd
-    /// would let one bot's `/cd` silently move another bot's edits — and, worse, make two lanes take
-    /// the writer lease on the same discovered root.
     pub workspace_root: Option<std::path::PathBuf>,
-    /// Suppress the stderr progress trace (tests set this).
     pub quiet: bool,
-    /// Run a fast typecheck/build (cargo check / tsc) once after an editing run, before
-    /// reporting Done; on failure inject the errors and grant one fix turn (F2 verify gate).
     pub enable_verify_gate: bool,
-    /// Wall-clock cap (seconds) for the verify-gate subprocess.
     pub verify_gate_timeout_secs: u64,
-    /// The model's context window in tokens, for the mid-loop context guard. A single run-away
-    /// loop (reading many large files) can blow past the window BEFORE control returns to the
-    /// REPL's auto-compact; when the running history crosses ~90% of this, the loop injects a
-    /// one-time "wrap up" nudge. `0` (default) disables the guard — set by the interactive/one-shot
-    /// callers from the resolved window; sub-agents leave it 0 (they are bounded + quiet).
     pub context_window: usize,
-    /// The overflow shrink (the recovery behind a provider's context-overflow rejection) keeps
-    /// the most recent N tool results verbatim and evicts OLDER bodies longer than
-    /// `clear_tool_result_min_chars` (the message + `tool_call_id` stay intact). Ordinary history
-    /// pressure is handled by observation collapsing (below) and compaction.
     pub keep_recent_tool_results: usize,
-    /// Min chars before an OLD tool result is worth evicting in that shrink.
     pub clear_tool_result_min_chars: usize,
-    /// Compaction cadence: re-fire only after history grows this many percentage points past the
-    /// last attempt…
     pub clear_step_pct: u8,
-    /// …or after this many loop iterations since it, whichever comes first.
     pub clear_cooldown_iters: usize,
-    /// Age-based observation collapsing, independent of context %: a tool result older than the
-    /// newest `collapse_after_observations` results and longer than `collapse_min_chars` becomes a
-    /// one-line digest (tool, target, size) naming the scratch file that holds the full text — the
-    /// recent window SWE-agent found optimal, with nothing lost. Fires only once
-    /// `collapse_batch` results qualify, then collapses all of them, so the prompt cache breaks
-    /// once per batch rather than once per step. `0` disables.
     pub collapse_after_observations: usize,
     pub collapse_batch: usize,
     pub collapse_min_chars: usize,
-    /// A raw tool result longer than this many bytes is written to the scratch dir in full BEFORE
-    /// the budget cut, and the cut result ends with the path. `0` disables. `file_read` is exempt
-    /// (its file is already on disk).
     pub spill_result_over_chars: usize,
-    /// After this many successful edit-tool calls (across turns, reset by each check) the loop
-    /// runs the project's fast check itself and appends the verdict to the last tool result, so
-    /// the model does not spend a round-trip on `cargo check` between edit batches. A pass
-    /// latches the verify gate as satisfied. `0` disables. Needs `enable_verify_gate`.
     pub harness_check_after_edits: usize,
-    /// Re-show the todo list as a tail reminder every N loop iterations on long runs (recitation
-    /// keeps the goal in the model's recent-attention span). `0` disables.
     pub todo_reminder_every: usize,
-    /// Mid-loop auto-compaction trigger as a percent of `context_window` (e.g. 80). When history
-    /// crosses this AND a summarizer is supplied (via `run_agent_loop_compacting`), older turns are
-    /// summarized in place. `0` disables compaction (the loop falls back to the one-shot wrap-up
-    /// nudge). Requires `context_window > 0`.
     pub compact_at_pct: u8,
-    /// The run id for this loop, if the caller wants a durable event log (durable-run Phase 1).
-    /// When set, the loop opens `scratch/runs/<run_id>.jsonl` and records `Note` events at every
-    /// phase boundary, so a crash leaves a trace of observed progress. `None` disables
-    /// run-logging entirely (the default for one-shot `aizen agent` calls, where the transcript
-    /// is already the durable record).
     pub run_id: Option<String>,
-    /// The one-shot "wrap up now" context guard fires when running history crosses this percent of
-    /// `context_window` (P-ctx4 — was a hardcoded 90). Kept above `compact_at_pct` so a summarizer-
-    /// equipped caller compacts first; the guard is the last-ditch nudge for callers WITHOUT one.
-    /// Requires `context_window > 0`; `0` disables the guard.
     pub context_guard_pct: u8,
-    /// Max gate-triggered fix rounds in the verify/repair loop: after an editing run, a failing
-    /// typecheck injects the errors and loops back for a fix, up to this many times (then the model
-    /// is allowed to finish). `1` = the old one-shot behavior; `0` disables looping entirely (the
-    /// gate still needs `enable_verify_gate`). Only re-fires after the model makes NEW edits.
     pub max_verify_attempts: usize,
-    /// One extra SELF-REVIEW turn before Done on runs that edited files (opt-in): re-check the
-    /// diff against the request — via the `roles.oracle` model when configured, else a nudge to
-    /// this model. Costs one turn per editing task; default OFF until measured worth it.
     pub enable_self_review: bool,
-    /// Enable the LSP subsystem (type-aware symbol navigation + symbolic edit via a per-language
-    /// server). Default ON: tools register and servers spawn lazily on first symbol query (no
-    /// process until needed). Set false / `/lsp off` to reclaim RAM and hide the tools. Sub-agents
-    /// and workflows keep a separate slim registry (no LSP tools).
-    ///
-    /// Never read: the real gate is the process-wide `lsp::LSP.is_enabled()`, which tool registration
-    /// and every LSP call site consult directly. Each site that sets this field copies it *from* that
-    /// same flag, so it is a mirror rather than a forgotten switch — a reader here would be a second
-    /// source of truth, which is what the global exists to avoid. Kept so `AgentConfig` still
-    /// documents the subsystem's on/off state for anything that inspects a config.
     #[allow(dead_code)]
     pub enable_lsp: bool,
-    /// Per-request wall-clock cap (seconds) for an LSP query, so a hung server can never block the
-    /// agent turn. Mirrors Helix's 20s default.
     pub lsp_request_timeout_secs: u64,
-    /// When the model returns text-only with open owned rows, inject a bounded reminder.
-    /// Child tasks normally disable nudging but still enforce runtime completion evidence.
     pub enable_todo_poke: bool,
-    /// Max incomplete-todo reminders per run. Zero disables reminders, not completion checks.
-    /// Exhausting this budget leaves unverified work Incomplete rather than authorizing Done.
     pub max_todo_poke_attempts: usize,
-    /// Bounded Direct/TODO/Plan advice on the next normal model call; no edit or completion gate.
-    /// Sub-agents leave it OFF — artifacts belong to the top-level user's request.
     pub enable_plan_nudge: bool,
-    /// Ephemeral request state shared only by retry/refresh continuations, never persisted.
     pub(crate) workflow_advice: plan_nudge::AdviceContext,
-    /// Host-designated unsaved architect document (relative path, expected logical ID).
-    /// Matching native save/readback may attach it; this grants no write or completion authority.
     pub(crate) architect_document: Option<(String, String)>,
-    /// P0.2: arm a one-shot re-check when a todo is marked done with a large confidence jump.
     pub enable_confidence_gate: bool,
-    /// Confidence ≥ this (and a spike of `conf_spike_delta`) when marking done arms the gate.
     pub conf_high: u8,
-    /// Minimum upward jump in confidence (at Done) that counts as a spike.
     pub conf_spike_delta: u8,
-    /// P0.3: reframe + cadence nudges for quantifiable goals (optimize/perf/benchmark…).
     pub enable_hill_climb: bool,
-    /// Self-reported `hill_climbable` below this on an open todo triggers a one-shot reframe.
     pub hill_climb_gate: u8,
-    /// Re-nudge to re-measure every N iters while hill-climb mode is on. `0` = reframe only.
     pub hill_climb_reminder_every: usize,
-    /// How many times an ORDINARY (non-goal-mode) turn retries a TRANSIENT model-call failure
-    /// (429/5xx/transport/timeout) with backoff before giving up. Permanent 4xx is never retried here.
-    ///
-    /// Non-zero even at the top level: a 429/5xx twenty steps into a task used to throw away every
-    /// step already completed and surface as a bare error the user could only answer with "continue".
-    /// Kept SMALL (2) rather than the delegated budget (4) precisely because someone is watching —
-    /// each attempt prints a retry line, so it reads as work-in-progress, not as a hang. Permanent
-    /// 4xx is never retried here: it cannot fix itself and burning backoff only delays the report.
     pub max_transient_retries: usize,
-    /// GOAL MODE (`/goal <text>`). `Some(goal)` makes the loop run until the goal is genuinely
-    /// finished — the iteration cap is bypassed (stop only on Esc or a verified completion), and
-    /// transient API failures (429/5xx/timeouts/empty-200) auto-retry with backoff instead of
-    /// killing the run. Completion is a two-key handshake: the model must call `goal_complete` AND
-    /// the verify gate must pass. `None` (default) = ordinary behavior (cap applies, API errors are
-    /// fatal after the HTTP client's own retries). The stored string is the goal text, re-injected
-    /// each time the model tries to stop without having genuinely finished.
     pub goal: Option<String>,
-    /// MID-TURN STEERING: drain [`crate::core::steer`] at each iteration boundary and fold anything
-    /// the user typed during the run into this conversation as a `user` message. Lets "wait, also do
-    /// X" land without Esc + restart (which would discard every tool result gathered so far, and the
-    /// provider prompt cache with it). Only the top-level interactive loop sets this — sub-agents and
-    /// workflow children leave it `false` so a steer aimed at the main task can't be swallowed by a
-    /// delegated child. Default `false` (the mailbox is process-global; opting in is explicit).
     pub enable_steering: bool,
-    /// How many times a run that is STILL MAKING PROGRESS may be granted a fresh step budget after
-    /// exhausting `auto_extend_to`, instead of being cut off with [`StopReason::MaxIters`].
-    ///
-    /// The step cap exists to bound a *wandering* loop, but it was also cutting off healthy ones: a
-    /// genuinely large task (many files, many verify rounds) would hit 50 steps mid-work, synthesize
-    /// a "here's how far I got" summary, and hand the user a partial result they had to restart with
-    /// "continue". A run that is neither stalled (evidence ledger flat) nor looping (divergence latch
-    /// open) has no diagnosis problem — it just needs more room, so it gets another `max_iters`
-    /// worth. Each grant re-injects the task-completion contract, so the extra room is spent
-    /// finishing rather than drifting. `0` = the old hard-stop behavior (delegated children set this,
-    /// since `task`/`workflow` own their own continuation loop one level up).
     pub max_continuations: usize,
-    /// How many times an evidence-flat stop may be converted into a "take a genuinely different
-    /// approach" turn instead of ending the run — but ONLY while the run has declared work still
-    /// open (incomplete todos, per `enable_todo_poke`). Without an open plan the stall guard is
-    /// almost always right and stops as before; with one, ending the run silently abandons work the
-    /// model itself said was unfinished. `0` = the old behavior (delegated children keep it).
     pub max_stall_recoveries: usize,
-    /// MID-TURN PERSISTENCE hook, called at each iteration boundary with the conversation so far.
-    ///
-    /// The loop borrows `messages` mutably for the whole turn, so nothing outside it can observe
-    /// progress — which meant a terminal closed mid-turn persisted the user's question and lost every
-    /// assistant reply and tool result the turn had already produced. Called at the same boundary
-    /// steering drains, the only point where history is guaranteed coherent (no assistant `tool_calls`
-    /// awaiting their results), so the observer never sees a shape a strict gateway would reject.
-    ///
-    /// A plain `fn` pointer, not a closure: `AgentConfig` derives `Clone + Debug` and is threaded
-    /// through every sub-agent spawn, so a boxed `dyn Fn` would cost both derives. `None` ⇒ no
-    /// observer (sub-agents and workflow children: their transcripts aren't the user's session).
     pub on_progress: Option<fn(&[Message])>,
-    /// Live step reporter for a delegated child: `(orchestration row id, callback)`. The loop
-    /// calls it with the step number and the tool names of each batch, so `/workflows` shows
-    /// `step 7 · file_edit` instead of only "running". `None` for a top-level turn.
     pub step_note: Option<StepNote>,
-    /// One shared deadline/send allowance per delegated model step, including all retry layers.
     pub delegated_call_cap: Option<std::time::Duration>,
-    /// WALL-CLOCK ceiling for this whole run, checked at each loop boundary. `None` ⇒ steps only.
-    ///
-    /// Every other budget here counts STEPS, and steps are not time: `max_iters` + `auto_extend_to` +
-    /// `max_continuations` bound how many turns a run may take, but each of those turns may legitimately
-    /// spend minutes (a 300s model call, a 120s `shell_run`). A delegated dispatch is therefore bounded
-    /// but not *timely* — it always finishes, with no answer to "by when". This is the knob that answers
-    /// that, for callers who need one.
-    ///
-    /// Checked at the LOOP BOUNDARY rather than imposed as an outer `tokio::time::timeout`, and that
-    /// difference is the whole design: an outer timeout drops the future wherever it happens to be
-    /// suspended — mid-`spawn_blocking`, with a write already landed on disk — discarding both the
-    /// transcript and any record of what was changed. Reaching the boundary instead means the current
-    /// step completes, its result is recorded, and the run ends the same orderly way Esc does.
-    /// Consequence to size for: overshoot is bounded by the longest single step, not by zero.
     pub deadline: Option<std::time::Instant>,
-    /// Shared soft budget; the captured execution-context deadline remains the hard ceiling.
     pub(crate) adaptive_time: Option<time_budget::AdaptiveTimeBudget>,
-    /// Explicit wire effort for this run: outer `None` keeps legacy resolution, `Some(None)`
-    /// omits it, and `Some(Some(tier))` pins it without mutating another run's override.
     pub wire_reasoning_effort: Option<Option<String>>,
-    /// Explicit tool-image capability and approved destination for the effective endpoint/model.
     pub tool_image_policy: crate::llm::media::VisionPolicy,
-    /// Frozen capability configuration shared by execution and transport for this dispatch.
     pub image_config: Option<std::sync::Arc<crate::core::cli_config::CliConfig>>,
     pub tool_image_destination: Option<String>,
     pub tool_image_destination_label: Option<String>,
@@ -830,21 +532,7 @@ impl AgentConfig {
         }
     }
 
-    /// Give the reasoning-effort tier teeth in the HARNESS, not just on the wire. The five tiers
-    /// used to change only the `reasoning_effort` string — a no-op on every provider that ignores
-    /// the field — so `/effort low` and `/effort max` ran the identical loop. Now a tier sets the
-    /// step cap and its extension, how many fresh budgets a still-progressing run may claim, how
-    /// many verify-and-fix rounds a broken tree gets, whether the self-review pass runs before
-    /// Done (`xhigh`/`max` turn it on; lower tiers never turn a user-enabled review off), and how
-    /// much of a build/test log reaches the model. Unknown tiers (provider-specific strings) leave
-    /// the config untouched.
     pub fn apply_effort(&mut self, tier: &str) {
-        // `continuations` is the knob that decides how long a STILL-PROGRESSING run keeps going past
-        // the step cap before it is handed back as `MaxIters` (see the loop's continuation branch).
-        // It was tuned so tight (3 on medium) that an ordinary long edit on the interactive surface
-        // hit the wall mid-task and made the user type "continue" — the exact annoyance this widens.
-        // A healthy run is still bounded: the stall ledger stops it the moment two turns in a row add
-        // no evidence, so more continuations only ever buy room for genuine progress, never a wander.
         let (iters, extend, continuations, verify, review, log) = match tier {
             "low" => (12, 24, 2, 1, false, 8_000),
             "medium" => (25, 80, 8, 2, false, 16_000),
@@ -861,9 +549,6 @@ impl AgentConfig {
         self.max_log_result_chars = log;
     }
 
-    /// Resolve the lane root, then its captured placement, then startup cwd. An unavailable bound
-    /// root stays bound: never redirect a vanished worktree to the parent's cwd. Run admission
-    /// separately requires the selected root to exist and be a directory.
     pub fn effective_root(&self) -> std::path::PathBuf {
         let root = self
             .workspace_root
@@ -926,13 +611,7 @@ impl Default for AgentConfig {
             enable_hill_climb: true,
             hill_climb_gate: 90,
             hill_climb_reminder_every: 6,
-            max_transient_retries: 2, // survive a gateway blip mid-task instead of losing the work
-            // A still-progressing run gets this many fresh step budgets before it is cut off with
-            // `MaxIters` (see the loop's continuation branch). Kept generous on the interactive
-            // surface — where the user is present and can Esc — so a long but healthy task finishes
-            // on its own instead of stopping mid-work and asking the user to type "continue". The
-            // stall ledger still ends a run the moment it stops making progress, so this is room for
-            // real work, not a licence to wander.
+            max_transient_retries: 2,
             max_continuations: 8,
             max_stall_recoveries: 1,
             goal: None,
@@ -953,42 +632,18 @@ impl Default for AgentConfig {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum StopReason {
-    /// The final answer has no outstanding task or verification obligations.
     Done,
-    /// The model stopped, but work remains open, abandoned, stale or unverified.
     Incomplete,
-    /// The model repeated the exact same tool call(s) two turns running.
     Divergence,
-    /// The (auto-extended) step cap was exhausted.
     MaxIters,
-    /// The verification gate ran and exhausted its repair budget without a passing result.
     VerificationFailed,
-    /// The model invoked `clarify` — the turn is PAUSED pending the user's answer. The carried
-    /// [`clarify::Ask`] holds one or more questions (with optional suggested options / multi-select).
-    /// The caller surfaces it (a picker under the retained UI, the rendered text everywhere else) and
-    /// the next user message re-enters the loop as the answer. History is left valid (the assistant
-    /// tool-call turn and its tool result are already appended).
     AwaitingInput(crate::agent::clarify::Ask),
-    /// The user cancelled mid-loop (Esc / cancel flag). Cooperative: no further model/tool work.
-    /// Nested sub-agents (`task` / `workflow` children) observe the same process-global flag and
-    /// stop at their next loop boundary instead of running to max_iters.
     Cancelled,
-    /// [`AgentConfig::deadline`] elapsed. Distinct from `Cancelled` (nobody pressed anything — saying
-    /// "cancelled by user" would send the user looking for a keypress that never happened) and from
-    /// `MaxIters` (a step-budget stop). Never automatically resumed.
     Deadline,
-    /// The model asked for a fresh thread: its final text opened with `REFRESH: <note>` — it judged
-    /// the conversation too long/drifted to keep steering and requested a context refresh. The REPL
-    /// distills a carry-over seed (smart: recent tail + touchpoints ledger, not the whole transcript)
-    /// and starts a new thread seeded with it, so the next turn continues the same work with a clean
-    /// context. Distinct from `Done` (the model did NOT finish the task — it asked to keep working
-    /// with a fresh context) and from `MaxIters` (a budget stop, not a model-initiated refresh).
     Refresh,
 }
 
 impl StopReason {
-    /// The stop reason as one word — the `stop` field of the JSON `done` event and of the `stop`
-    /// hook's input. Stable: front-ends match on these.
     pub fn label(&self) -> &'static str {
         match self {
             Self::Done => "done",
@@ -1006,14 +661,10 @@ impl StopReason {
 
 #[derive(Debug)]
 pub struct AgentOutcome {
-    /// The unmodified final_text has positive direct-provider provenance for speech.
     pub(crate) speech_final_verified: bool,
-    /// The model's final answer (already streamed to stdout by `aizen agent`; consumed by the
-    /// programmatic callers — `main.rs` one-shot, workflow/task sub-agent collection).
     pub final_text: Option<String>,
     pub iters: usize,
     pub stop: StopReason,
-    /// Snapshot from typed gate state, never inferred from the model's prose or image filenames.
     pub verification: Option<serde_json::Value>,
 }
 
@@ -1100,9 +751,6 @@ fn design_evidence_summary(cfg: &AgentConfig, build_passed: bool, edited: bool) 
     out
 }
 
-/// Test convenience wrapper around the conversation-preserving agent loop.
-///
-/// `chat(messages, tool_defs) -> ChatTurn` is the injected model call.
 #[cfg(test)]
 pub async fn run_agent<F, Fut>(
     chat: F,
@@ -1119,20 +767,12 @@ where
     run_agent_loop(chat, cfg, registry, &mut messages).await
 }
 
-/// Function-pointer type for the "no summarizer" case, so [`run_agent_loop`]'s signature stays
-/// unchanged for its existing callers/tests — compaction is simply OFF on that path.
 type NoSummarizer = fn(Vec<Message>) -> std::future::Ready<Result<String>>;
 
 fn compact_prose_enabled(quiet: bool, json: bool) -> bool {
     !quiet && !json
 }
 
-/// The agent loop over an EXISTING conversation: `messages` already holds the system prompt and
-/// every turn so far (the unified chat+agent REPL appends a user turn then calls this). Drives
-/// tool calls to a final answer; on Done the final assistant text is pushed onto `messages` so a
-/// multi-turn caller keeps context. Single-shot callers retain their own conversation too. No mid-loop
-/// compaction (tool-result clearing + the wrap-up nudge still apply) — see
-/// [`run_agent_loop_compacting`].
 pub async fn run_agent_loop<F, Fut>(
     chat: F,
     cfg: &AgentConfig,
@@ -1155,11 +795,6 @@ where
     .await
 }
 
-/// Like [`run_agent_loop`] but with MID-LOOP auto-compaction: when history crosses
-/// `cfg.compact_at_pct` of the window, `summarize` (a NON-streaming model call returning the summary
-/// text) compresses older turns in place. For multi-turn callers (e.g. `aizen serve`) whose sessions
-/// can outgrow the window within a single driven turn. Compaction needs ≥2 user turns to cut, so a
-/// single-task run (one user turn) falls back to tool-result clearing + the wrap-up nudge.
 pub async fn run_agent_loop_compacting<F, Fut, S, SFut>(
     chat: F,
     summarize: S,
@@ -1184,9 +819,6 @@ where
     .await
 }
 
-/// The full-featured entry point: compaction PLUS an optional ORACLE — a (usually stronger) model
-/// the opt-in self-review pass consults with the final diff before Done. `None` oracle ⇒
-/// self-review (when enabled) degrades to the nudge mode (the model re-reads its own diff).
 pub async fn run_agent_loop_full<F, Fut, S, SFut, O, OFut>(
     chat: F,
     summarize: S,
@@ -1222,10 +854,6 @@ where
     O: Fn(Vec<Message>) -> OFut,
     OFut: Future<Output = Result<String>>,
 {
-    // Nudges are advice for one run. Whatever the previous run left behind is stale now — and
-    // on the Codex path it would be hoisted into the instructions blob for the rest of the
-    // conversation. Strip before the review request is captured, so a user-role nudge can never
-    // be mistaken for the request.
     retire_nudges(messages);
     let scoped = cfg.clone();
     let task = scoped
@@ -1260,13 +888,9 @@ where
         scoped.enable_lsp = false;
         scoped.enable_plan_nudge = false;
     }
-    // Keep the large loop future out of the nested task-local wrappers. Each delegated
-    // worker shares the runtime's default stack with its caller and the tool executor.
     let run = Box::pin(run_agent_loop_body(
         chat, summarize, oracle, &scoped, registry, messages,
     ));
-    // Bind every future poll, not the thread across await. Config/cache lookups in the loop and
-    // model callbacks must see this run's workspace without leaking into another child on the worker.
     let run = crate::core::exec_ctx::with_current_future(scoped.exec_ctx.clone(), run);
     #[cfg(test)]
     let run = crate::core::workspace_txn::with_test_lock_namespace_future(
@@ -1298,8 +922,6 @@ pub(crate) fn pin_placement_context(cfg: &AgentConfig) -> Result<AgentConfig> {
     let placement = match cfg.exec_ctx.placement() {
         Some(context) => context.fork_for(root, &cfg.exec_ctx.resource_scope())?,
         None => {
-            // Startup may be inside a repository subdirectory or use AIZEN_PROJECT_ROOT. Keep
-            // its project identity while preserving the existing cwd for relative tool paths.
             let project = if cfg.workspace_root.is_none() {
                 crate::core::config::project_root()
             } else {
@@ -1325,7 +947,6 @@ pub(crate) fn pin_placement_context(cfg: &AgentConfig) -> Result<AgentConfig> {
         .with_deadline(cfg.deadline);
     scoped.deadline = scoped.exec_ctx.deadline();
     if scoped.exec_ctx.native_scope().is_some() {
-        // Capability state, not caller-selected booleans, decides whether global work is allowed.
         scoped.enable_verify_gate = false;
         scoped.enable_lsp = false;
         scoped.enable_plan_nudge = false;
@@ -1407,11 +1028,7 @@ where
             None => raw + schemas,
         }
     };
-    // Capture the real request before verify/todo/goal gates can append synthetic user turns. Prefix
-    // stripping keeps automatic memory/codebase retrieval out of the review contract.
     let mut review_request = capture_review_request(messages);
-    // ExecutionContext owns this logical run's anchors. Continuations preserve the handle;
-    // fresh turns and delegated children explicitly create independent recovery.
     let mut defs = registry.defs();
     let routing_request = chat_input::routing_text(&review_request);
     let requested = tool_search::requested_tools(registry, &routing_request);
@@ -1424,72 +1041,37 @@ where
             messages,
             cfg.nudge_role,
             NUDGE_GOAL,
-            "[goal-mode] Work autonomously. Resolve ordinary ambiguities with evidence and reversible assumptions. If safe progress is impossible, report the blocker without asking for a clarification. Tool approval rules still apply. Use goal_complete only when the goal has actually been reached.",
+            "[goal-mode] Work autonomously until the goal is completely finished and verified. All tool, file edit, and command approvals are pre-authorized (only the hard safety floor applies). Do not ask the user for clarification or confirmation; resolve ambiguities with codebase evidence and reversible assumptions. If safe progress is impossible, report the blocker without asking for input. Use goal_complete only when the goal has actually been reached and verified.",
         );
     }
-    // Schemas live outside the transcript; request_size accounts for text-only projections.
     let mut schema_overhead = estimate_defs_tokens(&defs);
     let mut visual_revision = cfg.exec_ctx.visual().revision();
     let mut cap = cfg.max_iters;
     let mut extended = false;
-    // Fresh budgets granted to a still-progressing run after the one-shot extension was spent, and
-    // stall-guard stops converted into a change-of-approach turn. Both are bounded (see
-    // `max_continuations` / `max_stall_recoveries`) so "don't stop early" can never become "never
-    // stop": a run that goes flat or starts looping loses the privilege immediately.
     let mut continuations = 0usize;
     let mut stall_recoveries = 0usize;
-    // W1/W6: ring of recent EXECUTED-turn signatures for A,A + A,B,A,B detection, plus per-
-    // signature nudge memory. nudged_sigs is cleared by any productive turn, so a legitimately
-    // repeated call AFTER real progress earns a fresh nudge instead of an instant hard-stop (the
-    // old run-global one-shot never reset). recent_sigs/nudged_sigs are plain trackers, never
-    // `messages`, so they can never orphan an assistant/tool pair.
     let mut recent_sigs: std::collections::VecDeque<String> =
         std::collections::VecDeque::with_capacity(SIG_RING);
     let mut nudged_sigs: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // EVIDENCE LEDGER: progress means learning or changing something, not merely surviving another
-    // turn. Successful results are novel by body; failures are novel by (tool, normalized class), so
-    // shuffling args cannot manufacture progress while a genuinely different failure can narrow the
-    // cause. Successful edits and completed todos are evidence too.
     let mut stall = StallLedger::new(todo_done_count());
     let mut verify_attempts = 0usize;
     let mut visual_gate_prompts = 0usize;
-    // Once per run: when the gate has NOTHING to run (no recognised manifest, toolchain not
-    // installed) the model is asked to run the project's own check before finishing. Without this
-    // an edit in a Python or Go repo reached `Done` with no verification and no trace line.
     let mut unavailable_check_state = None;
     let mut unstable_check_state = None;
     let mut failed_check: Option<completion::FailedCheck> = None;
-    // The verify gate PASSED for the current tree state (W8). Set when a check comes back clean;
-    // CLEARED by a fresh successful edit (new work must be re-verified). While false and edits
-    // exist, the gate re-fires on every "done" claim until it passes or attempts exhaust — so a
-    // model can't finish by re-asserting "done" without fixing the breakage.
     let mut verify_passed = false;
-    // A full integration check can replace the effort tier's optional review on this exact tree.
     let mut verified_team_epoch = None;
     let mut last_closeout_offer = None;
     let mut background_closeout_nudged = false;
     let mut team_needs_repair = false;
     let mut had_team_handoff = false;
-    // CUMULATIVE edit flag — set once any successful edit lands; arms the one-shot self-review AND
-    // gates the verify gate (a run that never edited has nothing to verify).
     let mut made_any_edits = false;
     let mut pending_process_inputs = None;
     let mut proposal_applications = workflow_tool::ProposalApplications::default();
-    // Successful edit-tool calls since the last harness check (see `harness_check_after_edits`).
     let mut edits_since_check: usize = 0;
-    // WHERE the most recent successful edit landed (a directory), so the verify gate can typecheck
-    // the tree the edit actually touched rather than the process cwd. The two differ constantly — a
-    // session launched from the home directory editing `Desktop/proj/src/x.js`. `None`
-    // (no path named, or the edit was `shell_run`) keeps the cwd-relative fallback.
     let mut last_edit_dir: Option<std::path::PathBuf> = None;
-    // Every file a successful edit named this run: the narrow rung of the Done ladder (the
-    // sibling test, the module filter) is derived from these.
     let mut edited_paths: Vec<std::path::PathBuf> = Vec::new();
-    // PRE-EDIT VERIFY BASELINE: captured on demand just before the first workspace mutation so the
-    // gate can distinguish pre-existing compiler errors from regressions introduced by this run.
-    // `None` = not yet captured; `Some` = immutable for the lifetime of the run.
     let mut verify_baseline: Option<verify_gate::VerifyBaseline> = None;
-    // Phase events describe TODO transitions or verified work, not restore points.
     let mut phase_todos_before: Vec<crate::agent::todo::Todo> = crate::agent::todo::snapshot();
     let mut made_edits_in_phase = false;
     let mut phase_counter = 0usize;
@@ -1497,29 +1079,12 @@ where
     crate::core::recovery::set_phase(crate::core::recovery::RecoveryPhase::WaitingModel);
     let mut self_review_done = false;
     let mut context_warned = false;
-    // P-ctx1: the last budget band we surfaced to the model (see `budget_band`). Injected only on a
-    // band change so the running budget `system` nudge stays cache-stable within a band. Reset when
-    // history shrinks (clear/compact) so the signal re-arms honestly against the new, smaller size.
     let mut budget_band_shown: Option<u8> = None;
-    // Provider-reported prompt size at the last usage-carrying call (see `RealAnchor`) —
-    // invalidated whenever history is mutated (clearing/compaction shrink what we'd send next).
     let mut real_anchor: Option<RealAnchor> = None;
-    // Compaction cadence: (pct-of-window after the last compaction attempt, iter at that attempt).
-    // WITHOUT this, the compaction trigger below re-fires on every consecutive iteration once
-    // history is long enough — each pass re-splices mid-history and busts the prompt cache from
-    // the splice point. The guard makes compaction fire in big infrequent jumps, not a per-turn
-    // cache-shredding trickle: it only re-arms when usage grows by `clear_step_pct` OR
-    // `clear_cooldown_iters` iterations have elapsed since the last attempt.
     let mut last_compact: Option<(usize, usize)> = None;
-    // Consecutive failed compaction attempts. One failure does not arm the cadence latch (the
-    // summarizer may just have blipped); two in a row do, so a dead summarizer costs two model
-    // round-trips per cooldown, not one per iteration.
     let mut compact_failures: usize = 0;
-    // Iter of the last todo-recitation reminder (0 = none yet).
     let mut last_todo_reminder = 0usize;
-    // P0.1: incomplete-todo pokes this run (cap = max_todo_poke_attempts).
     let mut todo_poke_attempts = 0usize;
-    // Run-local advisory state; never infer this turn's intent from the widened conversation shape.
     let mut planning = cfg.enable_plan_nudge.then(|| {
         cfg.workflow_advice
             .begin(&review_request, cfg.exec_ctx.is_planning())
@@ -1527,50 +1092,23 @@ where
     let plan_task = cfg.exec_ctx.task().expect("run entry binds task").clone();
     let mut plan_refresh = prompt_lanes::PlanContextRefresh::default();
     let mut plan_boundary = 0u64;
-    // True when the PREVIOUS turn was the model's final answer (text, no tool call). A continuation
-    // that fires right after that is dragging the run onward AFTER the model already said it was
-    // done — block it (see the step-cap branch), unless the todo list still says work is open.
     let mut last_turn_was_text_only = false;
-    // P0.2: last confidence per todo content key; spike at Done arms a one-shot gate.
     let mut conf_last: std::collections::HashMap<String, u8> = std::collections::HashMap::new();
     let mut confidence_gate_armed = false;
     let mut confidence_gate_cleared = false;
-    // P0.3: hill-climb mode + one-shot reframe + cadence.
     let mut hill_climb_on = cfg.enable_hill_climb && task_looks_hill_climbable(messages);
     let mut hill_climb_reframed = false;
     let mut last_hill_climb_reminder = 0usize;
     let mut iter = 0usize;
-    // Identical-re-read short-circuit: sig(file_read args) → what that call answered last time.
-    // Lives in the process-global store under this scope so it survives into the NEXT user turn
-    // (same history, new loop invocation). Cleared per-scope whenever history is rebuilt
-    // (compaction / emergency shrink) — the msg_index leg of the proof dies with the rebuild.
-    // Eviction blanks bodies IN PLACE, which the byte-level intact-check catches per entry, so no
-    // clear is needed there.
     let read_cache_scope = cfg.exec_ctx.resource_scope();
-    // Run-log (durable-run Phase 1): open the append-only event log for this run, if the caller
-    // gave us a run_id. The writer is opened once here and lives for the whole loop; every
-    // phase boundary below appends a `Note` event so a crash leaves a durable trace of
-    // which phases completed. `None` (the default for one-shot `aizen agent` calls) disables
-    // run-logging entirely.
     let mut runlog: Option<crate::agent::runlog::RunLogWriter> =
         cfg.run_id.as_deref().and_then(|id| {
             crate::agent::runlog::RunLogWriter::open(&crate::agent::runlog::runs_dir(), id).ok()
         });
-    // Batch-coach streak (see NUDGE_BATCH): consecutive turns whose ONLY call was one read-only
-    // retrieval. One-shot latch per run.
     let mut single_read_streak = 0usize;
     let mut batch_nudged = false;
-    // GOAL MODE bypasses the iteration cap entirely: `/goal` promises to run until the goal is
-    // genuinely finished, so the only exits are Esc (→ Cancelled, via `cancel::race`) or a verified
-    // completion (→ Done, via the goal gate + verify gate). Ordinary turns keep `iter < cap`.
-    // Phase 2b (live blackboard): track how many sibling notes were on the board the last time we
-    // told the model. A sibling's report landing mid-run bumps the count → the model gets a fresh
-    // env_line as a collapsing system nudge (same cache-friendly shape as NUDGE_BUDGET).
     let mut blackboard_seen: usize =
         crate::agent::blackboard::list(&cfg.exec_ctx.resource_scope()).len();
-    // Phase 2c (coordinator signals): a `aizen signal <run-id> "instruction"` lands as a line in
-    // `<run_id>.signals.jsonl`; the loop drains the UNREAD tail each iteration and injects it as a
-    // nudge. Byte offset = high-water mark; a signal written mid-run is seen on the next turn.
     let mut signal_offset: u64 = 0;
     let mut background_coverage_noted = false;
 
@@ -1597,9 +1135,6 @@ where
                 background_coverage_noted = true;
             }
         }
-        // COOPERATIVE CANCEL wins before any cap bookkeeping. Goal mode bypasses the cap exactly as
-        // before; ordinary runs get one convergent extension at this single boundary, regardless of
-        // whether the previous iteration reached it through a tool path or a Done-gate `continue`.
         if cfg.cancel.is_cancelled() {
             return Ok(AgentOutcome {
                 speech_final_verified: false,
@@ -1610,9 +1145,6 @@ where
             });
         }
 
-        // 2b: a sibling posted a new blackboard note since we last looked → refresh the pointer.
-        // Collapsing nudge (push_nudge replaces the same-kind one), so it costs one system message
-        // total, not one per turn.
         let bb_now = crate::agent::blackboard::list(&cfg.exec_ctx.resource_scope()).len();
         if bb_now > blackboard_seen {
             blackboard_seen = bb_now;
@@ -1625,8 +1157,6 @@ where
             );
         }
 
-        // 2c: drain unread coordinator signals for this run. Each line is one instruction;
-        // malformed lines are skipped, never fatal (the log is advice, not control flow).
         if let Some(id) = cfg.run_id.as_deref() {
             let sig_path = crate::agent::runlog::runs_dir().join(format!("{id}.signals.jsonl"));
             if let Ok(meta) = std::fs::metadata(&sig_path) {
@@ -1674,16 +1204,6 @@ where
                 }
             }
         }
-        // WALL-CLOCK CEILING (`cfg.run_deadline()`), checked beside the cancel flag because it is the same
-        // kind of exit: the step that just finished is recorded, and no new work starts. NOT gated on
-        // `goal_mode` — goal mode deliberately ignores the STEP cap, but a caller who set an explicit
-        // wall-clock ceiling means it, and "runs until the goal is done" with no time bound is exactly
-        // the shape this field exists to bound.
-        //
-        // No `synthesize_final` here, unlike `MaxIters`: that costs another model call, which on this
-        // path can be a further 300s ON TOP of an already-elapsed ceiling — a deadline that overruns
-        // itself to write a summary isn't one. The caller reports the stop reason instead
-        // (`task_tool::stop_body_warning`), so the partial work is still labelled honestly.
         if cfg
             .run_deadline()
             .is_some_and(|d| std::time::Instant::now() >= d)
@@ -1718,19 +1238,6 @@ where
                 && (!last_turn_was_text_only || todo::has_incomplete())
                 && continuations < cfg.max_continuations
             {
-                // CONTINUATION: the one-shot extension is spent, but this run is neither stalled nor
-                // looping — it is simply a big task still moving. Cutting it here is what made aizen
-                // hand back partial work and wait for the user to type "continue"; do that for it
-                // instead. A `user`-role message (not a soft system nudge) so the model cannot treat
-                // it as ambient noise, and the whole conversation is preserved, so this is a
-                // CONTINUATION of the work, not a restart of it.
-                //
-                // `last_turn_was_text_only && !todo::has_incomplete()`: a turn that just returned TEXT
-                // (its final answer) with NO open todos has already said "done" — dragging it onward
-                // is exactly the "it keeps running after it finished" behaviour, so block the
-                // continuation and let the run end. If the model SAID done but the todo list still
-                // shows open items, that claim is suspect: fall through (allow continuation), and the
-                // incomplete-todo gate will own the "you still have work" poke instead.
                 continuations += 1;
                 cap = cap.saturating_add(cfg.max_iters.max(1));
                 if !cfg.quiet {
@@ -1757,13 +1264,6 @@ where
             }
         }
 
-        // STEERING: mid-turn course correction. The input thread can hand a message to the RUNNING
-        // turn instead of the post-turn queue (Alt+Enter, Ctrl-S, or a `>` prefix), so "also do X" lands
-        // without an Esc + restart. Drained HERE — the top of an iteration is the only point where
-        // history is guaranteed consistent (every assistant `tool_calls` already paired with its
-        // results), so appending a `user` message can't strand a dangling call. Only the top-level
-        // interactive loop opts in (`cfg.enable_steering`); sub-agents and workflows ignore the
-        // channel so a steer meant for the main turn can't leak into a delegated child.
         if cfg.enable_steering {
             let steers = crate::core::steer::drain();
             if !steers.is_empty() {
@@ -1789,12 +1289,6 @@ where
             }
         }
 
-        // PUBLISH the in-flight transcript for crash/close safety. Same boundary as the steering
-        // drain, for the same reason: this is the only point where history is guaranteed coherent
-        // (every assistant `tool_calls` already paired with its results), so a snapshot taken here is
-        // always a transcript that can be reloaded. The REPL owns `messages` mutably for the whole
-        // turn, so without this hook a terminal closed mid-turn persisted the user's question and
-        // discarded every reply and tool result the turn had already produced.
         if let Some(publish) = cfg.on_progress {
             if let Some(ctx) = cfg.exec_ctx.design() {
                 crate::core::session_store::update_live_history_with_design(
@@ -1808,12 +1302,6 @@ where
 
         let visual_pins = cfg.exec_ctx.visual_pins(messages);
         observe::retain_tool_images_with_pins(messages, &visual_pins)?;
-        // AGE-BASED OBSERVATION COLLAPSING (runs BEFORE the estimate so the guards see the slimmer
-        // history): tool results older than the newest `collapse_after_observations`, longer than
-        // `collapse_min_chars`, become one-line digests naming the scratch file with the full text.
-        // Independent of context % — the recent-window shape holds on every model — and batched
-        // (`collapse_batch`) so the provider prompt cache breaks once per batch, not per step. The
-        // percentage-gated clearing below stays as the second line of defense for what this leaves.
         if cfg.collapse_after_observations > 0 {
             let stats = observe::collapse_aged_with_pins(
                 messages,
@@ -1852,21 +1340,11 @@ where
                 schema_overhead = estimate_defs_tokens(&defs);
             }
         }
-        // Effective request size for ALL guards this iteration: estimate (messages + tool schemas)
-        // corrected by the provider's last real usage report when we have one. Recomputed after any
-        // guard mutates history.
         let mut est_now = effective_tokens(
             request_size(messages, schema_overhead, &defs),
             real_anchor.as_ref(),
         );
 
-        // MID-LOOP AUTO-COMPACTION (callers that supplied a summarizer): once history crosses
-        // `compact_at_pct` of the window, summarize older turns in place — the last KEEP_TURNS user
-        // turns verbatim, or, in a single-turn run, the prompt plus the last KEEP_STEPS steps —
-        // cheaper than overflowing, and it carries forward more than the wrap-up nudge (the summary
-        // opens with the files and skills the summarized block touched). Falls through when there
-        // is nothing older to cut or when no summarizer was supplied (the plain `run_agent_loop`
-        // path).
         if let Some(ref summarize) = summarize {
             if cfg.compact_at_pct > 0
                 && cfg.context_window > 0
@@ -1878,11 +1356,6 @@ where
                     .is_some()
             {
                 let pct = est_now.saturating_mul(100) / cfg.context_window;
-                // CADENCE GUARD: don't re-compact every iteration once
-                // history sits above `compact_at_pct`. compact_history keeps the last KEEP_TURNS
-                // verbatim, so a single big turn can leave the result still above threshold — without
-                // this the condition stays true and re-splices (cache-busting) every turn. Re-arm only
-                // on `clear_step_pct` growth or after `clear_cooldown_iters` iters.
                 if clearing_due(
                     pct,
                     iter,
@@ -1890,8 +1363,6 @@ where
                     cfg.clear_step_pct,
                     cfg.clear_cooldown_iters,
                 ) {
-                    // Compact a staged history: summary failure, cancellation or visual quota
-                    // failure must not strip recall or replace any part of the live transcript.
                     let mut staged = messages.clone();
                     let cycle = crate::ui::events::CompactCycle::start();
                     let compacted = tokio::select! {
@@ -1927,11 +1398,11 @@ where
                             cfg.exec_ctx.refresh_visual(&mut staged)?;
                             *messages = staged;
                             compact_failures = 0;
-                            context_warned = false; // history shrank — let the wrap-up nudge re-arm if it refills
-                            budget_band_shown = None; // …and the running budget signal (P-ctx1)
-                            real_anchor = None; // spliced history invalidates the anchor
-                            stall.forget_successes(); // summarized-away results must not mark a re-read as stale
-                            read_cache_clear_scope(&read_cache_scope); // rebuilt indices — the short-circuit proof is void
+                            context_warned = false;
+                            budget_band_shown = None;
+                            real_anchor = None;
+                            stall.forget_successes();
+                            read_cache_clear_scope(&read_cache_scope);
                             visual_revision = cfg.exec_ctx.visual().revision();
                             est_now = request_size(messages, schema_overhead, &defs);
                             cycle.success(before, after, est_now, cfg.context_window);
@@ -1946,10 +1417,6 @@ where
                             }
                             true
                         }
-                        // A failed compaction used to vanish without a trace AND arm the cadence
-                        // latch, so one summarizer blip meant compaction was silently skipped for
-                        // the rest of the cooldown while context kept climbing. Say so — the user
-                        // can fix the summarizer — and latch only on the second failure in a row.
                         Err(e) => {
                             cycle.failed();
                             compact_failures += 1;
@@ -1969,11 +1436,6 @@ where
                             compact_failures >= COMPACT_FAILURES_BEFORE_LATCH
                         }
                     };
-                    // Arm the cadence after a success (even one that barely dented size — the
-                    // history is now as short as summarizing can make it) or after repeated
-                    // failure; re-attempting every iteration buys nothing and each attempt is a
-                    // model round-trip. Recompute pct against the (possibly shrunk) history so
-                    // the latch reflects the post-compaction size.
                     if arm {
                         last_compact =
                             Some((est_now.saturating_mul(100) / cfg.context_window, iter));
@@ -1982,8 +1444,6 @@ where
             }
         }
 
-        // Restore the replaceable lane after compaction or prompt bookkeeping. Coincident
-        // boundaries reuse the same checked document observation.
         let plan_state = plan_refresh.refresh(plan_boundary, &plan_task, messages)?;
         if let Some(planning) = &mut planning {
             planning.observe_task(&plan_state);
@@ -1993,8 +1453,6 @@ where
             real_anchor.as_ref(),
         );
 
-        // Advice rides the next normal request, after compaction so it cannot be folded away
-        // before the model sees it. No tool interception or extra Done round-trip.
         if let Some(planning) = &mut planning {
             if let Some(reminder) = planning.take_reminder(&edited_paths) {
                 push_nudge_as(messages, cfg.nudge_role, PLAN_NUDGE_PREFIX, &reminder);
@@ -2005,14 +1463,6 @@ where
             }
         }
 
-        // RUNNING CONTEXT BUDGET (P-ctx1): give the model an explicit token budget it can plan
-        // against — the way context-aware Claude models get a server-side `<budget>` tag plus a
-        // running `<system_warning>` after each tool call. We can't touch the system prompt
-        // server-side, so we inject one collapsible `system` nudge instead — but only when usage
-        // crosses a NEW band (≥50%, per decile). Refreshing every turn would rewrite a mid-history
-        // message each iteration and bust the prompt cache from that byte onward — trading the very
-        // context we're conserving for churn. Band-gated, it stays cache-stable within a band while
-        // still escalating as pressure climbs. Off when `context_window == 0` (sub-agents).
         if cfg.context_window > 0 {
             if let Some(band) = budget_band(est_now, cfg.context_window) {
                 if budget_band_shown != Some(band) {
@@ -2027,14 +1477,6 @@ where
             }
         }
 
-        // MID-LOOP CONTEXT GUARD: a single run-away loop (e.g. reading many large files) can blow
-        // past the window BEFORE control returns to the REPL's auto-compact (which only runs
-        // between turns). When the running history crosses ~90% of the window, inject a ONE-TIME
-        // "wrap up" nudge so the model acts on what it has rather than overflowing. Pure arithmetic
-        // (chars/4 + the real-usage anchor) — NOT a mid-loop summarization model call, and no
-        // tokenizer dep. Disabled when `context_window == 0` (sub-agents / unconfigured). This runs
-        // AFTER the budget nudge so the wrap-up is the tail message — the error-rollback `pop()`
-        // below removes exactly it, leaving the persistent budget signal intact.
         let nudge_pushed = if cfg.context_window > 0
             && cfg.context_guard_pct > 0
             && !context_warned
@@ -2056,27 +1498,11 @@ where
             false
         };
 
-        // Roll back the just-appended nudge if the model call fails, so a network/gateway error
-        // doesn't strand an unanswered system message at the tail of history (the REPL's error path
-        // only pops a trailing `user` message, so it wouldn't clean this up).
-        //
-        // GOAL MODE (cfg.goal.is_some()) wraps the call in a smart retry loop instead of failing
-        // fatally: the whole point of `/goal` is to survive a flaky API and keep working until the
-        // goal is genuinely done. Transient failures (429/5xx/transport/timeout) AND empty-200s
-        // (HTTP 200 but no content and no tool_calls — this provider does that a lot) retry
-        // indefinitely with growing backoff; permanent client errors (400/401/403/404) retry only a
-        // few times (the provider may be briefly misbehaving) then surface the error. Esc still exits
-        // cleanly every attempt via `cancel::race`. Ordinary turns keep the old fatal-on-error path.
-        // One emergency overflow shrink per iteration: the provider rejecting the request as too
-        // big is deterministic, so a second identical failure after a shrink means shrinking is
-        // not the answer — surface the error instead of thrashing.
         let mut overflow_shrinks: usize = 0;
         let call_control = cfg.delegated_call_cap.map(|cap| {
             crate::llm::delegated::Control::new(cap, cfg.run_deadline(), cfg.step_note.map(|s| s.0))
         });
 
-        // After a verified handoff, ask for a final answer. A concrete uncovered
-        // acceptance criterion can reopen the ordinary toolset without losing context.
         let closeout_offer = verified_team_epoch.is_some_and(|epoch| {
             Some(epoch) != last_closeout_offer
                 && epoch == plan_task.effect_epoch()
@@ -2099,10 +1525,6 @@ where
         };
         let mut turn = if cfg.goal.is_some() {
             const GOAL_PERMANENT_RETRIES: u32 = 3;
-            // Patient but NOT eternal. Transient failures and empty-200s share this
-            // consecutive-failure ceiling (~30 min of backoff at the 30s plateau): while this
-            // inner loop spins, the wall-clock deadline at the loop TOP can never be reached, so
-            // an unbounded retry here made a dead endpoint pin a /goal run forever.
             const GOAL_TRANSIENT_RETRIES: u32 = 60;
             let mut attempt: u32 = 0;
             let mut permanent_tries: u32 = 0;
@@ -2110,8 +1532,6 @@ where
                 check_background_effects().inspect_err(|_| {
                     cfg.exec_ctx.note_task_effects_at(None);
                 })?;
-                // The loop-top deadline check is unreachable while we spin here — honor it here
-                // too, with the same shape (no synthesis call on an already-elapsed ceiling).
                 if cfg
                     .run_deadline()
                     .is_some_and(|d| std::time::Instant::now() >= d)
@@ -2151,13 +1571,6 @@ where
                         });
                     }
                     Some(Ok(t)) => {
-                        // EMPTY-200: a 200 with neither content nor a tool call is a silent
-                        // provider failure — not a real "done". Retry it with backoff rather than
-                        // feeding an empty turn into the done cascade. A PENDING completion claim
-                        // (`goal_complete` fired on an earlier tool turn) used to excuse emptiness
-                        // outright — which reported a provider failure as a finished goal. Now the
-                        // claim only shortens the retry budget: the provider gets two fresh chances
-                        // to actually speak before the claim is accepted as the whole answer.
                         let empty_200 = t.tool_calls.is_empty()
                             && t.content
                                 .as_deref()
@@ -2169,10 +1582,6 @@ where
                                 if nudge_pushed {
                                     messages.pop();
                                 }
-                                // The bounded raw body, for the same reason as the ordinary
-                                // branch: the note alone cannot tell "parser missed a key" from
-                                // "provider sent nothing" — the raw capture can, and it is printed
-                                // exactly once, here, never per retry.
                                 let raw_note = t
                                     .empty_wire_raw
                                     .as_deref()
@@ -2186,8 +1595,6 @@ where
                             }
                             let delay = crate::llm::client::goal_backoff_ms(attempt);
                             attempt += 1;
-                            // The wire note rides the retry line — a silent provider storm must be
-                            // diagnosable from the trace alone (the ordinary branch does the same).
                             goal_retry_line(
                                 &format!(
                                     "empty response; retry #{attempt}{}",
@@ -2231,10 +1638,6 @@ where
                     }
                     Some(Err(e)) => match crate::llm::client::classify_api_error(&e) {
                         crate::llm::client::ApiErrorKind::ContextOverflow => {
-                            // The request outgrew the window — retrying it unchanged 4xxes
-                            // identically, and giving up abandons a run the transcript can save.
-                            // Shrink once, then retry immediately (the failure was deterministic,
-                            // not load — no backoff owed).
                             if overflow_shrinks >= MAX_OVERFLOW_SHRINKS
                                 || !emergency_overflow_shrink(messages, cfg, schema_overhead)
                             {
@@ -2244,14 +1647,11 @@ where
                                 return Err(e);
                             }
                             overflow_shrinks += 1;
-                            real_anchor = None; // history shrank under the anchor's feet
-                            stall.forget_successes(); // evicted bodies must not mark re-reads stale
+                            real_anchor = None;
+                            stall.forget_successes();
                             est_now = request_size(messages, schema_overhead, &defs);
                             goal_retry_line("context overflow — cleared old tool results", 0);
                         }
-                        // No budget, no backoff: the credential this call used is already gone
-                        // from disk, so every retry is a request that cannot be built, and the
-                        // sentence waiting behind them names the command that fixes it.
                         crate::llm::client::ApiErrorKind::SignedOut => {
                             if nudge_pushed {
                                 messages.pop();
@@ -2330,41 +1730,11 @@ where
                 }
             }
         } else {
-            // ORDINARY TURNS: a bounded TRANSIENT retry, then fatal. `max_transient_retries` is
-            // SMALL (2) at the top level and LARGER (4) for a delegated sub-agent — nobody is
-            // watching that loop, and one 429/5xx mid-run used to throw away every step of work it
-            // had already done and surface as a bare "sub-agent failed". Permanent 4xx never retries
-            // here: it can't fix itself and burning backoff on it only delays the report.
-            //
-            // EMPTY-200 (a 200 with neither content nor a tool call) is retried on the SAME budget:
-            // it is the same silent-provider-failure goal mode already guards against, and outside
-            // goal mode it used to feed an empty turn straight into the done cascade — the model
-            // going quiet mid-task and the loop reporting an empty "Done".
-            //
-            // Three properties this branch must hold, each learned from a real failure:
-            //
-            // 1. A SPENT BUDGET IS AN ERROR, NOT A `Done`. Falling through with the empty turn let it
-            //    reach the done cascade, so a provider that never spoke was reported as a finished
-            //    run: `StopReason::Done`, empty `final_text`, and — for a delegated dispatch —
-            //    "(sub-agent produced no final answer)" under a `done` header. The caller could not
-            //    tell success from silence. `Err` is what every caller already handles correctly.
-            // 2. RETRIES MUST NOT BE IDENTICAL. The first retry re-sent the byte-identical request, so
-            //    a provider that answered it with silence usually answered again with silence — the
-            //    observed "many empty responses in a row". After the first retry also comes back
-            //    empty, a `user` re-prompt is appended so each further attempt asks something new.
-            //    It stays in history when a retry finally lands (it is a legitimate turn the answer
-            //    responds to) and is rolled back, LIFO, on every early return.
-            // 3. AN UNWATCHED LOOP WAITS PATIENTLY. `interactive_backoff_ms` (cap 4s) is sized so a
-            //    person does not read the pause as a hang. A delegated sub-agent (`quiet`) has nobody
-            //    watching and a gateway that is shedding load needs longer than 4s, so it uses the
-            //    patient `goal_backoff_ms` (cap 30s) instead.
             const EMPTY_RETRY_NUDGE: &str = "[recover] Your previous response arrived EMPTY — no \
                 text and no tool call. That is a transport-level failure, not an instruction to stop. \
                 Do not apologize, re-plan, or restart: continue from exactly where the task stood. If \
                 the next step is a tool call, make it; otherwise write the result.";
 
-            /// Undo everything this turn appended, innermost first: the empty-200 re-prompts sit ON
-            /// TOP of the pre-loop nudge, so they must come off before it.
             fn rollback(messages: &mut Vec<Message>, empty_nudges: usize, nudge_pushed: bool) {
                 for _ in 0..empty_nudges {
                     messages.pop();
@@ -2374,7 +1744,6 @@ where
                 }
             }
 
-            // Property 3: patient when unwatched, snappy when watched.
             let backoff = |a: u32| {
                 if cfg.quiet {
                     crate::llm::client::goal_backoff_ms(a)
@@ -2389,9 +1758,6 @@ where
                 check_background_effects().inspect_err(|_| {
                     cfg.exec_ctx.note_task_effects_at(None);
                 })?;
-                // Same reason as the goal branch: the loop-top deadline check cannot fire while
-                // this retry loop spins, so a run that is out of time must stop HERE, not after
-                // the budget's worth of further 300s calls.
                 if cfg
                     .run_deadline()
                     .is_some_and(|d| std::time::Instant::now() >= d)
@@ -2435,25 +1801,13 @@ where
                         if !empty_200 {
                             break t;
                         }
-                        // Property 1: the budget is spent and the provider still has not spoken.
-                        // Report that as the failure it is — never as a finished run.
                         if attempt as usize >= cfg.max_transient_retries {
                             rollback(messages, empty_nudges, nudge_pushed);
-                            // Name what the wire actually carried: `finish_reason=stop, usage
-                            // prompt=… completion=…, no unknown keys` means the provider really went
-                            // silent; `message keys [content]` means it answered in a shape we did
-                            // not read (the parts-array `content` recovery runs in the client, so a
-                            // `content` key still listed here is a NEW shape gap, not that one).
                             let note = t
                                 .empty_wire_note
                                 .as_deref()
                                 .map(|n| format!(" — wire carried: {n}"))
                                 .unwrap_or_default();
-                            // …and the bounded raw body, the one piece of evidence that settles
-                            // "billed completion but no text anywhere" — either the reply sits in a
-                            // key the parser has never read (visible right here → fix the parser)
-                            // or the provider truly sent nothing (→ provider-side). This is the
-                            // only place it is ever printed: once, when the turn is already lost.
                             let raw_note = t
                                 .empty_wire_raw
                                 .as_deref()
@@ -2467,11 +1821,6 @@ where
                         }
                         let delay = backoff(attempt);
                         attempt += 1;
-                        // One status line per retry carries the wire note, quiet or not: the note
-                        // is the evidence that turns a retry storm into a bug report, and printing
-                        // it on its own line (ungated, in the client) used to flood the transcript
-                        // — a quiet workflow child's every retry surfaced as an unattributed
-                        // "empty response — …" with no retry number beside it.
                         retry_line(
                             "empty",
                             &format!(
@@ -2503,10 +1852,6 @@ where
                                 stop: StopReason::Cancelled,
                             });
                         }
-                        // Property 2: stop re-sending the byte-identical request. The FIRST retry
-                        // repeats it unchanged (a one-off blip is the common case and the prompt
-                        // cache stays warm); from the second on, each attempt carries a re-prompt so
-                        // the provider is being asked something new.
                         if attempt >= 2 && empty_nudges == 0 {
                             messages.push(Message::user(EMPTY_RETRY_NUDGE));
                             empty_nudges += 1;
@@ -2514,16 +1859,10 @@ where
                         continue;
                     }
                     Some(Err(e)) => {
-                        // A typed delegated failure (deadline, exhausted send budget, foreign
-                        // protocol) is terminal: no retry layer above this one may reopen it.
                         if e.is::<crate::llm::delegated::Failure>() {
                             rollback(messages, empty_nudges, nudge_pushed);
                             return Err(e);
                         }
-                        // Overflow first: it is deterministic (retrying unchanged 4xxes
-                        // identically) but recoverable (the transcript can be shrunk). Shrink and
-                        // retry immediately, no backoff, up to `MAX_OVERFLOW_SHRINKS` times or
-                        // until nothing is left to evict — then the error is real.
                         if matches!(
                             crate::llm::client::classify_api_error(&e),
                             crate::llm::client::ApiErrorKind::ContextOverflow
@@ -2591,18 +1930,12 @@ where
             }
         };
 
-        // A provider await may overlap an external same-ID edit or phase removal. Revalidate
-        // before tool preparation and the terminal gates, never treat old document prose as proof.
         plan_boundary = plan_boundary.wrapping_add(1);
         let plan_state = plan_refresh.refresh(plan_boundary, &plan_task, messages)?;
         if let Some(planning) = &mut planning {
             planning.observe_task(&plan_state);
         }
 
-        // Run-log: record the completed LLM turn (durable-run Phase 1). `request_hash` is a stable
-        // hash of the message count + tool-call count — enough for a resume to detect "the context
-        // changed since the crash" without storing the full prompt (which would double the log's
-        // size for no replay benefit, since the loop re-derives messages from history anyway).
         if let Some(log) = runlog.as_mut() {
             use std::collections::hash_map::DefaultHasher;
             use std::hash::{Hash, Hasher};
@@ -2610,7 +1943,7 @@ where
             messages.len().hash(&mut h);
             turn.tool_calls.len().hash(&mut h);
             let _ = log.record(crate::agent::runlog::Event::Llm {
-                seq: 0, // writer stamps the real seq
+                seq: 0,
                 request_hash: h.finish(),
                 response: turn.content.clone().unwrap_or_default(),
                 usage: turn
@@ -2623,8 +1956,6 @@ where
             });
         }
 
-        // This local control decision has no external effects. Preserve a valid tool-call
-        // transcript, including for strict providers, before restoring the regular tools.
         if closeout_offer && turn.tool_calls.len() == 1 {
             let call = &turn.tool_calls[0];
             if call.function.name == "continue_after_checks" {
@@ -2647,12 +1978,6 @@ where
             }
         }
 
-        // LENIENT TOOL-CALL RECOVERY: a provider that put the call in the TEXT — `<tool_call>` tags,
-        // a ```json fence, or a bare `{"name": …}` object — and sent an empty `tool_calls` array
-        // used to read as a final answer (the model's "call" echoed to the user) or, with nothing
-        // else in the text, as an empty-200. Lift it into a real call ONLY when the native array is
-        // empty and every name is a registered tool; prose with no such block is left alone. The
-        // arguments go through the same `parse_call_args` repair as native calls.
         if turn.tool_calls.is_empty()
             && !text_reply
                 .as_ref()
@@ -2675,10 +2000,6 @@ where
             }
         }
 
-        // REAL-USAGE ANCHOR: when the provider reports how many prompt tokens THIS request really
-        // was, trust that over chars/4 — the guards then track growth as (estimate delta) on top of
-        // the real base. `est_now` was the estimate of the exact request just sent, so the pair is
-        // coherent. Insane reports (cumulative gateways, tool-exclusive counts) fail the clamp.
         if let Some(p) = turn.usage.as_ref().and_then(|u| u.prompt_tokens) {
             let real = p as usize;
             if accept_anchor(real, est_now) {
@@ -2689,9 +2010,6 @@ where
             }
         }
 
-        // Per-turn token trace: real provider numbers + the live cache hit-rate. This is the
-        // KV-cache health signal — a sudden drop to 0% cached mid-session means something is
-        // rewriting the prefix (and multiplying cost/latency).
         if !cfg.quiet {
             if let Some(u) = &turn.usage {
                 if let Some(p) = u.prompt_tokens {
@@ -2715,18 +2033,7 @@ where
             }
         }
 
-        // CLASSIFY: the structured tool_calls array is the source of truth (a gateway may
-        // emit finish_reason="stop"/"end_turn" alongside tool calls — ignore it here).
         if turn.tool_calls.is_empty() {
-            // MERGED DONE-GATE CASCADE: each gate below APPENDS its demand to `demands` instead of
-            // looping back immediately. One combined round-trip then carries every demand that
-            // fired — the old shape burned one full LLM iteration PER gate (verify → self-review →
-            // todo-poke → confidence could cost 4 sequential round-trips for one "done" claim; the
-            // model can fix all four in one pass). Per-gate budgets/latches are consumed exactly as
-            // before, so the total-work bound is unchanged — only the round-trip count shrinks.
-            // The goal and steering gates stay EXCLUSIVE (evaluated only when nothing else fired):
-            // the goal gate's `take_pending` drain must only happen at a real Done decision, and a
-            // steer left in the mailbox is picked up by the top-of-loop drain for free anyway.
             let mut demands: Vec<String> = Vec::new();
             let mut visual_incomplete = None;
             if let Some(ctx) = design_gate_context(cfg) {
@@ -2768,15 +2075,11 @@ where
                     _ => {}
                 }
             }
-            // Consume late LSP feedback without turning an ordinary final answer into a repair
-            // turn. Explicit tests and diagnostics remain available through the normal tools.
             for fold in crate::agent::lsp::LSP.take_ready_feedback() {
                 if cfg.enable_verify_gate && fold.has_error {
                     demands.push(format!("{}\nFix these before finishing.", fold.text));
                 }
             }
-            // Set when THIS round's verify ran and failed — self-review must not spend its
-            // once-per-run oracle call reviewing code that is known-broken.
             plan_refresh.refresh(plan_boundary, &plan_task, messages)?;
             if managed_background_active() {
                 process::close_turn_processes(&cfg.cancel).await;
@@ -2821,8 +2124,6 @@ where
                     stop: StopReason::Incomplete,
                 });
             }
-            // Offer a repair turn, but do not rerun the same failing check on identical inputs
-            // merely because the model said it finished again.
             if let Some(check) = failed_check.take() {
                 if check.revision == verify_state
                     && verify_gate::source_fingerprint(&check.root) == Some(check.identity)
@@ -2848,15 +2149,6 @@ where
                     });
                 }
             }
-            // VERIFY/REPAIR GATE (F2 + W8): after an editing run, run a fast typecheck before Done.
-            // On failure, record the premature "done", inject the errors, and loop back for a fix.
-            // The gate RE-FIRES on EVERY "done" claim until it PASSES or the attempt budget
-            // (`max_verify_attempts`, a monotonic total-run cap that bounds the repair loop) is
-            // spent — it is NOT consumed by a single edit, so a model can no longer skip
-            // verification by simply re-asserting "done" without editing (W8). `verify_passed`
-            // latches a clean check; a FRESH successful edit clears it (see the edit block) so new
-            // work is always re-verified. An unknown project or missing toolchain is surfaced
-            // once; its unresolved obligation still prevents Done after reminder exhaustion.
             if cfg.enable_verify_gate
                 && !managed_background_active()
                 && ((made_any_edits && !verify_passed)
@@ -2864,20 +2156,11 @@ where
                 && unavailable_check_state != Some(verify_state)
                 && verify_attempts < cfg.max_verify_attempts
             {
-                // Typecheck the tree the edits ACTUALLY landed in, not the process cwd. Since the
-                // confine guard was removed, a write can land outside cwd (a session launched from
-                // home editing `Desktop/proj/src/x.js`). Resolve from the target or the gate
-                // typechecks the wrong tree (or finds no manifest and skips verification silently).
-                // `verify_root` walks up from the edit dir to the nearest project manifest; falling
-                // back to this run's own root only when it never named an edit path (e.g. shell-only
-                // edits) — the lane's root under `serve`, the process cwd everywhere else.
                 let cwd = cfg.effective_root();
                 let gate_dir = last_edit_dir
                     .as_deref()
                     .and_then(|target| verify_gate::verify_root_in(target, &cwd))
                     .unwrap_or(cwd);
-                // The Done ladder: the typecheck, then the narrowest test the edited files name,
-                // then — on a multi-file change that fits the budget — the suite.
                 let already_unstable = unstable_check_state == Some(verify_state);
                 let gate = if already_unstable {
                     None
@@ -2903,8 +2186,6 @@ where
                     ))
                     .context(result.output.clone()));
                 }
-                // Cancellation/deadline during a verifier await is not an unavailable check and
-                // must never fall through to a successful final answer.
                 if cfg.cancel.is_cancelled()
                     || cfg
                         .run_deadline()
@@ -2977,7 +2258,6 @@ where
                             crate::ui::tui::verify_line(&result.command, &detail);
                         }
                     }
-                    // Compare against pre-edit baseline if available; otherwise use raw pass/fail.
                     let (gate_passed, failure_msg_body) = if let Some(baseline) = &verify_baseline {
                         let delta = verify_gate::compare_to_baseline(baseline, &result);
                         if delta.passed {
@@ -2986,8 +2266,6 @@ where
                                     crate::ui::tui::verify_line(&result.command, note.as_str());
                                 }
                             }
-                            // Non-regression against a red baseline is useful context, not a clean
-                            // check and not authority to certify a completed task.
                             (result.accepted(), verify_gate::format_gate_failure(&result))
                         } else if delta.new_diagnostics.is_empty() {
                             (false, verify_gate::format_gate_failure(&result))
@@ -3018,17 +2296,9 @@ where
                         }
                         verify_attempts += 1;
                         verify_failed_now = true;
-                        // GOAL MODE: a failed verify invalidates any completion claim the model made
-                        // this turn — clear it so the stale claim can't leak through the goal gate to
-                        // Done after the model fixes the errors. The `goal_complete` ack already tells
-                        // the model to call the tool AGAIN once verification passes, so re-declaration
-                        // is the contract; without this clear, a model that fixes-then-just-stops
-                        // (no re-declare) would slip past on the old claim.
                         if cfg.goal.is_some() {
                             goal::clear();
                         }
-                        // After repeated repair failure, explain the remaining recovery options
-                        // and coverage limits without implying a saved workspace baseline.
                         let mut failure_msg = failure_msg_body;
                         if verify_attempts * 2 >= cfg.max_verify_attempts {
                             if let Some(hint) = cfg.exec_ctx.recovery().hint(&cfg.effective_root())
@@ -3039,22 +2309,16 @@ where
                         }
                         demands.push(failure_msg);
                     } else {
-                        // PASSED: latch it so a subsequent no-edit "done" doesn't needlessly re-run
-                        // the gate (a fresh successful edit clears the latch → new work is
-                        // re-verified).
                         verify_passed = true;
                         if had_team_handoff {
                             verified_team_epoch = Some(plan_task.effect_epoch());
                         }
-                        // Record genuinely verified work, including runs without a TODO list.
                         if made_edits_in_phase {
                             phase_counter += 1;
                             let label = format!("phase {phase_counter} verified");
-                            // Run-log: record the phase boundary so a crash leaves a durable trace
-                            // of which phases completed (durable-run Phase 1).
                             if let Some(log) = runlog.as_mut() {
                                 let _ = log.record(crate::agent::runlog::Event::Note {
-                                    seq: 0, // writer stamps the real seq
+                                    seq: 0,
                                     label: label.clone(),
                                     body: String::new(),
                                 });
@@ -3065,9 +2329,6 @@ where
                     }
                 }
             }
-            // Exhausted budget with no pass → end the run honestly. `!verify_failed_now` keeps the
-            // round that SPENT the last attempt on its repair turn (the old `continue` did this by
-            // construction): only the NEXT tool-free claim, with nothing left to spend, returns.
             if cfg.enable_verify_gate
                 && !managed_background_active()
                 && made_any_edits
@@ -3097,13 +2358,6 @@ where
                     stop: StopReason::VerificationFailed,
                 });
             }
-            // SELF-REVIEW (opt-in, once per run): after the verify gate is satisfied and before
-            // Done, spend ONE extra turn checking the work against the original request. Oracle
-            // mode (roles.oracle configured → closure supplied) has a stronger model review the
-            // `git diff` — its findings come back as a fix-or-rebut turn; an LGTM costs nothing
-            // extra. Nudge mode makes THIS model re-read its own diff.
-            // Skipped (latch UNSPENT) when this round's verify failed: the once-per-run oracle call
-            // must review code that typechecks, not the broken tree the verify demand is about.
             let team_checked = verify_passed
                 && verified_team_epoch.is_some_and(|epoch| {
                     epoch == plan_task.effect_epoch()
@@ -3121,10 +2375,6 @@ where
             {
                 self_review_done = true;
                 match &oracle {
-                    // ORACLE MODE: the verify step gates Done. A review with a [BLOCKING] finding
-                    // costs one fix-or-rebut turn; an all-[ADVISORY] review is surfaced ONCE as a
-                    // note (so the user sees the cleanup suggestions) but does NOT hold Done — the
-                    // model isn't forced to churn on style. LGTM / no-diff falls straight through.
                     Some(o) => {
                         let review = oracle_review(o, &review_request).await;
                         plan_boundary = plan_boundary.wrapping_add(1);
@@ -3136,25 +2386,17 @@ where
                                     review.findings
                                 ));
                             } else if !cfg.quiet {
-                                // Advisory-only: surface the notes ONCE as a trace (they don't gate
-                                // Done — the model isn't forced to churn on style).
                                 emit_trace(&format!(
                                     "  └ self-review: advisory only (no blocking issue)\n{}",
                                     review.findings
                                 ));
                             }
                         }
-                        // else: LGTM / no diff → no demand, no extra turn.
                     }
-                    // NUDGE MODE (no oracle): the model re-reads its own diff. One demand, always.
                     None => demands.push(SELF_REVIEW_NUDGE.to_string()),
                 }
             }
 
-            // REFRESH: — the model's final text opens with `REFRESH: <note>` when it judges the
-            // conversation too long/drifted to keep steering and asks for a fresh thread. Parse it
-            // here (before any gate can drag the run onward) and stop with a dedicated reason; the
-            // REPL distills a carry-over seed (smart: recent tail + touchpoints ledger) and reseeds.
             if let Some(text) = turn.content.as_deref() {
                 let trimmed = text.trim_start();
                 if trimmed.starts_with("REFRESH:") {
@@ -3181,8 +2423,6 @@ where
                     .exec_ctx
                     .task()
                     .is_some_and(|task| task.only_report_pending());
-            // Reminders are bounded advice. The final completion decision below is enforced even
-            // when nudging is disabled or its budget has been exhausted.
             if cfg.enable_todo_poke
                 && !report_ready
                 && cfg.max_todo_poke_attempts > 0
@@ -3213,7 +2453,6 @@ where
                 }
             }
 
-            // P0.2 CONFIDENCE GATE: Done + large confidence jump → one-shot re-check demand.
             if cfg.enable_confidence_gate && confidence_gate_armed && !confidence_gate_cleared {
                 confidence_gate_cleared = true;
                 if !cfg.quiet {
@@ -3233,11 +2472,6 @@ where
                 ));
             }
 
-            // FLUSH the merged cascade: every demand that fired above rides ONE round-trip. The
-            // premature assistant text is recorded once (content normalized to "" — an assistant
-            // turn with neither content nor tool_calls is malformed (400) on strict gateways), then
-            // a single user message carries all demands. With one demand the message is byte-equal
-            // to what the old per-gate loop sent.
             if !demands.is_empty() {
                 messages.push(Message {
                     role: "assistant".to_string(),
@@ -3262,16 +2496,11 @@ where
                     )
                 };
                 messages.push(Message::user(combined));
-                // This turn returned TEXT (a "done" claim) and a gate is dragging the run onward —
-                // latch that, so the step-cap branch can tell "hit the cap mid-work" apart from
-                // "hit the cap right after saying done". Reset at the tool path (work continues).
                 last_turn_was_text_only = true;
                 iter += 1;
                 continue;
             }
 
-            // Build/test demands above still run when visual setup is unavailable. The verdicts
-            // are independent; absence of screenshots must never skip functional verification.
             if let Some(note) = visual_incomplete {
                 let text = format!(
                     "{}\n\nVisual verification incomplete: {note}\n{}",
@@ -3288,15 +2517,6 @@ where
                 });
             }
 
-            // GOAL GATE (`/goal <text>`): the second key of goal mode's completion handshake. A turn
-            // that stops WITHOUT the model having declared completion via `goal_complete` is NOT done
-            // — re-inject the goal text and keep working (mirrors the todo-poke gate's shape). Only a
-            // turn that DID declare completion (its `PENDING` claim, drained here by `take_pending`)
-            // is allowed to fall through to Done. The verify gate above is the FIRST key: it has
-            // already run and PASSED by the time control reaches here, because a failing verify
-            // `continue`s earlier in this same block. So Done in goal mode ⟺ declared + verified.
-            // There is no iteration cap in goal mode, so this poke can re-fire indefinitely — the run
-            // ends only on genuine completion (here) or Esc (`cancel::race` above).
             if let Some(goal_text) = cfg.goal.as_ref().filter(|_| {
                 report_ready
                     || !cfg
@@ -3313,7 +2533,6 @@ where
                             emit_trace(line);
                         }
                     }
-                    // Record the premature stop (content or "") so history stays coherent, then poke.
                     messages.push(Message {
                         role: "assistant".to_string(),
                         content: Some(turn.content.clone().unwrap_or_default()),
@@ -3336,15 +2555,8 @@ where
                     iter += 1;
                     continue;
                 }
-                // Declared complete AND verified (or nothing to verify) → fall through to Done.
             }
 
-            // STEERING GATE: a steer typed while the model was composing its FINAL answer arrived
-            // after the top-of-loop drain, so without this check it would sit in the mailbox until
-            // `disarm` re-queued it as a fresh turn — the user's correction landing one turn late,
-            // after the work it meant to redirect was already reported done. Draining here keeps the
-            // run alive for one more iteration instead. Mirrors the todo-poke/goal gates' shape:
-            // record the (premature) assistant text so history reads coherently, inject, continue.
             if cfg.enable_steering {
                 let steers = crate::core::steer::drain();
                 if !steers.is_empty() {
@@ -3396,7 +2608,6 @@ where
                 }
                 text.push_str(&evidence);
             }
-            // Push the final assistant text so a multi-turn caller (REPL) keeps context.
             if let Some(t) = &final_text {
                 if !t.trim().is_empty() {
                     messages.push(Message::assistant(t.clone()));
@@ -3425,18 +2636,7 @@ where
             return Ok(outcome);
         }
 
-        // Reaching the tool path means this turn HAS tool calls, i.e. work is genuinely continuing —
-        // reset the "said done" latch so a later text-only turn can re-arm it. (A tool turn may still
-        // carry content, so we cannot key the reset off `turn.content` being empty.)
         last_turn_was_text_only = false;
-        // DIVERGENCE (W1): a turn whose canonical signature exactly repeats the previous turn
-        // (A,A) or completes a 2-cycle (A,B,A,B) is a SUSPECTED loop. On the FIRST flagged
-        // occurrence we nudge but still EXECUTE the call, so its result novelty is judged by the
-        // progress block below: a repeat that yields NEW content is productive and clears the latch
-        // (a legit poll/consume loop runs free — the false-positive fix), while a redundant repeat
-        // yields nothing new, keeps the latch, and the NEXT recurrence hard-stops WITHOUT executing.
-        // nudged_sigs is also cleared by any productive turn (W6), so a repeat after real progress
-        // earns a fresh nudge rather than an instant stop.
         let sig = turn_signature(&turn.tool_calls);
         let repeated = recent_sigs.back() == Some(&sig) || is_two_cycle(&recent_sigs, &sig);
         recent_sigs.push_back(sig.clone());
@@ -3445,9 +2645,6 @@ where
         }
         if repeated {
             if !nudged_sigs.insert(sig) {
-                // Already flagged this episode AND recurred with no productive turn clearing the
-                // latch → a genuine loop. Stop; the repeat is NOT executed/appended (return before
-                // pre-fill, so no dangling tool_calls can strand history).
                 let final_text = synthesize_final(
                     &chat,
                     messages,
@@ -3465,8 +2662,6 @@ where
                     stop: final_text.stop.unwrap_or(StopReason::Divergence),
                 });
             }
-            // First flag for this signature: nudge, then fall through to execute so the progress
-            // block can judge whether the repeat actually produced new information.
             push_nudge_as(
                 messages,
                  cfg.nudge_role,
@@ -3475,11 +2670,6 @@ where
             );
         }
 
-        // PRE-FILL: append the assistant tool-call turn AND one placeholder result per call in a
-        // single synchronous block (no await in between) — history is VALID from this instant, so
-        // the REPL's `select!` dropping this future mid-batch (Esc) can never leave a dangling
-        // `assistant.tool_calls` (strict gateways 400 on that). Real results overwrite the
-        // placeholders as they land inside `execute_calls`.
         let calls = turn.tool_calls.clone();
         cfg.exec_ctx.visual().begin_group();
         cfg.exec_ctx
@@ -3525,8 +2715,6 @@ where
             ));
         }
 
-        // Cache candidates only identify surviving history here. Filesystem validation happens at
-        // each read's boundary, after any preceding mutations; never inject a stale eager answer.
         let cache_candidates: Vec<_> = calls
             .iter()
             .map(|tc| {
@@ -3593,8 +2781,6 @@ where
             .collect();
         crate::core::recovery::set_phase(crate::core::recovery::RecoveryPhase::WaitingModel);
 
-        // The typed outcome was classified before hooks/truncation. A successful empty body is
-        // still a success; call identity is never mistaken for the body or error.
         if let Some(log) = runlog.as_mut() {
             use std::collections::hash_map::DefaultHasher;
             use std::hash::{Hash, Hasher};
@@ -3603,7 +2789,7 @@ where
                 tc.function.arguments.hash(&mut h);
                 let (result, error) = execution.log_result();
                 let _ = log.record(crate::agent::runlog::Event::Tool {
-                    seq: 0, // writer stamps the real seq
+                    seq: 0,
                     name: tc.function.name.clone(),
                     args_hash: h.finish(),
                     result,
@@ -3634,11 +2820,6 @@ where
             return Err(error);
         }
 
-        // The single attached document, not a filename observed in tool output, determines
-        // whether this run has a usable saved plan. Refresh after cache indices are recorded below.
-
-        // Settled actual mutations arm verification, including a delegated write followed by a
-        // failed child step. Denied/no-op calls without recorded changes do not arm it.
         for (call, execution) in calls.iter().zip(&executions) {
             proposal_applications.observe(cfg, registry, call, execution);
         }
@@ -3649,8 +2830,6 @@ where
                     .get(&call.function.name)
                     .is_some_and(|tool| execution.changed_workspace(tool))
         });
-        // A settled command may legitimately exit nonzero (e.g. a search with no matches).
-        // Its failure remains in the tool result; an unchanged tree has no build obligation.
         let shell_inputs_unchanged = calls.len() == 1
             && calls[0].function.name == "shell_run"
             && command_inputs
@@ -3664,13 +2843,7 @@ where
                 ctx.mark_render_changed();
             }
             made_any_edits = true;
-            // Fresh work invalidates any prior clean check — the gate must re-verify (W8).
             verify_passed = false;
-            // Remember WHERE this turn's edit landed so the verify gate typechecks that tree, not the
-            // process cwd. Take the target of the LAST edit whose result wasn't an error/no-op — the
-            // same successful-op filter `turn_made_edits` used. A named path yields its parent dir;
-            // `None` (e.g. `shell_run`)
-            // leaves the previous value, so the gate falls back to cwd only when nothing better exists.
             for (tc, execution) in calls.iter().zip(&executions) {
                 let Some(prepared) = execution.prepared.as_ref() else {
                     continue;
@@ -3693,18 +2866,9 @@ where
                     }
                 }
             }
-            // Record a verified phase only when actual edits remain since the last phase event.
             made_edits_in_phase = true;
         }
 
-        // ASYNC DIAGNOSTICS FOLD + HARNESS CHECK. (1) Post-edit diagnostics jobs that outran their
-        // own edit result (the edit no longer waits more than 300 ms for them) land on this turn's
-        // LAST tool result, callers included. (2) Once `harness_check_after_edits` successful edits
-        // have landed, the loop runs the project's fast check itself and appends the verdict, so
-        // the model does not spend a round-trip on `cargo check` before continuing; a pass latches
-        // `verify_passed` (the done gate then skips its own run), a failure is shown and the gate
-        // stays armed. Both ride an existing tool result: a fresh message here would sit between
-        // an assistant `tool_calls` and its results, which strict gateways reject.
         {
             let mut extra: Vec<String> = crate::agent::lsp::LSP
                 .take_ready_feedback()
@@ -3843,14 +3007,13 @@ where
             append_to_last_tool_result(&mut messages[base..], &extra);
         }
 
-        // A TODO transition is a real phase event, not evidence of verification or recovery.
         let phase_todos_after = crate::agent::todo::snapshot();
         if let Some(label) =
             crate::agent::todo::phase_boundary_crossed(&phase_todos_before, &phase_todos_after)
         {
             if let Some(log) = runlog.as_mut() {
                 let _ = log.record(crate::agent::runlog::Event::Note {
-                    seq: 0, // writer stamps the real seq
+                    seq: 0,
                     label: format!("phase: {label}"),
                     body: "TODO phase transition; verification is recorded separately".into(),
                 });
@@ -3859,11 +3022,6 @@ where
         }
         phase_todos_before = phase_todos_after;
 
-        // Remember this turn's file_read answers for the identical-re-read short-circuit. Only from
-        // turns with NO destructive call: a write in the same turn could have rewritten the file
-        // AFTER the read ran (reads precede the write barrier), and a fingerprint taken now would
-        // then attest to content the cached result does not show. Read-only turns — the dribble
-        // pattern this exists for — all record.
         let turn_has_write = calls.iter().any(|tc| {
             registry
                 .get(&tc.function.name)
@@ -3881,11 +3039,6 @@ where
                 let Ok(args) = parse_call_args(&tc.function.arguments) else {
                     continue;
                 };
-                // Both forms record: the single-path form as one (path, fingerprint) pair, the
-                // batch (`files:[…]`) form as one pair PER file — a later byte-identical repeat of
-                // the whole call is unchanged iff every file still matches. (The batch form used
-                // to be skipped outright, which made batched reads — the shape the coach pushes
-                // models toward — the one shape the short-circuit never helped.)
                 let mut raw_paths: Vec<&str> = Vec::new();
                 if let Some(files) = args.get("files").and_then(|v| v.as_array()) {
                     for f in files {
@@ -3939,22 +3092,14 @@ where
             }
         }
 
-        // A host-designated architect draft becomes saved only after its exact native write
-        // succeeds and a checked readback matches the logical ID. This is not a check waiver.
         architect::attach_saved_document(cfg, registry, &calls, &executions)?;
 
-        // All tool-result indices above are settled before replacing the plan lane. A tool may
-        // attach or rewrite the contract, so the next gates and model round need fresh bytes.
         plan_boundary = plan_boundary.wrapping_add(1);
         let plan_state = plan_refresh.refresh(plan_boundary, &plan_task, messages)?;
         if let Some(planning) = &mut planning {
             planning.observe_task(&plan_state);
         }
 
-        // BATCH-COACH: three consecutive turns that each made exactly ONE read-only retrieval call
-        // is the dribble pattern the system prompt already warns about — name it mid-run, where the
-        // habit is visible. A system nudge rides the NEXT request (zero extra round-trips), once
-        // per run.
         let is_read_lane = |name: &str| {
             matches!(
                 name,
@@ -3987,10 +3132,6 @@ where
             );
         }
 
-        // EVIDENCE / STALL GUARD: a turn is informative when it adds facts, changes the workspace, or
-        // completes todo work. Failures are keyed by (tool, normalized error class), deliberately not
-        // by args: changing arguments cannot disguise the same failure, while a genuinely different
-        // failure class records a ruled-out cause. Repeated success bytes are likewise not new facts.
         let discoveries = mcp::attach_discoveries(registry);
         if let Some(removed) = &discoveries {
             defs.retain(|def| {
@@ -4051,37 +3192,16 @@ where
                 novel
             };
         }
-        // Todo completion counts as evidence only when THIS turn wrote the list. The list is
-        // process-global, so reading it unconditionally would let an unrelated writer (another REPL
-        // path, or a parallel test) hand this run progress it never made. The baseline is refreshed
-        // either way, so ambient drift can't be banked and claimed by a later `todo_write`.
         let wrote_todos = calls.iter().any(|c| c.function.name == "todo_write");
         let todo_progress = stall.note_todo_done(todo_done_count()) && wrote_todos;
         let informative = edited_this_turn || learned || todo_progress;
         stall.observe(informative);
 
-        // Only new KNOWLEDGE ends a signature-divergence episode. An edit alone cannot: a repeated
-        // identical destructive call reports success each time and must still hard-stop. Its first
-        // novel result does clear the latch; subsequent identical bodies do not.
         if learned || todo_progress {
             nudged_sigs.clear();
         }
 
-        // Stop only after a warning has already been given and another turn still adds no evidence.
-        // There is no separate hard turn-count threshold: genuine evidence resets the episode.
         if stall.should_stop() {
-            // STALL RECOVERY: the ledger is right that the last few turns added nothing — but if the
-            // model's OWN plan still has open items, ending here abandons work it declared unfinished
-            // and reports a partial result as the answer. Spend one bounded recovery instead: reset
-            // the flat episode and hand back a turn that must change approach. Gated on an open todo
-            // list (evidence the work isn't done) and on the run not ALSO being in a signature loop,
-            // so a genuinely looping run still hard-stops. Budget-bounded: a run that goes flat again
-            // after this stops for real.
-            // The open-plan gate applies only where the process-global todo list belongs to THIS
-            // run (`enable_todo_poke`). A sub-agent leaves that false because the list it would
-            // read is its PARENT's — so for it the recovery is gated on the budget and the
-            // signature latch alone. Without this, a delegated child always hard-stopped on its
-            // third flat turn with no recourse, however large the task it was handed.
             let plan_still_open = !cfg.enable_todo_poke || todo::has_incomplete();
             if stall_recoveries < cfg.max_stall_recoveries
                 && nudged_sigs.is_empty()
@@ -4149,9 +3269,6 @@ where
             );
         }
 
-        // P0.2 / P0.3: after tools run, sample process-global todos for confidence spikes and
-        // low hill_climbable self-scores. Only the top-level list is visible here (ScopedTodo is
-        // private to sub-agents — their poke/gates stay off via config).
         if calls.iter().any(|c| c.function.name == "todo_write") {
             update_confidence_tracking(
                 &todo::snapshot(),
@@ -4170,7 +3287,6 @@ where
             }
         }
 
-        // P0.3 hill-climb: one-shot reframe + optional cadence remeasure (system nudges).
         if hill_climb_on {
             if !hill_climb_reframed {
                 hill_climb_reframed = true;
@@ -4202,11 +3318,6 @@ where
 
         iter += 1;
 
-        // CLARIFY YIELD: a `clarify` call this turn posed a question and PAUSED forward progress —
-        // stop and hand back to the user (their next message is the answer, re-entering this loop).
-        // Checked after the tool results are appended so `messages` is a valid, resumable history.
-        // Gated on a clarify call actually firing this turn (not just "is the cell non-empty") so a
-        // turn that never asked can't drain a stale value.
         if !goal_mode && calls.iter().any(|c| c.function.name == clarify::NAME) {
             if let Some(ask) = clarify::take_pending() {
                 return Ok(AgentOutcome {
@@ -4219,11 +3330,6 @@ where
             }
         }
 
-        // TODO RECITATION: on long runs, re-show the task list near the context TAIL every
-        // `todo_reminder_every` iterations — the model's recent-attention span is where goals
-        // stop drifting (the Manus "recitation" lesson). Replaced via push_nudge, never accreted;
-        // skipped on turns that already touched the list. Pairing-safe: inserted after the tool
-        // results, so assistant↔tool adjacency is untouched.
         if cfg.todo_reminder_every > 0
             && iter.saturating_sub(last_todo_reminder) >= cfg.todo_reminder_every
             && !calls.iter().any(|c| c.function.name == "todo_write")
@@ -4247,9 +3353,6 @@ where
                 last_todo_reminder = iter;
             }
         }
-
-        // The loop-boundary check above owns extension decisions. Keeping it out of the tool path
-        // ensures Done-gate continues cannot bypass the policy or fall through to synthesis early.
     }
 
     let final_text = synthesize_final(
@@ -4270,8 +3373,6 @@ where
     })
 }
 
-/// Spend one tool-free call on a best-effort answer. The reason prompt lives only on a throwaway
-/// clone; only a non-empty answer is appended to real history, preserving tool-call pairing.
 #[derive(Debug)]
 struct SynthesisOutcome {
     answer: Option<String>,
@@ -4344,17 +3445,8 @@ where
     SynthesisOutcome { answer, stop: None }
 }
 
-/// Hard cap on concurrent tool executions in a parallel run. Conservative for a single-binary
-/// CLI whose safe tools are I/O-bound (file reads, network fetches) — enough to overlap latency
-/// without oversubscribing. Not configurable in v1 (no measured need for a `--threads` flag).
 const MAX_PARALLEL: usize = 5;
 
-/// Wall-clock ceiling for one CONCURRENCY-SAFE (read-only) tool body — the executor's floor for
-/// tools that carry no timeout of their own (`file_read` on a dead network mount,
-/// `codebase_search` behind a wedged index lock). `AIZEN_TOOL_CALL_SECS`, clamped 30s..=3600s,
-/// default 600s: far above any healthy read, low enough that a hung one ends this run's turn
-/// instead of this run. Destructive tools are NOT under this ceiling — they run on the barrier
-/// path, where abandoning a body mid-write would lose its real outcome.
 fn safe_tool_ceiling() -> std::time::Duration {
     let secs = std::env::var("AIZEN_TOOL_CALL_SECS")
         .ok()
@@ -4371,10 +3463,6 @@ fn safe_tool_deadline(cfg: &AgentConfig) -> tokio::time::Instant {
         .map_or(ceiling, |d| d.min(ceiling))
 }
 
-/// A prepared delegated Task or reader Workflow has its own bounded wall policy. Giving it the generic ten-minute
-/// safe-tool observer would truncate even its initial twenty-minute window before adaptive grants
-/// could help. Freeze the observer once before launch, using the actual private dispatch contract;
-/// ordinary tools keep their existing ceiling and the parent's effective deadline always wins.
 fn prepared_tool_deadline(
     cfg: &AgentConfig,
     prepared: &tools::PreparedToolCall,
@@ -4390,27 +3478,10 @@ fn prepared_tool_deadline(
         .map_or(child, |parent| child.min(parent))
 }
 
-/// The pre-fill placeholder for a tool result whose call never completed (the turn future was
-/// dropped mid-batch by Esc). Honest AND pairing-valid — strict gateways accept the history.
 const INTERRUPTED_TOOL_PLACEHOLDER: &str = "error: interrupted before completion";
 const UNSETTLED_TOOL_SKIP: &str =
     "error: tool was not started because earlier worker effects remain unsettled";
 
-/// Execute a turn's tool calls, returning `(tool_call_id, result_text)` in ORIGINAL call order,
-/// writing each result into `sink` (the pre-filled placeholder messages, one per call) the moment
-/// it lands — so a dropped future loses at most the still-running calls, never a completed one.
-///
-/// BARRIER PARTITION (sequential observability preserved): walking the calls in order,
-/// consecutive parallel-safe calls form a concurrent run (windowed ≤ MAX_PARALLEL, each body on a
-/// `spawn_blocking` thread, raced against Esc); every destructive / non-concurrency-safe /
-/// unknown call is a BARRIER executed alone — cmd_guard + approval stay on THIS future (the
-/// approval prompt runs inside `block_in_place`, so the future is busy and un-droppable during
-/// it), and its body is awaited UN-raced (a destructive op's real outcome must be recorded).
-/// `[r1 r2 W r3 r4]` ⇒ {r1,r2} concurrent → W → {r3,r4} concurrent: a read after a write always
-/// observes post-write state, and writes keep their original relative order. Once a cancel is
-/// observed, every remaining call reports "cancelled" without executing — the results vec is
-/// always complete and position-aligned (deliberately NOT id-keyed: gateways emit duplicate/empty
-/// ids).
 #[cfg(test)]
 async fn execute_calls(
     registry: &ToolRegistry,
@@ -4623,16 +3694,10 @@ async fn execute_execution_calls_with_policy(
         calls.len(),
         "one pre-filled placeholder per call"
     );
-    // Eager starts from the streaming path, keyed by position — adopted instead of re-spawned.
-    // Their bodies ran quiet; the executor emits the trace at adoption and the result marker at
-    // landing so the UX is indistinguishable from a normal run.
     let mut adopted: std::collections::HashSet<usize> = std::collections::HashSet::new();
-    // The tool-call line `seq` opened at adoption, so the result can update THAT line in place.
     let mut adopted_seq: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
     let mut eager: std::collections::HashMap<usize, tools::StartedSafeCall> =
         eager.into_iter().collect();
-    // Intent planning does not bind filesystem state. Each body keeps the exact preparation
-    // made at its execution boundary; original provider calls remain untouched.
 
     let mut parsed = planned.to_vec();
     for prepared in &mut parsed {
@@ -4654,7 +3719,6 @@ async fn execute_execution_calls_with_policy(
         .iter()
         .zip(&parsed)
         .map(|(tc, args)| match (registry.get(&tc.function.name), args) {
-            // Unknown tool / bad args → barrier (the error string surfaces on the serial path).
             (Some(t), Ok(a)) => {
                 !t.is_destructive_prepared(a)
                     && !t.may_return_images(a)
@@ -4782,8 +3846,6 @@ async fn execute_execution_calls_with_policy(
                 batch.push((k, tool, prepared.clone()));
             }
             if !batch.is_empty() {
-                // Separate destructive admission: every frozen scope passes hooks/approval BEFORE
-                // any mutation launch. Do not put writers through the abandoning read watcher.
                 let end = i + batch.len();
                 let mut started = Vec::new();
                 let mut approved = Vec::new();
@@ -4889,7 +3951,6 @@ async fn execute_execution_calls_with_policy(
             }
         }
         if safe[i] {
-            // A concurrent run of consecutive safe calls, windowed at MAX_PARALLEL.
             let mut j = i;
             while j < n && safe[j] {
                 j += 1;
@@ -4938,7 +3999,6 @@ async fn execute_execution_calls_with_policy(
                             continue;
                         }
                     };
-                    // Preparation cannot widen the read-only scheduling grant.
                     if tool.is_destructive_prepared(&args)
                         || tool.may_return_images(&args.args)
                         || !tool.is_concurrency_safe_prepared(&args)
@@ -5020,10 +4080,8 @@ async fn execute_execution_calls_with_policy(
                     }
                     let out = record.outcome;
                     if adopted.contains(&k) && (!cfg.quiet || crate::ui::events::on()) {
-                        // Eager body ran quiet; close the line opened at adoption (matched by seq).
                         let seq = adopted_seq.get(&k).copied().unwrap_or(0);
                         if let Ok(args) = &parsed[k] {
-                            // Eager-adopted parallel body: no per-call wall-clock to attribute here.
                             let dispatch = cfg.exec_ctx.dispatch_label();
                             emit_prepared_tool_result(
                                 seq,
@@ -5045,7 +4103,6 @@ async fn execute_execution_calls_with_policy(
                     break 'windows;
                 }
             }
-            // Fill any slots of the run skipped by a mid-run cancel.
             for k in i..j {
                 if results[k].is_none() {
                     land(
@@ -5060,7 +4117,6 @@ async fn execute_execution_calls_with_policy(
             }
             i = j;
         } else {
-            // BARRIER: bind after earlier calls have completed, before approval or effects.
             let name = calls[i].function.name.as_str();
             if bind_at_boundary && parsed[i].is_ok() {
                 if let (Some(tool), Ok(intent)) = (registry.get(name), &planned[i]) {
@@ -5073,23 +4129,21 @@ async fn execute_execution_calls_with_policy(
             }
             let out = match &parsed[i] {
                 Err(e) => note_unrun_call(name, &serde_json::Value::Null, e.clone(), cfg).into(),
-                Ok(args) => match registry.get_arc(name) {
-                    None => note_unrun_prepared_call(
-                        name,
-                        args,
-                        format!("error: unknown tool '{name}'"),
-                        cfg,
-                    )
-                    .into(),
-                    Some(tool) => {
-                        match gate_prepared_and_approve(tool.as_ref(), args, cfg) {
+                Ok(args) => {
+                    match registry.get_arc(name) {
+                        None => note_unrun_prepared_call(
+                            name,
+                            args,
+                            format!("error: unknown tool '{name}'"),
+                            cfg,
+                        )
+                        .into(),
+                        Some(tool) => match gate_prepared_and_approve(tool.as_ref(), args, cfg) {
                             Some(denied) => {
                                 note_unrun_prepared_call(name, args, denied, cfg).into()
                             }
                             None => {
                                 let effect = tool.workspace_effect_prepared(args);
-                                // Only after approval: create pinned managed parents before resolving
-                                // the target lease or our stores create AIZEN_HOME as an ancestor.
                                 let mut baseline_effect = tools::ToolEffectState::Settled;
                                 let mut placement_error = unstarted_tool_error(cfg).map(str::to_owned)
                                 .or_else(|| if cfg.exec_ctx.native_scope().is_some() {
@@ -5099,15 +4153,11 @@ async fn execute_execution_calls_with_policy(
                                 }.err().map(|error| {
                                     format!("error: approved managed destination unavailable: {error}")
                                 }));
-                                // Discover lease and verification identity from the actual target,
-                                // never from the process cwd when the tool names another directory.
                                 let target_dir = tool.workspace_target_prepared(args);
                                 let resource_only = cfg.exec_ctx.native_scope().is_some()
                                     || builtin::plan_write_proof(args).is_some_and(|proof| {
                                         proof.check_prepared(&cfg.exec_ctx, args).is_ok()
                                     })
-                                    // Git changes acquire their own writer/background/registration
-                                    // leases inside the exact approved PreparedChange.
                                     || matches!(tool.name(), "native_owner_undo" | "git_change")
                                     || (args.delegation.is_some()
                                         && matches!(tool.name(), "task" | "workflow"));
@@ -5177,17 +4227,8 @@ async fn execute_execution_calls_with_policy(
                                 } else if additional_lease_error.is_some() {
                                     additional_lease_error
                                 } else if writer_lease.is_none() && needs_lease {
-                                    // The lane's own root, not the process cwd: `serve` runs lanes
-                                    // concurrently, so a cwd read here would take the lease on whichever
-                                    // directory another lane happened to be working in.
                                     let cwd =
                                         target_dir.clone().unwrap_or_else(|| cfg.effective_root());
-                                    // 15s, not 5: transient contention (another aizen instance, an
-                                    // autosave, the parallel test suite) must WAIT, not fail the edit
-                                    // with a lease error the user can't act on. Esc still interrupts —
-                                    // the cancel token is threaded into the wait loop.
-                                    // Under THIS run's scope: a delegated child (a descendant
-                                    // scope) reenters it, a sibling lane or dispatch waits.
                                     match crate::core::workspace_txn::WorkspaceWriterLease::acquire_scoped(
                                     &cwd,
                                     std::time::Duration::from_secs(15),
@@ -5213,8 +4254,6 @@ async fn execute_execution_calls_with_policy(
                                     )
                                 } else {
                                     let args = args.clone();
-                                    // A child's body is quiet on the transcript and loud on the JSON
-                                    // stream, where its calls are wanted and wear its label.
                                     let quiet = cfg.quiet && !crate::ui::events::on();
                                     let budgets = cfg.result_budgets();
                                     let cancel = cfg.cancel.clone();
@@ -5277,9 +4316,9 @@ async fn execute_execution_calls_with_policy(
                                     }
                                 }
                             }
-                        }
+                        },
                     }
-                },
+                }
             };
             if out.effect_state != tools::ToolEffectState::Settled {
                 cancelled = true;
@@ -5289,9 +4328,6 @@ async fn execute_execution_calls_with_policy(
         }
     }
 
-    // Settled pre-start failures (cancel/deadline, admission or worker-side guards) still close
-    // their own approval question. Never consume a live uncertain worker's token here: only its
-    // actual body may publish a start later. Normal body/refusal emission already took the token.
     if crate::ui::events::on() {
         for (k, prepared) in parsed.iter().enumerate() {
             if let (Ok(prepared), Some(outcome)) = (prepared, &results[k]) {
@@ -5321,12 +4357,6 @@ async fn execute_execution_calls_with_policy(
         .collect()
 }
 
-/// Did a destructive tool actually SUCCEED this turn? Arms the verify gate. A denied or errored
-/// edit (result starts with `error:`) changed nothing, so it must NOT arm — otherwise the gate
-/// would run a typecheck and blame the agent for pre-existing breakage. `results` is in `calls`
-/// order (the `execute_calls` contract).
-/// Successful edit-tool calls among this turn's results: an error, a no-op and a dry-run wrote
-/// nothing, so they do not count toward the harness check.
 #[cfg(test)]
 fn successful_edit_calls(calls: &[ToolCall], results: &[(String, String)]) -> usize {
     calls
@@ -5341,8 +4371,6 @@ fn successful_edit_calls(calls: &[ToolCall], results: &[(String, String)]) -> us
         .count()
 }
 
-/// The file a successful edit call named, absolute: `path` as given when absolute, else under
-/// `root`. `None` for calls without a `path` (a patch, a move).
 fn edit_target_file(
     root: &std::path::Path,
     args: &serde_json::Value,
@@ -5392,8 +4420,6 @@ fn prepared_edit_paths(
     }
 }
 
-/// Append `extra` blocks to the LAST tool result of `turn` (this turn's messages after the
-/// assistant turn). Nothing is inserted between an assistant `tool_calls` and its results.
 fn append_to_last_tool_result(turn: &mut [Message], extra: &[String]) {
     if extra.is_empty() {
         return;
@@ -5444,19 +4470,13 @@ fn turn_made_edits(
         let args =
             parse_call_args(&tc.function.arguments).unwrap_or_else(|_| serde_json::json!({}));
         if !t.workspace_effect(&args).mutates_workspace() || result.starts_with("error:") {
-            return false; // no workspace mutation effect, or a denied/errored op.
+            return false;
         }
-        // A write tool that no-op'd (target already held identical content) wrote nothing to disk,
-        // so it must not arm the verify gate (an unchanged tree can't have broken) — W16.
         if result.starts_with(crate::agent::builtin::NOOP_WRITE_PREFIX)
             || result.starts_with(crate::agent::builtin::DRY_RUN_PREFIX)
         {
             return false;
         }
-        // `shell_run` returns Ok("exit N\n…") even when the command FAILED (non-zero exit), so a
-        // failed destructive shell op would otherwise arm the gate and let pre-existing breakage be
-        // blamed on this turn. Only a clean `exit 0` counts as a real edit. (file_edit/file_write/
-        // file_edit returns Err → "error:" on failure, already excluded above.)
         if tc.function.name == "shell_run" {
             return result.starts_with("exit 0");
         }
@@ -5464,12 +4484,6 @@ fn turn_made_edits(
     })
 }
 
-/// Build the EAGER-START hook for the streaming path: a tool call whose arguments just finished
-/// streaming may start immediately iff it is parallel-safe AND every call before it in this
-/// response was too (the PREFIX rule — an eager read must never observably race a write that the
-/// barrier partition would have ordered before it) AND under the MAX_PARALLEL cap AND its args
-/// parse. Bodies run QUIET — mid-stream tool traces would garble the markdown renderer; the
-/// executor emits the standard trace at adoption time instead.
 pub fn eager_starter<'a>(
     registry: &'a ToolRegistry,
     cfg: &'a AgentConfig,
@@ -5483,21 +4497,9 @@ pub fn eager_starter<'a>(
         if barrier_hit.load(Relaxed) || unstarted_tool_error(cfg).is_some() {
             return None;
         }
-        // Eager execution is an OPTIMIZATION, never an obligation. Empty arguments here are almost
-        // always a fragment the accumulator has not finished filling, not the model's intent — and
-        // `parse_call_args` turns `""` into a valid `{}`, so running it would execute the tool with NO
-        // arguments and burn a whole round trip on `missing required string arg`. Skip the head start
-        // and let `execute_calls` run it with the complete arguments. NOTE: deliberately not setting
-        // `barrier_hit` — this call is fine, it is merely not ready yet, and tripping the barrier
-        // would strip the eager start from every call after it too.
         if tc.function.arguments.trim().is_empty() {
             return None;
         }
-        // REPAIR FIRST, then classify. `execute_calls` corrects argument-shape slips before it reads
-        // the arguments at all, so doing it here too is what keeps one call from taking two different
-        // behaviors depending on whether its arguments finished streaming early enough to be eligible
-        // for a head start (`{"message": …}` for a tool that wants `text` used to run repaired on the
-        // normal path and unrepaired here).
         let ok = prepare_call_args(registry, tc).ok().and_then(|(args, _)| {
             let tool = registry.get_arc(&tc.function.name)?;
             (!tool.is_destructive()
@@ -5506,19 +4508,14 @@ pub fn eager_starter<'a>(
             .then_some((tool, args))
         });
         let Some((tool, args)) = ok else {
-            // First unsafe/unknown/unparseable call = the barrier: nothing after it starts early.
             barrier_hit.store(true, Relaxed);
             return None;
         };
-        // Still missing a required argument AFTER repair ⇒ the call cannot succeed, and its only
-        // possible output is the instructional schema error. Leave that to `execute_calls`, which
-        // emits it with the normal tool trace, instead of racing to produce the same error quietly.
-        // Not a barrier (the call is malformed, not unsafe), so later calls keep their head start.
         if !tools::missing_required_strings(&tool.parameters(), &args).is_empty() {
             return None;
         }
         if started.fetch_add(1, Relaxed) >= MAX_PARALLEL {
-            return None; // over the cap: run normally at execution time
+            return None;
         }
         let prepared = tool.prepare_checked(&args, &cfg.exec_ctx).ok()?;
         if tool.is_destructive_prepared(&prepared) || !tool.is_concurrency_safe_prepared(&prepared)
@@ -5526,9 +4523,6 @@ pub fn eager_starter<'a>(
             barrier_hit.store(true, Relaxed);
             return None;
         }
-        // A delegated (read-only `task`) eager call gets the SAME alignment as the parallel
-        // launcher: its own cancellation token and an execution context clamped to the observer
-        // deadline, so an expired observer stops this child instead of leaving it running unnoticed.
         let deadline = prepared_tool_deadline(cfg, &prepared);
         let delegated = prepared.delegation.is_some();
         let turn_cancel = if delegated {
@@ -5579,16 +4573,10 @@ pub fn eager_starter<'a>(
     }
 }
 
-/// Parse a call's STRINGIFIED arguments; empty → `{}`. Pure — shared by the safety partition and
-/// both execution paths (parsed exactly once per call).
 fn parse_call_args(raw: &str) -> Result<serde_json::Value, String> {
     parse_call_args_traced(raw).map(|(v, _)| v)
 }
 
-/// `parse_call_args` plus a note when the strict parse failed and `lenient::repair_json_object`
-/// rescued it (trailing comma, raw newline in a string, brace cut by `max_tokens`, Python quotes).
-/// The note is traced by the executor so a repaired call is never silent; junk that no repair turns
-/// into an object keeps the strict error verbatim.
 fn parse_call_args_traced(raw: &str) -> Result<(serde_json::Value, Option<String>), String> {
     if raw.trim().is_empty() {
         return Ok((serde_json::json!({}), None));
@@ -5602,10 +4590,6 @@ fn parse_call_args_traced(raw: &str) -> Result<(serde_json::Value, Option<String
     }
 }
 
-/// Parse and repair one model tool call before any safety classification or execution. The repaired
-/// value is shared by the eager streaming path and the normal executor so a malformed-but-unambiguous
-/// call cannot take two different behaviors depending on whether its arguments finished streaming
-/// early.
 fn prepare_call_args(
     registry: &ToolRegistry,
     tc: &ToolCall,
@@ -5614,8 +4598,6 @@ fn prepare_call_args(
     let Some(tool) = registry.get(&tc.function.name) else {
         return Ok((args, json_note));
     };
-    // Image sources and reference IDs carry distinct authority. Never infer one from an alias,
-    // unwrap it from another object or coerce its value before the tool validates the request.
     if tool.may_return_images(&args) || tool.transmits_images(&args) {
         return Ok((args, json_note));
     }
@@ -5631,11 +4613,6 @@ fn prepare_call_args(
     }
 }
 
-/// The safety gate for a BARRIER call: the hard cmd_guard floor, then interactive approval.
-/// Returns `Some(feedback)` when refused/declined, `None` when cleared to run. MUST be called on
-/// the loop's own future (never inside `spawn_blocking`): the approval prompt runs via
-/// `block_in_place`, which keeps the future busy — the REPL's `select!` cannot drop it mid-prompt
-/// and orphan the pending approval (byte-identical semantics to the old serial path).
 const IMAGE_APPROVAL_ONCE: &str =
     "Only this invocation is approved; an existing file/tool grant does not approve model uploads.";
 
@@ -5714,8 +4691,6 @@ fn pre_tool_hook_in_body(tool: &dyn tools::Tool, prepared: &tools::PreparedToolC
         && tool.is_concurrency_safe_prepared(prepared)
 }
 
-/// Trusted REPL ingress only: an opaque legacy preparation still goes through the ordinary
-/// approval, worker, resource lease, native journal, CAS and readback path. Never reprepare here.
 pub(crate) async fn execute_human_plan_migration(
     prepared: tools::PreparedToolCall,
     ctx: crate::core::exec_ctx::ExecutionContext,
@@ -5802,8 +4777,6 @@ fn gate_prepared_and_approve(
     if !process_observation_or_cleanup(tool.name(), args)
         && process::check_background_effects().is_err()
     {
-        // The body returns the typed UnknownWorker outcome before any hook or effect. Do not
-        // stringify it into an ordinary approval refusal and lose settlement authority here.
         return None;
     }
     if let Err(error) = check_native_capability(&cfg.exec_ctx, tool, prepared) {
@@ -5831,14 +4804,7 @@ fn gate_prepared_and_approve(
         };
         return Some(format!("error: tool-image transmission unavailable: vision support is {state}. Capture-only (transmit:false) can still save pixels; no pixels were delivered for visual review."));
     }
-    // Shell commands pass the hard safety floor FIRST — before any `/yolo` bypass. A categorically
-    // catastrophic command (rm -rf /, mkfs, dd to a raw device, fork bomb, curl|sh) is refused with
-    // no override; `smart` mode may auto-clear a read-only command past the approval prompt.
     let mut smart_allow = false;
-    // Owned by the TOOL, not a name match here: `Tool::command_to_guard` is overridden by every
-    // tool that executes a model-supplied command (`shell_run`, `process start` — guarded
-    // identically so going background can't sidestep the floor). A hand-written match on two
-    // names used to fail OPEN for any future command-running tool.
     let guarded_command: Option<String> = tool.command_to_guard(args);
     if !cfg.exec_ctx.can_restore_workspace()
         && guarded_command
@@ -5847,11 +4813,6 @@ fn gate_prepared_and_approve(
     {
         return Some("error: delegated children cannot restore or undo workspace state; this command is refused before hooks or approval, including /yolo. Retain partial changes and report them to the coordinating parent.".into());
     }
-    // `network: true` is a CAPABILITY ESCALATION, not a normal argument: the sandbox denies child
-    // network by default (kernel-enforced where the platform can), so asking for it must always be
-    // visible. `smart` never auto-clears it (only read-only-shaped commands are auto-cleared, and a
-    // network grant is not read-only in effect); `/yolo` — which pre-authorizes prompts, nothing
-    // else — still lets it through, but the caution line is printed regardless.
     let network_requested = guarded_command.is_some()
         && args
             .get("network")
@@ -5896,9 +4857,6 @@ fn gate_prepared_and_approve(
             }
             cmd_guard::Verdict::Allow => smart_allow = cfg.approval_mode.approves_readonly_shell(),
             cmd_guard::Verdict::Caution(reason) => {
-                // A risky-but-legit git op (force-push, reset --hard, push to main, …). Surface the
-                // specific reason, then ALWAYS fall through to the approval prompt — `smart` must not
-                // auto-clear it (leave smart_allow false), so this can never be silently auto-run.
                 let line = format!(
                     "{} {}",
                     style("⚠ caution").color256(crate::ui::theme::WARN).bold(),
@@ -5910,13 +4868,9 @@ fn gate_prepared_and_approve(
         }
     }
 
-    // A network grant disqualifies the smart auto-clear: even a read-only-SHAPED command that
-    // asked for the network must be seen by the user (ask/smart) before it runs.
     if network_requested {
         smart_allow = false;
     }
-    // Hooks for safe readers run in the body, including exact readers admitted beside writers.
-    // Other calls run theirs here, after the hard floor and before approval, never twice.
     let mut hook_allow = false;
     if cfg.exec_ctx.permits_automation()
         && !pre_tool_hook_in_body(tool, prepared)
@@ -5931,13 +4885,11 @@ fn gate_prepared_and_approve(
             hooks::PreToolVerdict::Pass => {}
         }
     }
-    // A file/tool grant is not permission to transmit private pixels to a model. Media approval
-    // names the effective destination and bypasses ordinary tool-only grants and hook auto-allows.
     let media_approval = tool.may_return_images(args)
         && cfg.tool_image_policy == crate::llm::media::VisionPolicy::Supported
         && cfg.tool_image_destination.is_some();
+    let auto_approve = cfg.approval_mode.approves_all() || cfg.goal.is_some();
     if planning_write::is_human_migration(prepared) {
-        // This host-only operation never inherits yolo, a standing file_write grant or a hook allow.
         let Some(mut preview) = prepared_preview(tool, prepared) else {
             return Some("error: legacy migration requires its exact preview".into());
         };
@@ -5948,7 +4900,7 @@ fn gate_prepared_and_approve(
             );
         }
     } else if media_approval {
-        if !cfg.approval_mode.approves_all() {
+        if !auto_approve {
             let mut preview = prepared_preview(tool, prepared).unwrap_or(tools::ApprovalPreview {
                 title: tool.name().to_string(),
                 diff: None,
@@ -5965,14 +4917,8 @@ fn gate_prepared_and_approve(
                 return Some("error: the user declined this image transmission".into());
             }
         }
-    } else if tool.is_destructive_prepared(prepared)
-        && !cfg.approval_mode.approves_all()
-        && !smart_allow
-        && !hook_allow
+    } else if tool.is_destructive_prepared(prepared) && !auto_approve && !smart_allow && !hook_allow
     {
-        // A standing grant (the menu's `always for <tool> [under <dir>]`, or the project's
-        // `.aizen/approvals.json`) answers without asking — narrower than allow-all, and named
-        // in the transcript so an auto-approval is never silent.
         let target = tool.workspace_target_prepared(prepared);
         if let Some(g) = crate::core::approval::granted(tool.name(), target.as_deref()) {
             let line = format!(
@@ -5986,9 +4932,6 @@ fn gate_prepared_and_approve(
                 emit_trace(&line);
             }
         } else {
-            // Pre-flight: what the call WILL do, computed before it does anything — a patch
-            // for an edit, the full command and its cwd for a shell — so the user approves
-            // the change, not a basename. Computed only when a question is about to be asked.
             let preview = prepared_preview(tool, prepared);
             if !approve(
                 tool.name(),
@@ -6022,9 +4965,6 @@ fn reserve_visual_operation(
         .map(|e| format!("error: {e}"))
 }
 
-/// Select only explicitly requested evidence from one child namespace. Never relay user attachments
-/// or a discarded attempt's whole history; request caps apply before copying any payload.
-/// A bounded selector resolved by the controller, only within successful final-attempt outputs.
 pub(crate) const LATEST_CAPTURE_SELECTOR: &str = "@latest_capture";
 
 pub fn selected_evidence_images(
@@ -6081,8 +5021,6 @@ pub fn selected_evidence_images(
     selected
 }
 
-/// Called after successful live delivery, using exact occurrences from the request projector.
-/// Identical pixels in another record do not prove that record's evidence was transmitted.
 pub fn mark_projected_evidence(
     messages: &[Message],
     selected: &[crate::llm::media::ProjectedToolImage],
@@ -6119,8 +5057,6 @@ pub fn mark_projected_evidence(
     }
 }
 
-/// Credit only occurrences from the successful frozen wire request, never a fresh projection.
-/// Delivery proves request inclusion, not that the model understood the image.
 pub fn mark_image_delivery(
     messages: &[Message],
     receipt: &crate::llm::media::ImageDeliveryReceipt,
@@ -6195,28 +5131,16 @@ pub fn mark_image_delivery(
     }
 }
 
-/// The body of one tool call: trace → execute → result marker → truncate. Never panics upward
-/// (failures become feedback strings). This is the `spawn_blocking` payload — the existing tool
-/// bridges (`block_in_place` + `Handle::block_on`) work unchanged on blocking threads (pinned by
-/// `tools::tests::bridge_works_inside_spawn_blocking`).
-/// The per-kind result budgets a tool body is cut to, snapshotted from [`AgentConfig`] so the
-/// blocking executor threads carry four numbers instead of a config reference.
 #[derive(Clone, Copy, Debug)]
 pub struct ResultBudgets {
-    /// Everything not named below (`max_tool_result_chars`).
     pub default: usize,
-    /// Document tools cut by relevance, and the self-budgeted `file_read` safety net.
     pub fetch: usize,
-    /// Build/test/process logs (`max_log_result_chars`).
     pub log: usize,
-    /// Sub-agent and workflow reports (`max_delegate_result_chars`).
     pub delegate: usize,
-    /// Spill a raw result longer than this many bytes to the scratch dir (`0` = never).
     pub spill_over: usize,
 }
 
 impl AgentConfig {
-    /// The result budgets this config applies — see [`ResultBudgets`].
     pub fn result_budgets(&self) -> ResultBudgets {
         ResultBudgets {
             default: self.max_tool_result_chars,
@@ -6262,8 +5186,6 @@ fn run_prepared_tool_body(
     run_prepared_tool_body_cached(tool, prepared, quiet, budgets, image_destination, None)
 }
 
-/// Fixtures use the production capability, resource-lock, effect and journal path. This does not
-/// launch a worker or grant authority; callers must seat a real owner and use launch_prepared.
 #[cfg(test)]
 pub(crate) fn execute_owned_native_fixture_body(
     tool: std::sync::Arc<dyn tools::Tool>,
@@ -6312,8 +5234,6 @@ fn run_prepared_tool_body_cached(
     if let Err(error) = check_native_capability(&exec_ctx, tool.as_ref(), prepared) {
         return tools::ToolOutcome::failed(format!("error: {error}"));
     }
-    // Direct/eager callers may bypass the top-level run lease. Keep this actual body admitted
-    // through settlement too; a human transition must not race a checked synchronous operation.
     let _policy_admission = match exec_ctx
         .policy()
         .map(|_| exec_ctx.admit_policy())
@@ -6340,20 +5260,13 @@ fn run_prepared_tool_body_cached(
     if tool.recovery_effect(args) {
         crate::core::recovery::mark_side_effects_possible();
     }
-    // Open the tool-call line (mockup shape: `⚙ <name>   <target>`, digest filled in on completion).
-    // The `seq` ties the result back to this same line so retained updates it in place.
     let seq = if !quiet {
         emit_prepared_tool_call(tool.name(), prepared, dispatch_here().as_deref())
     } else {
         0
     };
     let started = std::time::Instant::now();
-    // Unrepairable missing arguments: answer with the SCHEMA rather than a bare "missing arg 'x'".
-    // The model's next call is only as good as what this string tells it, and the per-tool messages
-    // name the key without saying what the tool actually accepts or what it just sent. Checked here,
-    // at the one point every tool's execution passes through, so the improvement is uniform.
     let missing = tools::missing_required_strings(&tool.parameters(), args);
-    // Safe readers run their pre hook here; barrier calls already ran it ahead of approval.
     let hook_ctx = hooks::Context::here(quiet);
     let hook_denied = if exec_ctx.permits_automation()
         && pre_tool_hook_in_body(tool.as_ref(), prepared)
@@ -6386,8 +5299,6 @@ fn run_prepared_tool_body_cached(
             &missing,
         )))
     } else {
-        // Hooks and approval have completed. Resource ownership ends before post hooks, output
-        // formatting and spill storage; only the actual read/apply runs under these locks.
         (|| -> anyhow::Result<ToolObservation> {
             if tool.is_memory_provider() {
                 return tool.execute_prepared(prepared);
@@ -6456,9 +5367,6 @@ fn run_prepared_tool_body_cached(
             }) {
                 Ok(ToolObservation::text(cached))
             } else {
-                // Native writers and process tools invalidate at their actual commit/admission
-                // boundaries. An uninstrumented opaque writer must invalidate before invocation,
-                // including when its body later fails after applying partial effects.
                 if !self_managed
                     && matches!(
                         tool.workspace_effect_prepared(prepared),
@@ -6551,7 +5459,6 @@ fn run_prepared_tool_body_cached(
         out.push_str("\n[Tool image withheld: transmission was not approved for this effective endpoint/model; not visually reviewed.]");
     }
     let elapsed_ms = started.elapsed().as_millis() as u64;
-    // `post_tool` hooks read the raw result; what they say rides the result the model reads.
     let hook_note = if exec_ctx.permits_automation()
         && hook_denied.is_none()
         && effect_state == tools::ToolEffectState::Settled
@@ -6583,19 +5490,11 @@ fn run_prepared_tool_body_cached(
             dispatch_here().as_deref(),
         );
     }
-    // The TUI has drawn the full diff; the MODEL gets the removed lines, the `@@` anchor and a
-    // `+N lines` count per hunk, at most three hunks. The added text is what it just wrote — a
-    // ten-edit batch used to echo ~800 of its own lines back and hit the result cut. A dry-run
-    // preview keeps the whole diff: there the diff is the answer.
     let out = if is_edit_tool(tool.name()) && !out.starts_with(builtin::DRY_RUN_PREFIX) {
         compact_edit_diff(&out)
     } else {
         out
     };
-    // SPILL BEFORE THE CUT: a raw result past `spill_over` is written to the scratch dir in full,
-    // and the cut result below ends with the path — nothing the tool produced is lost, and the model
-    // fetches the part it needs with `file_read` instead of re-running the command. `file_read` is
-    // exempt: its file is already on disk and its own cut says how to ask for the rest.
     let spill_note = if budgets.spill_over > 0
         && out.len() > budgets.spill_over
         && !is_self_budgeted(tool.name())
@@ -6629,8 +5528,6 @@ fn managed_background_active() -> bool {
 }
 
 fn check_background_effects() -> anyhow::Result<()> {
-    // LSP and MCP stdio pool one sidecar admission gate, so they share one settlement charge: this
-    // single check covers both. Calling it twice would also double the bounded wait.
     crate::agent::mcp::check_startup_effects()?;
     crate::plugin::runtime::check_effects()?;
     crate::core::proctree::check_bounded_effects().map_err(|error| {
@@ -6659,20 +5556,9 @@ pub(crate) fn tool_error_effect_state(error: &anyhow::Error) -> tools::ToolEffec
     }
 }
 
-/// The per-kind budget cut for one raw result — see the comments on each arm.
 fn cut_result(name: &str, args: &serde_json::Value, out: &str, budgets: ResultBudgets) -> String {
     let max_chars = budgets.default;
     let max_fetch_chars = budgets.fetch;
-    // Relevance-aware truncation for the READ/FETCH tools whose output is a large document the model
-    // is scanning for specifics (W11/W22): keep the region matching the call's query keywords rather
-    // than a blind head+tail, and give it the LARGER `max_fetch_chars` budget so the reach layer's
-    // 20k fetch isn't halved to 4k before the relevant window is even chosen (the W22 double-cut).
-    // Non-failure only (an error string must survive verbatim — the model's error trail is how it
-    // recovers) and only for these tools (an edit diff / shell log is positional, not keyword-scored).
-    // Everything else keeps the exact old head+tail behavior at the standard budget.
-    // Logs and delegate reports have their own shapes and their own budgets; both apply to
-    // failures too — a failing `cargo test` IS the log the model needs whole, and a child that
-    // ended in `VerificationFailed` still reports what it found.
     if is_log_tool(name) {
         return truncate_log(out, budgets.log.max(max_chars));
     }
@@ -6683,50 +5569,28 @@ fn cut_result(name: &str, args: &serde_json::Value, out: &str, budgets: ResultBu
         let keywords = relevance_keywords(&relevance_query_from_args(args));
         return truncate_relevant(out, max_fetch_chars.max(max_chars), &keywords);
     }
-    // `file_read` budgets itself: `budget_view` / the ranged view cut inside the tool and say
-    // exactly which lines were left out and how to ask for them. A second cut here used to
-    // re-slice that contiguous window by keywords taken from the file PATH and hand the model a
-    // head + "…elided…" + keyword-window splice — text that does not exist in that order in the
-    // file, so an `old_string` copied across the seam never matched. The transport cap remains
-    // only as a safety net, far above anything the tool's own budget can produce.
     if is_self_budgeted(name) {
         return truncate_result(out, max_fetch_chars.max(max_chars) * 4);
     }
     truncate_result(out, max_chars)
 }
 
-/// Tools whose large output is a document scanned for specifics — relevance-trimming keeps the
-/// matching region instead of a blind head+tail. Edit/shell/memory tools are excluded (their
-/// output is positional or already digested), and so is `file_read`, which cuts itself (see
-/// [`is_self_budgeted`]).
 fn is_relevance_truncatable(name: &str) -> bool {
     matches!(name, "web_fetch" | "web_crawl" | "search_files")
 }
 
-/// Tools whose output is already cut to a budget INSIDE the tool, with a marker that names the
-/// omitted range and the call that fetches it. The loop must not cut them again: the tool's view
-/// is contiguous and the marker is only true if what surrounds it is exactly what the tool wrote.
 fn is_self_budgeted(name: &str) -> bool {
     matches!(name, "file_read")
 }
 
-/// Tools whose output is a LOG: the verdict is at the end and the first error is wherever the
-/// build put it, so the cut keeps both (see [`truncate_log`]).
 fn is_log_tool(name: &str) -> bool {
     matches!(name, "shell_run" | "process" | "git_inspect")
 }
 
-/// Tools whose output is a sub-agent's REPORT, structured in `## ` sections; cut by whole
-/// sections with the omitted ones named (see [`truncate_sections`]).
 fn is_delegate_tool(name: &str) -> bool {
     matches!(name, "task" | "workflow")
 }
 
-/// Cut a build/test/process log to `max` chars the way a developer reads one: the head (the
-/// command's banner, the first lines of context), the region around the FIRST error line the log
-/// contains, and a large tail (test summaries, "could not compile", the exit line all live at the
-/// end). A head-⅔/tail-⅓ cut lost the middle failures of a three-failure `cargo test` and kept
-/// twelve hundred chars of warnings instead. Without any error line the split is head ⅓ / tail ⅔.
 pub fn truncate_log(s: &str, max: usize) -> String {
     let n = s.chars().count();
     if n <= max {
@@ -6742,7 +5606,7 @@ pub fn truncate_log(s: &str, max: usize) -> String {
         )
         .expect("static regex")
     });
-    let markers = 96; // three elision markers
+    let markers = 96;
     let usable = max.saturating_sub(markers);
     let chars: Vec<char> = s.chars().collect();
     let take = |from: usize, len: usize| -> String {
@@ -6751,8 +5615,6 @@ pub fn truncate_log(s: &str, max: usize) -> String {
     let first_anchor = anchor.find(s).map(|m| s[..m.start()].chars().count());
     match first_anchor {
         Some(at) => {
-            // head ⅙ · error window ⅓ · tail ½ — the window is centred a little before the anchor
-            // so the lines that led to the error come with it.
             let head_len = usable / 6;
             let win_len = usable / 3;
             let tail_len = usable - head_len - win_len;
@@ -6789,16 +5651,11 @@ pub fn truncate_log(s: &str, max: usize) -> String {
     }
 }
 
-/// Cut a sub-agent report to `max` chars by WHOLE `## ` sections, in order, naming every section
-/// that did not fit — a reviewer's findings 4–9 are worth more than a byte-exact prefix of finding
-/// 4. A report with no section headers falls back to the head+tail cut at this larger budget.
 pub fn truncate_sections(s: &str, max: usize) -> String {
     let n = s.chars().count();
     if n <= max {
         return s.to_string();
     }
-    // Section = a `## ` header line and everything up to the next one; text before the first
-    // header is the preamble (usually the verdict line, always admitted first).
     let mut sections: Vec<(String, String)> = Vec::new();
     let mut cur_title = String::from("(preamble)");
     let mut cur = String::new();
@@ -6817,7 +5674,7 @@ pub fn truncate_sections(s: &str, max: usize) -> String {
     if sections.len() < 2 {
         return truncate_result(s, max);
     }
-    let reserve = 160 + sections.len() * 40; // the omission line
+    let reserve = 160 + sections.len() * 40;
     let budget = max.saturating_sub(reserve);
     let mut out = String::new();
     let mut used = 0usize;
@@ -6844,11 +5701,6 @@ pub fn truncate_sections(s: &str, max: usize) -> String {
     out
 }
 
-/// Pull the relevance-signal string from a call's args: the query/pattern/topic fields these tools
-/// take. `web_fetch`/`web_crawl` carry a URL (its path segments are decent keywords); `search_files`
-/// a `query`/`pattern`. A file `path` is deliberately NOT a signal: the words of a path say where
-/// a file lives, not what the model is looking for in it, and scoring lines by "src", "agent" and
-/// the file's own name kept the wrong region.
 fn relevance_query_from_args(args: &serde_json::Value) -> String {
     const KEYS: &[&str] = &["query", "pattern", "q", "search", "topic", "url"];
     let mut parts = Vec::new();
@@ -6860,16 +5712,6 @@ fn relevance_query_from_args(args: &serde_json::Value) -> String {
     parts.join(" ")
 }
 
-/// The event-anchor line for a tool call. When the tool maps to a human action ([`tool_action`]),
-/// it reads `◆ <verb + target> (tool_name)` — the verb+target in moonlight, the raw tool name
-/// parenthesised + dimmed, so the user sees *what* is happening at a glance and the exact tool only
-/// as a quiet footnote. Tools with no mapping fall back to the older `◆ name(salient-arg)` shape.
-/// The `◆` anchor is moonlight-silver here (the call is starting); the result corner `└` on the
-/// A one-shot styled string form of the call line (mockup shape `⚙ <name>   <target>`) — the raw
-/// tool name in its work-lane colour (matching the live transcript's `render_tool_row`), its
-/// salient target in dim silver. Used for the APPROVAL PROMPT (a single inline line), where
-/// there's no in-place digest to fill later. The live transcript uses the structured
-/// [`emit_tool_call`]/[`emit_tool_result`] pair instead, which right-aligns the digest.
 fn tool_call_line(name: &str, args: &serde_json::Value) -> String {
     let icon = tool_icon();
     let target = tool_target(name, args);
@@ -6889,13 +5731,6 @@ fn tool_call_line(name: &str, args: &serde_json::Value) -> String {
     }
 }
 
-/// Re-print a restored conversation into the scrolling transcript. `/sessions` restore only
-/// rehydrates `history` (so the model regains context) — the SCREEN stayed blank, which read as
-/// "nothing loaded". This replays each turn with the same surfaces a live turn uses: `❯ user`
-/// echoes, markdown-rendered assistant text, and `◆ tool` call lines + `└ result` digests. The
-/// system prompt at `[0]` is skipped (it's plumbing, not conversation). Tool-result messages carry
-/// only a `tool_call_id`, so we first index `id → tool name` from the assistant tool-calls to render
-/// each result under its originating tool.
 pub fn replay_transcript(msgs: &[crate::core::types::Message]) {
     use std::collections::HashMap;
     let decorate = crate::ui::tui::active()
@@ -6908,8 +5743,6 @@ pub fn replay_transcript(msgs: &[crate::core::types::Message]) {
             call_names.insert(c.id.clone(), c.function.name.clone());
         }
     }
-    // A restored call line and its result must share a `seq` so the digest lands on the same line
-    // under retained (matched by seq). Keyed by tool_call_id, populated as each call line replays.
     let mut call_seq: HashMap<String, u64> = HashMap::new();
     for m in msgs {
         match m.role.as_str() {
@@ -6919,8 +5752,6 @@ pub fn replay_transcript(msgs: &[crate::core::types::Message]) {
                     continue;
                 }
                 let echo = if body.is_empty() { "(image)" } else { body };
-                // Tint the whole echo line (not just the `❯`) so a restored user turn reads as
-                // clearly the user's voice — matching the live turn's accent-bold echo.
                 emit_trace(&format!(
                     "{} {}",
                     crate::ui::theme::accent("❯"),
@@ -6944,7 +5775,6 @@ pub fn replay_transcript(msgs: &[crate::core::types::Message]) {
             "tool" => {
                 let id = m.tool_call_id.as_deref().unwrap_or("");
                 let name = call_names.get(id).map(String::as_str).unwrap_or("tool");
-                // Re-parse the originating call's args for the target label; fall back to empty.
                 let args = msgs
                     .iter()
                     .flat_map(|mm| &mm.tool_calls)
@@ -6954,21 +5784,16 @@ pub fn replay_transcript(msgs: &[crate::core::types::Message]) {
                 let seq = call_seq.get(id).copied().unwrap_or(0);
                 emit_tool_result(seq, name, &args, m.content.as_deref().unwrap_or(""), None);
             }
-            _ => {} // system prompt + any other roles: not part of the visible conversation
+            _ => {}
         }
     }
 }
 
-/// Emit a trace line into the scroll region (sticky TUI) or stderr (plain / one-shot path).
 fn emit_trace(line: &str) {
-    // The JSON stream owns stdout: the line becomes a `trace` event, styling stripped.
     if crate::ui::events::on() {
         crate::ui::events::trace(line);
         return;
     }
-    // `retained_running()` (not just `active()`) so replay during a SUSPENDED dialoguer menu — e.g.
-    // restoring via `/sessions` — still routes into the render thread's buffer, which `resume`
-    // redraws from. Otherwise the trace would `eprintln!` onto the menu screen and be wiped.
     if crate::ui::tui::active() || crate::ui::tui::retained_running() {
         crate::ui::tui::emit_line(line);
     } else {
@@ -6976,8 +5801,6 @@ fn emit_trace(line: &str) {
     }
 }
 
-/// A safety notice about a call (`⛔ blocked`, `⚠ caution`, `⚠ network`): a `warning` event on
-/// the JSON stream, else the styled line on the transcript or stderr (unless `quiet`).
 fn emit_warning(kind: &str, plain: &str, styled: &str, quiet: bool) {
     if crate::ui::events::on() {
         crate::ui::events::warning(kind, plain);
@@ -6990,11 +5813,6 @@ fn emit_warning(kind: &str, plain: &str, styled: &str, quiet: bool) {
     }
 }
 
-/// A call that produced a result WITHOUT running its body — arguments that did not parse, an
-/// unknown tool, a gate refusal, an unavailable workspace lease — still owes the JSON stream its
-/// `tool_call` / `tool_result` pair, or a front-end would show a model that asked for a tool and
-/// heard nothing back. The transcript needs nothing extra: the gate already said why. Returns
-/// `out` unchanged so it can wrap the expression that produced it.
 fn note_unrun_call(name: &str, args: &serde_json::Value, out: String, cfg: &AgentConfig) -> String {
     note_unrun_call_with_identity(name, args, out, cfg, None)
 }
@@ -7022,7 +5840,6 @@ fn note_unrun_call_with_identity(
     identity: Option<&crate::ui::events::ApprovalIdentity>,
 ) -> String {
     if crate::ui::events::on() {
-        // On the loop's thread, so the label is the config's, not the thread's.
         let dispatch = cfg.exec_ctx.dispatch_label();
         let seq = emit_tool_call_with_identity(name, args, dispatch.as_deref(), identity);
         emit_tool_result_as(seq, name, args, &out, None, dispatch.as_deref());
@@ -7120,7 +5937,7 @@ pub(crate) fn approval_identity_fixture(
                 let prepared = tool.prepare_checked(&serde_json::json!({}), &cfg.exec_ctx)?;
                 if abandon {
                     let allowed = gate_prepared_and_approve(tool, &prepared, &cfg).is_none();
-                    drop(prepared); // Allowed, but this invocation never starts or lends its id.
+                    drop(prepared);
                     let seq =
                         emit_tool_call_as(tool.name(), &serde_json::json!({}), Some("unbound"));
                     emit_tool_result_as(
@@ -7135,7 +5952,7 @@ pub(crate) fn approval_identity_fixture(
                 }
                 if label == "cancelled" {
                     anyhow::ensure!(gate_prepared_and_approve(tool, &prepared, &cfg).is_none());
-                    cfg.cancel.cancel(); // Approval succeeded, but dispatch must not launch a body.
+                    cfg.cancel.cancel();
                 }
                 let call = ToolCall {
                     id: format!("call_{label}"),
@@ -7167,17 +5984,10 @@ pub(crate) fn approval_identity_fixture(
     })
 }
 
-/// [`emit_trace`] for tool bodies outside this module.
-///
-/// A long-running tool is the one place a *tool* legitimately needs the trace lane: `shell_run`'s
-/// slow-command note has to reach the same surface as the loop's own progress lines, or it would
-/// `println!` into a raw-mode TUI and be wiped by the next repaint.
 pub(crate) fn emit_trace_public(line: &str) {
     emit_trace(line);
 }
 
-/// The tool-call anchor icon — the moonlight cog `⚙` (matching the mockup), or empty when icons are
-/// off. Kept plain (no SGR) so the retained/classic renderer tints it as part of the line.
 fn tool_icon() -> &'static str {
     if crate::ui::icons::on() {
         "⚙"
@@ -7186,11 +5996,6 @@ fn tool_icon() -> &'static str {
     }
 }
 
-/// The compact TARGET shown after the raw tool name — a basename / host / clipped query, reusing the
-/// same salient-field extraction as [`tool_trace`] but WITHOUT a verb (the mockup shows the raw tool
-/// name + its target, e.g. `file_read   src/auth.rs`). Empty when there's nothing salient.
-/// A path as the user would type it: relative to the process cwd when under it, forward
-/// slashes, else as given. The approval header and the diff box title use it.
 fn rel_path_display(p: &str) -> String {
     let path = std::path::Path::new(p);
     let shown = if path.is_absolute() {
@@ -7216,8 +6021,6 @@ fn tool_target(name: &str, args: &serde_json::Value) -> String {
         "shell_run" | "bash" | "powershell" | "shell" => {
             shell_target(field("command").or_else(|| field("cmd")).unwrap_or(""))
         }
-        // The repo-relative path, not the basename: several `mod.rs` edits in one turn were
-        // indistinguishable in the header and the diff box.
         "file_write" | "write_file" | "file_edit" | "edit_file" | "apply_patch"
         | "symbol_replace" | "symbol_insert" => rel_path_display(
             field("path")
@@ -7256,14 +6059,9 @@ fn tool_target(name: &str, args: &serde_json::Value) -> String {
         n if n.ends_with("_search") || n == "search" => {
             first_line_clip(field("query").or_else(|| field("q")).unwrap_or(""), 40)
         }
-        // A sub-agent spawn is the ONE call whose target the user cannot infer from anywhere else:
-        // the child runs `quiet` for minutes and only its merged result comes back, so this line is
-        // the only place its subject ever appears. Falling through to the `_` arm below rendered a
-        // clip of escaped JSON (`{"prompt":"Investigate the retai…`) — the args dump, not a topic.
         "task" => subagent_target(args),
         "workflow" => workflow_target(args),
         _ => {
-            // Unknown tool: fall back to the salient-arg trace so nothing renders bare.
             let t = tool_trace(name, args);
             if t == compact_args(args) && args.as_object().map(|o| o.is_empty()).unwrap_or(true) {
                 String::new()
@@ -7274,11 +6072,6 @@ fn tool_target(name: &str, args: &serde_json::Value) -> String {
     }
 }
 
-/// The SUBJECT of a sub-agent dispatch — what it was sent to DO, in the caller's own words. The
-/// model's `label` tag first when it passed one (a deliberate short summary beats a clip of prose),
-/// else the opening line of the prompt. Deliberately excludes the WHO (role / specialist slug) so
-/// each caller can order the two for its own surface. Shared with `task_tool` so the spawn line and
-/// the `/workflows` board can never disagree about what a run is called.
 pub(crate) fn subagent_subject(args: &serde_json::Value, max: usize) -> String {
     let field = |k: &str| args.get(k).and_then(|v| v.as_str());
     let text = field("label")
@@ -7289,15 +6082,11 @@ pub(crate) fn subagent_subject(args: &serde_json::Value, max: usize) -> String {
     first_line_clip(text, max)
 }
 
-/// `⚙ task   <who> · <subject>`. Both halves earn their place: the slug/role says which sub-agent is
-/// running (a `reviewer` cannot edit; a `coder` can), the subject says what it was sent to do.
 fn subagent_target(args: &serde_json::Value) -> String {
     let field = |k: &str| args.get(k).and_then(|v| v.as_str());
     let who = field("agent")
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        // Mirrors `resolve_dispatch`: absent/blank `role` runs as `argus`, the safe read-only
-        // default — a dispatch that needs to write must say `daedalus` out loud.
         .or_else(|| field("role").map(str::trim).filter(|s| !s.is_empty()))
         .unwrap_or("argus");
     let subject = subagent_subject(args, 48);
@@ -7308,10 +6097,6 @@ fn subagent_target(args: &serde_json::Value) -> String {
     }
 }
 
-/// `⚙ workflow   <mode> · <n> tasks: <subject>, <subject>, …`. A bare count reads as one anonymous
-/// blob of work; the per-task subjects are what let the user tell the children apart while they run
-/// concurrently and silently. Only the first two fit on a line — `…` marks the rest, and `/workflows`
-/// lists them all.
 fn workflow_target(args: &serde_json::Value) -> String {
     let mode = args
         .get("mode")
@@ -7363,22 +6148,14 @@ fn workflow_target(args: &serde_json::Value) -> String {
     format!("{head}: {}{more}", subjects.join(", "))
 }
 
-/// Open a tool-call line (mockup shape `⚙ <name>   <target>`), returning the `seq` so the result can
-/// update the same line in place under retained. Shared by the serial + eager-adoption paths.
 fn emit_tool_call(name: &str, args: &serde_json::Value) -> u64 {
     emit_tool_call_as(name, args, dispatch_here().as_deref())
 }
 
-/// The delegated sub-agent whose call this thread is running — from the execution context the
-/// tool body was entered with (`exec_ctx::with_current`). `None` on the loop's own thread, which
-/// is why the sites that emit from there (an eager start adopted, a call that never ran) pass the
-/// label from their `cfg` instead of asking here.
 fn dispatch_here() -> Option<String> {
     crate::core::exec_ctx::current().and_then(|c| c.dispatch_label())
 }
 
-/// [`emit_tool_call`] with the dispatch label given. Only the JSON stream carries it: the
-/// transcript never showed a child's calls, and still does not.
 fn emit_tool_call_as(name: &str, args: &serde_json::Value, dispatch: Option<&str>) -> u64 {
     emit_tool_call_with_identity(name, args, dispatch, None)
 }
@@ -7538,11 +6315,7 @@ fn emit_tool_call_with_identity(
         crate::ui::events::tool_call(seq, name, args, &target, dispatch, identity);
         return seq;
     }
-    // The typed and ordinary tool rows share the same human action caption.
     set_tool_work_caption(name, args);
-    // A task/workflow dispatch under the retained UI feeds the collapsible sub-agents block instead
-    // of opening a tool row per spawn — the registry's `start()` already published the new row, so
-    // the seq must exist for the matching `emit_tool_result` but no row is drawn.
     let target = tool_target(name, args);
     let suppress_row = is_delegate_tool(name) && crate::ui::tui::retained_running();
     if !suppress_row {
@@ -7551,10 +6324,6 @@ fn emit_tool_call_with_identity(
     crate::ui::tui::tool_seq_alloc()
 }
 
-/// Close a tool-call line: compute the result digest (via [`summarize_result`]) and update the line
-/// opened by [`emit_tool_call`] in place (retained) or render it once (classic). Edits then push a
-/// boxed diff; a passing verify-context command gets no special box here (the verify gate emits its
-/// own green line). `seq` matches the [`emit_tool_call`] that opened this line.
 fn emit_tool_result(
     seq: u64,
     name: &str,
@@ -7565,7 +6334,6 @@ fn emit_tool_result(
     emit_tool_result_as(seq, name, args, out, elapsed_ms, dispatch_here().as_deref());
 }
 
-/// [`emit_tool_result`] with the dispatch label given (see [`emit_tool_call_as`]).
 fn emit_tool_result_as(
     seq: u64,
     name: &str,
@@ -7590,9 +6358,6 @@ fn emit_tool_result_as(
     }
     let target = tool_target(name, args);
     if is_delegate_tool(name) && crate::ui::tui::retained_running() {
-        // Under retained a task/workflow never opened a tool row (see `emit_tool_call_as`): the
-        // collapsible sub-agents block carries it. Still keep the result tail for `Ctrl-E` and
-        // re-publish the panel so the finished row's ✓/✗ shows up.
         crate::ui::tui::note_tool_body(seq, format!("{name} {target}"), out.to_string());
         crate::agent::orchestration::publish_panel();
         crate::ui::tui::set_work_caption("");
@@ -7611,9 +6376,6 @@ fn emit_tool_result_as(
     if ok && !out.trim_start().starts_with("error:") && is_edit_tool(name) {
         emit_edit_diff(&tool_target(name, args), out);
     }
-    // The concrete action is done; drop the caption back to the whimsical verb (empty string ⇒
-    // `work_verb`) so a quiet stretch between tools reads "Pondering…" rather than freezing on the
-    // last tool's action. A new tool call re-points it the moment it starts.
     crate::ui::tui::set_work_caption("");
 }
 
@@ -7630,9 +6392,6 @@ fn is_edit_tool(name: &str) -> bool {
     )
 }
 
-/// Count added / removed lines in a unified-diff-bearing result: lines beginning `+` / `-` at
-/// column 0. The `…(N more lines …)` cap notes begin with `…` and context lines with a space, so neither
-/// is miscounted.
 fn count_diff(out: &str) -> (usize, usize) {
     let (mut add, mut del) = (0usize, 0usize);
     for l in out.lines() {
@@ -7645,7 +6404,6 @@ fn count_diff(out: &str) -> (usize, usize) {
     (add, del)
 }
 
-/// Parse a `@@ -N[,c] +M[,c] @@` unified hunk header into `(N, M)`.
 fn parse_hunk_header(l: &str) -> Option<(usize, usize)> {
     let rest = l.strip_prefix("@@ -")?;
     let (old_part, rest) = rest.split_once(" +")?;
@@ -7654,19 +6412,10 @@ fn parse_hunk_header(l: &str) -> Option<(usize, usize)> {
     Some((num(old_part)?, num(new_part)?))
 }
 
-/// Emit a boxed diff preview for an edit result: the `^[-+]`-prefixed lines the unified
-/// `diff_preview` emitted, grouped into hunks by their `@@ -N +M @@` headers with the surrounding
-/// context lines kept — everything the side-by-side panes need (real gutter numbers, aligned
-/// context). A headerless output (an older tool shape) still shows, as bare `+`/`−` rows without
-/// numbers; context is only trusted INSIDE a numbered hunk (space-prefixed prose elsewhere in a
-/// result must not leak into the box). `path` is the edited target. The full diff still reaches
-/// the model; only this preview hits the screen. Under retained this is a framed box; classic
-/// re-renders the same box inline.
 fn emit_edit_diff(path: &str, out: &str) {
-    const MAX_CHANGED: usize = 12; // changed (±) rows shown across all hunks; context rides free
+    const MAX_CHANGED: usize = 12;
     let (adds, dels) = count_diff(out);
     if crate::ui::events::on() {
-        // The `tool_result` event already carries the diff text; this is its size.
         crate::ui::events::diff(path, adds, dels);
         return;
     }
@@ -7686,17 +6435,13 @@ fn emit_edit_diff(path: &str, out: &str) {
             continue;
         }
         if l.starts_with('…') {
-            continue; // `…(N more lines …)` cap note — elision, not the end of the diff section
+            continue;
         }
         let (kind, text) = match l.as_bytes().first() {
             Some(b'+') => (1u8, &l[1..]),
             Some(b'-') => (2u8, &l[1..]),
-            // Context is only meaningful inside a numbered hunk — a space-prefixed line anywhere
-            // else (edit summaries, LSP diagnostics) is prose, not diff.
             Some(b' ') if cur.as_ref().is_some_and(|h| h.start_old > 0) => (0u8, &l[1..]),
             _ => {
-                // A non-diff line after rows have been collected ends the diff section — anything
-                // later (the LSP feedback fold) must not be mistaken for more hunk rows.
                 if cur.as_ref().is_some_and(|h| !h.rows.is_empty()) || !hunks.is_empty() {
                     break;
                 }
@@ -7709,7 +6454,6 @@ fn emit_edit_diff(path: &str, out: &str) {
             }
             changed += 1;
             if cur.is_none() {
-                // Headerless output: one synthetic hunk, unknown position.
                 cur = Some(crate::ui::tui::DiffHunk {
                     start_old: 0,
                     start_new: 0,
@@ -7730,14 +6474,8 @@ fn emit_edit_diff(path: &str, out: &str) {
     crate::ui::tui::diff_box(path, adds, dels, hunks);
 }
 
-/// Hunks an edit result shows the model before the rest becomes a count.
 const COMPACT_DIFF_MAX_HUNKS: usize = 3;
 
-/// The model-facing form of an edit result: everything before the first `@@` header verbatim
-/// (the `edited …` line, batch summaries), then per hunk the header, context, removed lines and
-/// ONE `+N line(s)` row in place of the added text, at most [`COMPACT_DIFF_MAX_HUNKS`] hunks (the
-/// rest is summed), then everything after the diff section verbatim (the LSP feedback fold). A
-/// result with no `@@` header is returned unchanged.
 fn compact_edit_diff(out: &str) -> String {
     if !out.lines().any(|l| parse_hunk_header(l).is_some()) {
         return out.to_string();
@@ -7800,7 +6538,6 @@ fn compact_edit_diff(out: &str) -> String {
                 }
             }
             _ if l.starts_with('…') => {
-                // `…(N more lines added/removed)` — fold into the counts.
                 let n: usize = l
                     .trim_start_matches('…')
                     .trim_start_matches('(')
@@ -7822,7 +6559,6 @@ fn compact_edit_diff(out: &str) -> String {
                 }
             }
             _ => {
-                // The diff section is over (LSP feedback, prose): close it and copy the rest.
                 flush_added(&mut res, &mut pending_added);
                 if hidden_hunks > 0 {
                     res.push(format!(
@@ -7845,11 +6581,6 @@ fn compact_edit_diff(out: &str) -> String {
     res.join("\n")
 }
 
-/// Build the `⎿` summary for a tool result, returning `(ok, text)` (`ok=false` → coloured as a
-/// failure). Parses the tool's OWN returned string — no `Tool` trait change — minting a concise
-/// label for the high-traffic tools and reusing the tool's own one-line header where it
-/// already reads well (LSP `N reference(s)`, `search_files` `N match(es) in M file(s)`, `web_crawl`,
-/// `todo_write`).
 fn summarize_result(name: &str, out: &str) -> (bool, String) {
     let trimmed = out.trim_start();
     if let Some(reason) = trimmed.strip_prefix("error:") {
@@ -7899,7 +6630,6 @@ fn summarize_result(name: &str, out: &str) -> (bool, String) {
             }
         }
         "file_write" | "write_file" => {
-            // out first line = "created <path> (N line(s))" | "overwrote <path> (N line(s))"
             let verb = if first.starts_with("overwrote") {
                 "overwrote"
             } else {
@@ -7909,8 +6639,6 @@ fn summarize_result(name: &str, out: &str) -> (bool, String) {
             (true, format!("{verb} {path}"))
         }
         "file_move" | "move_file" | "rename_file" | "file_rename" => {
-            // out first line = "moved <kind> <from> → <to>"; surface it verbatim (it's already a
-            // tidy one-liner), sans any trailing detail.
             (true, first.trim_start_matches("moved ").to_string())
         }
         "memory_search" => {
@@ -7945,10 +6673,6 @@ fn summarize_result(name: &str, out: &str) -> (bool, String) {
                 (true, format!("{} chars", out.chars().count()))
             }
         }
-        // A loaded skill's body is the tool's RESULT, not its outcome: printing it above the turn
-        // buried the conversation under the skill's own instructions (name, when, entry, resources,
-        // then the whole procedure). The digest names what was loaded; the body stays in history and
-        // opens with Ctrl-E.
         "skill_load" => {
             let name = out
                 .lines()
@@ -7965,9 +6689,6 @@ fn summarize_result(name: &str, out: &str) -> (bool, String) {
                 (true, format!("skill loaded · {name}"))
             }
         }
-        // Everything else already returns a good one-line header (`N reference(s)`,
-        // `N match(es) in M file(s):`, `crawled N page(s) → M URL(s)`, `todo list updated: …`) —
-        // reuse it verbatim (sans a trailing ':').
         _ => {
             let f = out.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
             if f.is_empty() {
@@ -7979,37 +6700,14 @@ fn summarize_result(name: &str, out: &str) -> (bool, String) {
     }
 }
 
-/// Order-insensitive signature of a turn's tool calls, for divergence detection. Arguments are
-/// canonicalized (object keys sorted recursively, insignificant whitespace removed) so a
-/// reformatted-JSON or key-reordered repeat of the same call collapses to one signature (W2).
-/// Pagination fields (e.g. file_read's start/end) are DELIBERATELY kept: a different read window is
-/// different work; a re-read returning identical bytes is caught by the content-novelty thrash guard
-/// instead (stripping them would flag legit sequential paging as divergence).
-/// One remembered `file_read` answer for the identical-re-read short-circuit: enough to prove
-/// "this exact call, against this exact file content, already answered — and its answer is still
-/// verbatim in history". All legs must hold; any miss falls back to a normal read. A false
-/// negative costs nothing, a false positive would starve the model of content it needs — so every
-/// check is byte-level.
 #[derive(Clone)]
 struct ReadCacheEntry {
-    /// Resolved on-disk path(s) with the fingerprint of the bytes the cached result described —
-    /// one pair for the single-path form, one per entry for the `files:[…]` batch form (every
-    /// file must still match for the whole call to count as unchanged). Recorded only from turns
-    /// with NO destructive call, so each fingerprint provably equals the content at read time
-    /// (nothing in the same turn could have rewritten the file between the read and the record).
     files: Vec<(std::path::PathBuf, crate::core::persist::FileFingerprint)>,
-    /// The requested line window per file, aligned with `files` (see [`read_windows`]) — kept
-    /// so the context pack can say `path:start-end`, not just `path`. The key's canonical
-    /// args are NOT JSON (keys unquoted), so this is recorded here, not re-parsed from there.
     windows: Vec<ReadWindow>,
-    /// Where the result message sat when recorded — revalidated against id+len+prefix below, so a
-    /// shifted (compacted) or blanked (evicted) history can never false-match.
     msg_index: usize,
     call_id: String,
     result_chars: usize,
     result_prefix: String,
-    /// Insertion order, so "the newest N reads in a scope" is well-defined — the context
-    /// pack hands a delegated child the parent's most recent reading list.
     seq: u64,
 }
 
@@ -8030,8 +6728,6 @@ fn unchanged_read_result(
     }
     for (raw, (path, expected)) in paths.iter().zip(&entry.files) {
         let resolved = builtin::confine(root, raw, true).ok()?;
-        // A new explicit observation requirement needs a native delivery receipt, not a cache
-        // acknowledgement referring to an earlier turn. The native read owns that receipt.
         if crate::core::exec_ctx::current()
             .is_some_and(|ctx| ctx.capture_task_observation(&resolved, root).is_some())
         {
@@ -8061,13 +6757,6 @@ fn unchanged_read_result(
 
 static READ_CACHE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The short-circuit store, process-global and keyed by `{scope}\u{1f}{canonical args}` so it
-/// SURVIVES the loop that recorded it: history persists across user turns, but the cache used to be
-/// a loop local — turn 2 re-reading a file from turn 1 always paid full price, which is exactly the
-/// pattern the feature exists for. Safe globally because every hit re-proves itself at use time
-/// against the CURRENT history and the CURRENT file bytes; a stale entry from any other loop or
-/// scope simply misses. Scoped by `exec_ctx.resource_scope()` (conversation id for top-level turns,
-/// a derived id per delegated child) so a sub-agent's recordings never collide with its parent's.
 fn read_cache_store() -> &'static std::sync::Mutex<std::collections::HashMap<String, ReadCacheEntry>>
 {
     static STORE: std::sync::OnceLock<
@@ -8091,13 +6780,11 @@ fn read_cache_get(key: &str) -> Option<ReadCacheEntry> {
 fn read_cache_insert(key: String, entry: ReadCacheEntry) {
     let mut map = read_cache_store().lock().unwrap_or_else(|e| e.into_inner());
     if map.len() >= 512 {
-        map.clear(); // bounded; a dropped entry only costs a re-read
+        map.clear();
     }
     map.insert(key, entry);
 }
 
-/// Drop every entry recorded under `scope` — the compaction path calls this when it rebuilds
-/// history, because the msg_index leg of those entries' proof dies with the rebuild.
 fn read_cache_clear_scope(scope: &str) {
     let prefix = format!("{scope}\u{1f}");
     read_cache_store()
@@ -8106,13 +6793,8 @@ fn read_cache_clear_scope(scope: &str) {
         .retain(|k, _| !k.starts_with(&prefix));
 }
 
-/// The line window a `file_read` call asked for: `(start, Some(end))` for a ranged read,
-/// `(start, None)` for one that ran to the end of the file, `None` for a whole-file read.
 pub(crate) type ReadWindow = Option<(usize, Option<usize>)>;
 
-/// The line window a `file_read` call asked for, per file: `(start, Some(end))` for a ranged
-/// read, `(start, None)` for one that ran to the end of the file, `None` for a whole-file read.
-/// One entry per `files:[…]` item for the batch form, one for the single-path form.
 fn read_windows(args: &serde_json::Value) -> Vec<ReadWindow> {
     let window = |v: &serde_json::Value| -> ReadWindow {
         let start = v.get("start").and_then(|x| x.as_u64()).map(|n| n as usize);
@@ -8128,9 +6810,6 @@ fn read_windows(args: &serde_json::Value) -> Vec<ReadWindow> {
     }
 }
 
-/// The locations recorded in `scope`'s read cache, newest first: `(resolved path, line window)`
-/// per file — the parent's own reading list, which `context_pack` hands to a delegated child.
-/// The batch `files:[…]` form yields one row per file; duplicates collapse.
 pub(crate) fn read_cache_recent(scope: &str, max: usize) -> Vec<(std::path::PathBuf, ReadWindow)> {
     let prefix = format!("{scope}\u{1f}");
     let mut rows: Vec<(u64, std::path::PathBuf, ReadWindow)> = Vec::new();
@@ -8149,7 +6828,6 @@ pub(crate) fn read_cache_recent(scope: &str, max: usize) -> Vec<(std::path::Path
             }
         }
     }
-    // Stable sort: files of one batch read keep their spec order under the same seq.
     rows.sort_by_key(|r| std::cmp::Reverse(r.0));
     let mut out: Vec<(std::path::PathBuf, ReadWindow)> = Vec::new();
     for (_, path, w) in rows {
@@ -8179,8 +6857,6 @@ fn turn_signature(calls: &[ToolCall]) -> String {
     sigs.join("|")
 }
 
-/// Whitespace/key-order-independent rendering of a JSON value (keys sorted recursively — does NOT
-/// depend on serde_json's `preserve_order` feature).
 fn canonical_json(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::Object(m) => {
@@ -8202,8 +6878,6 @@ fn canonical_json(v: &serde_json::Value) -> String {
     }
 }
 
-/// Canonical, stable rendering of one call's raw argument string. Unparseable args fall back to the
-/// old trimmed form so nothing regresses for tools with odd argument encodings.
 fn canonical_args(raw: &str) -> String {
     match serde_json::from_str::<serde_json::Value>(raw) {
         Ok(v) => canonical_json(&v),
@@ -8211,9 +6885,6 @@ fn canonical_args(raw: &str) -> String {
     }
 }
 
-/// Does `s0` (the current turn signature) complete an A,B,A,B 2-cycle against the recent ring
-/// (newest at the back)? The two alternating signatures must differ, keeping this disjoint from the
-/// immediate-repeat (A,A) case.
 fn is_two_cycle(recent: &std::collections::VecDeque<String>, s0: &str) -> bool {
     let n = recent.len();
     if n < 3 {
@@ -8223,8 +6894,6 @@ fn is_two_cycle(recent: &std::collections::VecDeque<String>, s0: &str) -> bool {
     s0 == s2.as_str() && s1 == s3 && s0 != s1.as_str()
 }
 
-/// Evidence observed during one agent run. `flat` counts only consecutive turns that added no key;
-/// it is not a failure/iteration budget. A warning is required before an evidence-flat stop.
 struct StallLedger {
     success: std::collections::HashSet<u64>,
     failures: std::collections::HashSet<u64>,
@@ -8280,11 +6949,6 @@ impl StallLedger {
         self.nudged = true;
     }
 
-    /// Clear the flat episode after a bounded stall RECOVERY (see `max_stall_recoveries`): the run
-    /// gets a clean slate to try a different approach on. `nudged` resets too, so the next flat
-    /// episode re-earns its warning before it can stop the run — the warn-then-stop contract holds
-    /// per episode. The success/failure key sets are deliberately kept: they are the memory of what
-    /// has already been ruled out, and forgetting them would let a re-read masquerade as new evidence.
     fn recover(&mut self) {
         self.flat = 0;
         self.nudged = false;
@@ -8306,8 +6970,6 @@ fn todo_done_count() -> usize {
         .count()
 }
 
-/// Collapse volatile details while preserving the actual error wording. Runs of digits, hex IDs,
-/// and path-shaped tokens vary across retries without representing a different cause.
 fn error_class(body: &str) -> String {
     let mut out = String::with_capacity(body.len());
     let chars: Vec<char> = body.chars().collect();
@@ -8355,8 +7017,6 @@ fn path_token_start(chars: &[char], i: usize) -> bool {
             && matches!(chars[i + 2], '/' | '\\'))
 }
 
-/// Stable in-process hash of a string (std only). Values live only within one run, so
-/// DefaultHasher's lack of cross-version stability is irrelevant; storing u64 bounds memory.
 fn hash_str(s: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -8364,21 +7024,10 @@ fn hash_str(s: &str) -> u64 {
     h.finish()
 }
 
-/// Flat per-message envelope estimate (role name + JSON framing), in tokens.
 const MSG_OVERHEAD_TOK: usize = 4;
-/// Flat estimate per attached vision image. The real cost is provider-side (encoder-dependent);
-/// a modest constant beats counting zero for a multi-MB attachment.
 const IMAGE_TOK: usize = 768;
 
-/// Rough token estimate (chars/4, no tokenizer dep) over EVERYTHING a message actually puts on
-/// the wire: content, tool-call payloads (name + arguments + ~24 chars of call envelope), plus
-/// flat per-message / per-image overheads. The old content-only estimate systematically
-/// under-counted tool-heavy turns (a `file_edit` turn carries the whole diff in `arguments` with
-/// `content: null`), so the 60/80/90% context guards fired late. Shared with `main.rs`'s
-/// `session_tokens` so the mid-loop guard and the HUD agree on size.
 pub fn estimate_message_tokens(m: &Message) -> usize {
-    // One counter, one division: the weighting lives in `core::tokens` (CJK, combining marks and
-    // precomposed Vietnamese count 1/1.8 each; ASCII stays exactly chars/4).
     let mut n = crate::core::tokens::Counter::default();
     if let Some(c) = &m.content {
         n.add(c);
@@ -8398,15 +7047,10 @@ pub fn estimate_message_tokens(m: &Message) -> usize {
             * IMAGE_TOK
 }
 
-/// Sum of [`estimate_message_tokens`]. Callers comparing against the context window must ADD the
-/// per-request tool-schema overhead (`estimate_defs_tokens` / `schema_overhead_tokens`) — the
-/// schemas ride on every request but live in no message.
 fn estimate_tokens(messages: &[Message]) -> usize {
     messages.iter().map(estimate_message_tokens).sum()
 }
 
-/// Context guards count the outgoing view, not retained images the wire will omit. Synthetic
-/// observations and the task capsule remain request-only; base64 is not counted as prose tokens.
 fn estimate_request_tokens(messages: &[Message], cfg: &AgentConfig) -> usize {
     let total = crate::llm::media::estimate_request_tokens(
         messages,
@@ -8421,12 +7065,8 @@ fn estimate_request_tokens(messages: &[Message], cfg: &AgentConfig) -> usize {
     )
 }
 
-/// The most recent tool-schema overhead estimate, published by the loop for `main.rs`'s HUD /
-/// auto-compact so both sides agree on request size (0 before the first loop run).
 static SCHEMA_OVERHEAD_TOK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Per-request tool-schema cost: the serialized JSON through the shared estimator. Computed once
-/// per loop run (the defs don't change mid-run) and published to a process-global for the HUD.
 pub fn estimate_defs_tokens(defs: &[ToolDef]) -> usize {
     let tok = serde_json::to_string(defs)
         .map(|s| crate::core::tokens::estimate_str(&s))
@@ -8435,22 +7075,15 @@ pub fn estimate_defs_tokens(defs: &[ToolDef]) -> usize {
     tok
 }
 
-/// Read back the last published tool-schema overhead (see [`estimate_defs_tokens`]).
 pub fn schema_overhead_tokens() -> usize {
     SCHEMA_OVERHEAD_TOK.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Anchor from the provider's REAL usage report: `tokens` = billed prompt tokens at the last
-/// usage-reporting call, `est_at` = our estimate of that same request. Guards then track growth
-/// with the estimate DELTA on top of the real base — far more accurate than chars/4 alone for
-/// code-heavy or non-English content.
 struct RealAnchor {
     tokens: usize,
     est_at: usize,
 }
 
-/// Effective context size for the guards: the real anchor plus estimated growth since it, or the
-/// plain estimate when the provider never reported usage.
 fn effective_tokens(est_now: usize, anchor: Option<&RealAnchor>) -> usize {
     match anchor {
         Some(a) => a.tokens + est_now.saturating_sub(a.est_at),
@@ -8458,13 +7091,10 @@ fn effective_tokens(est_now: usize, anchor: Option<&RealAnchor>) -> usize {
     }
 }
 
-/// Sanity clamp before trusting a provider-reported prompt size: some gateways report cumulative
-/// or tool-exclusive numbers; anything outside `[est/4, est*4]` is discarded as garbage.
 fn accept_anchor(real: usize, est: usize) -> bool {
     real >= est / 4 && real <= est.saturating_mul(4)
 }
 
-/// Compact token count for trace lines: `12.4K` / `300`.
 fn fmt_tok(n: u64) -> String {
     if n >= 1000 {
         format!("{:.1}K", n as f64 / 1000.0)
@@ -8473,30 +7103,19 @@ fn fmt_tok(n: u64) -> String {
     }
 }
 
-/// The placeholder a cleared tool result is collapsed to — tells the model it can re-fetch.
 const CLEARED_TOOL_PLACEHOLDER: &str =
     "[earlier tool output cleared to conserve context — re-run the tool if you need it again]";
 
-/// Suffix marking a trimmed FAILURE result. Doubles as the idempotency sentinel — a body ending
-/// with it is never re-trimmed.
 const FAILED_TOOL_TRIM_SUFFIX: &str =
     " …[failure detail trimmed to conserve context — the error still stands; re-run for the full output]";
 
-/// What one clearing pass did (drives the trace line; fields also assert cleanly in tests).
 #[derive(Debug, Default, PartialEq)]
 pub struct ClearStats {
     pub chars_reclaimed: usize,
-    /// Successes blanked to [`CLEARED_TOOL_PLACEHOLDER`].
     pub cleared: usize,
-    /// Failures reduced to first line + [`FAILED_TOOL_TRIM_SUFFIX`].
     pub failures_trimmed: usize,
 }
 
-/// Registry-aware failure check (W12): a tool may DEFINITIVELY classify its own result via
-/// [`tools::Tool::result_is_error`] (an MCP/custom tool that returns `Ok(...)` on a logical
-/// failure, so the model sees the detail). When the tool declines (`None`) — the common case —
-/// fall back to the generic [`is_failure_result`] heuristic. Used by the progress/thrash guard so
-/// a self-declared-failed result never counts as "new content" progress.
 fn result_is_failure(registry: &ToolRegistry, tool_name: &str, content: &str) -> bool {
     if let Some(t) = registry.get(tool_name) {
         if let Some(verdict) = t.result_is_error(content) {
@@ -8506,15 +7125,10 @@ fn result_is_failure(registry: &ToolRegistry, tool_name: &str, content: &str) ->
     is_failure_result(content)
 }
 
-/// A tool result that represents a FAILURE the model must keep seeing: an `error:`-prefixed
-/// feedback string (unknown tool / bad args / tool error / denied approval) or a `shell_run`
-/// result whose exit code is nonzero. Blanking failures teaches the model to repeat them —
-/// its own error trail is how it stops making the same mistake (the Manus lesson).
-fn is_failure_result(content: &str) -> bool {
+pub(crate) fn is_failure_result(content: &str) -> bool {
     if content.starts_with("error:") {
         return true;
     }
-    // shell_run convention: results start "exit N\n…" (builtin.rs) — nonzero N is a failure.
     if let Some(rest) = content.strip_prefix("exit ") {
         let code: String = rest
             .chars()
@@ -8525,23 +7139,10 @@ fn is_failure_result(content: &str) -> bool {
     false
 }
 
-/// How many emergency shrinks one run may spend before a context overflow is surfaced as the
-/// error it is. One was a single shot: the second overflow of a long run failed with evictable
-/// bodies still in the transcript. Each shrink halves what is left, so three is plenty — and
-/// `emergency_overflow_shrink` returning `false` (nothing left to evict) ends it sooner.
 const MAX_OVERFLOW_SHRINKS: usize = 3;
 
-/// Consecutive auto-compaction failures before the cadence latch arms anyway (see the loop).
 const COMPACT_FAILURES_BEFORE_LATCH: usize = 2;
 
-/// EMERGENCY OVERFLOW SHRINK — the recovery behind [`crate::llm::client::ApiErrorKind::ContextOverflow`].
-///
-/// The provider just rejected the request as too big, which means the chars/4 estimate that arms
-/// the ordinary clearing guard under-counted (code and non-Latin text both do this). Evict stale
-/// tool-result bodies down to HALF the window — or half the current size when the window is
-/// unknown — so the retry has real headroom rather than shaving just under a boundary the
-/// estimate cannot see. Returns whether anything was actually reclaimed; `false` means shrinking
-/// cannot save this run and the caller must surface the error.
 fn emergency_overflow_shrink(
     messages: &mut [Message],
     cfg: &AgentConfig,
@@ -8563,17 +7164,6 @@ fn emergency_overflow_shrink(
     stats.cleared + stats.failures_trimmed > 0
 }
 
-/// Batch-evict stale tool-result bodies until the running estimate (messages + `schema_overhead`)
-/// reaches `target_tokens` — oldest-first and ERROR-AWARE. One BIG infrequent mutation instead of
-/// a per-turn trickle, because every mid-history rewrite invalidates the provider's prompt cache
-/// from that byte onward.
-///
-/// Pass 1 blanks bulky SUCCESSES (> `min_chars`) to [`CLEARED_TOOL_PLACEHOLDER`]. Pass 2 — only
-/// when successes alone can't reach the floor — TRIMS failures to their first line +
-/// [`FAILED_TOOL_TRIM_SUFFIX`], so the failure signal survives while the bulk goes. The most
-/// recent `keep_recent` tool results are never touched; `tool_call_id` always survives (no orphan
-/// pairing → no gateway 400); both passes are idempotent (cleared bodies are short; trimmed
-/// failures carry the sentinel suffix).
 pub fn clear_tool_results_to_floor(
     messages: &mut [Message],
     keep_recent: usize,
@@ -8589,12 +7179,11 @@ pub fn clear_tool_results_to_floor(
         .map(|(i, _)| i)
         .collect();
     if tool_idxs.len() <= keep_recent {
-        return stats; // nothing older than the recent window
+        return stats;
     }
-    let clear_upto = tool_idxs.len() - keep_recent; // only the oldest `clear_upto` are candidates
+    let clear_upto = tool_idxs.len() - keep_recent;
     let mut est = estimate_tokens(messages) + schema_overhead;
 
-    // Pass 1: bulky successes, oldest first, until the floor is reached.
     for &i in &tool_idxs[..clear_upto] {
         if est <= target_tokens {
             break;
@@ -8621,7 +7210,6 @@ pub fn clear_tool_results_to_floor(
         stats.cleared += 1;
     }
 
-    // Pass 2: failures — trimmed, never blanked, and only when still above the floor.
     for &i in &tool_idxs[..clear_upto] {
         if est <= target_tokens {
             break;
@@ -8662,9 +7250,6 @@ pub fn clear_tool_results_to_floor(
     stats
 }
 
-/// Is a clearing pass due? First crossing always fires; after that, only `step_pct` points of
-/// growth past the last fire OR `cooldown_iters` iterations re-arm it — the cadence that keeps
-/// mutations infrequent (cache-friendly) instead of a per-turn trickle.
 fn clearing_due(
     pct: usize,
     iter: usize,
@@ -8678,7 +7263,6 @@ fn clearing_due(
     }
 }
 
-/// P0.2: track per-todo confidence; arm the gate on a Done status with a large upward jump.
 fn update_confidence_tracking(
     items: &[todo::Todo],
     conf_last: &mut std::collections::HashMap<String, u8>,
@@ -8702,9 +7286,7 @@ fn update_confidence_tracking(
     }
 }
 
-/// P0.3: user/task text looks like a quantifiable optimization goal.
 fn task_looks_hill_climbable(messages: &[Message]) -> bool {
-    // Scan recent user messages (skip system). Keywords are word-ish substrings, lowercase.
     const KEYS: &[&str] = &[
         "optimize",
         "optimise",
@@ -8739,27 +7321,16 @@ fn task_looks_hill_climbable(messages: &[Message]) -> bool {
     false
 }
 
-// ── self-review (opt-in, one extra turn before Done) ────────────────────────────────────────────
-
-/// Nudge-mode self-review text (no oracle configured): the model re-reads its own diff.
 const SELF_REVIEW_NUDGE: &str =
     "[self-review] Before finishing: run `git diff`, re-read the ORIGINAL request, and verify \
      every requirement is met and nothing unrelated changed. Fix or flag anything off, then give \
      your final answer.";
 
-/// The outcome of one oracle self-review pass.
 struct ReviewOutcome {
-    /// The findings text to inject (already formatted, most-severe first).
     findings: String,
-    /// `true` if at least one finding is a VERIFIED correctness problem (a bug or missed
-    /// requirement) — those gate Done (the model MUST fix or rebut). `false` when every finding is
-    /// ADVISORY (cleanup/style): surfaced once, but Done is NOT held hostage to it.
     blocking: bool,
 }
 
-/// Does a review verdict carry at least one VERIFIED correctness problem? Keyed on the `[BLOCKING]`
-/// tag (case-insensitive) the oracle is instructed to prefix such lines with. Pure so it's unit-
-/// testable without a live model or a git tree.
 fn review_is_blocking(review: &str) -> bool {
     review.to_ascii_uppercase().contains("[BLOCKING]")
 }
@@ -8775,8 +7346,6 @@ fn clean_review_user_text(content: &str) -> &str {
     }
 }
 
-/// An immediate user answer may resume an in-process pause, but a tool-shaped message alone cannot.
-/// Match the actual clarify call/result pair; IDs never grant permission or completion evidence.
 fn clarify_continuation_id(messages: &[Message]) -> Option<&str> {
     let idx = messages
         .iter()
@@ -8815,8 +7384,6 @@ fn last_clarify_call_id(messages: &[Message]) -> Option<&str> {
     })
 }
 
-/// Capture the newest real user request. A terse clarification answer is joined to the preceding user
-/// request when it immediately follows a `clarify` tool result, so "option 2" remains reviewable.
 fn capture_review_request(messages: &[Message]) -> String {
     let Some((idx, current)) = messages
         .iter()
@@ -8847,15 +7414,6 @@ fn capture_review_request(messages: &[Message]) -> String {
     current.to_string()
 }
 
-/// Ask the oracle (a usually-stronger model) to review the working-tree diff against the original
-/// request. `None` ⇒ nothing actionable (no git / empty diff / LGTM / call failed) — the loop
-/// falls through to Done without burning a turn.
-///
-/// The oracle is asked to VERIFY each candidate finding against how the code actually behaves and
-/// tag it `[BLOCKING]` (a real bug / missed requirement, evidenced) or `[ADVISORY]` (cleanup, style,
-/// nice-to-have). This mirrors the SOTA pattern (Claude Code's `/code-review`): the verify step —
-/// not the raw candidate list — is what gates Done, so a pile of style nits can't force a fix turn
-/// while a genuine bug always does.
 async fn oracle_review<O, OFut>(oracle: &O, review_request: &str) -> Option<ReviewOutcome>
 where
     O: Fn(Vec<Message>) -> OFut,
@@ -8879,19 +7437,15 @@ where
             if t.is_empty() || t.eq_ignore_ascii_case("lgtm") {
                 return None;
             }
-            // A finding is BLOCKING iff any line is tagged [BLOCKING] (case-insensitive). An
-            // all-advisory review is surfaced but must not gate Done.
             Some(ReviewOutcome {
                 findings: t.to_string(),
                 blocking: review_is_blocking(t),
             })
         }
-        Err(_) => None, // best-effort: a failing oracle never blocks Done
+        Err(_) => None,
     }
 }
 
-/// Complete, bounded, redacted working-tree review bundle. Includes staged, unstaged, deleted,
-/// renamed, and safe untracked files without mutating the index.
 fn git_diff_capped() -> Option<String> {
     const CAP: usize = 12_000;
     let cwd = std::env::current_dir().ok()?;
@@ -9057,64 +7611,28 @@ fn run_git_bounded_args(
     (out.code == Some(0) && !out.timed_out).then_some(out.stdout)
 }
 
-// ── mid-loop nudges (collapsed, never accreted) ─────────────────────────────────────────────────
-
-/// Stable identifying prefixes for the loop's system nudges. [`push_nudge`] uses them to REPLACE a
-/// stale earlier nudge of the same kind instead of accreting a new copy — across a long REPL
-/// session (one loop invocation per user turn) the old append-only behavior grew without bound.
 const NUDGE_GOAL: &str = "[goal-mode]";
 const NUDGE_CONTEXT: &str = "Context is nearly full";
 const NUDGE_DIVERGENCE: &str = "You repeated the same tool call(s)";
 const NUDGE_STEP_LIMIT: &str = "You are nearing the step limit";
 const NUDGE_TODO: &str = "Current task list";
 const NUDGE_STUCK: &str = "Recent turns added no new evidence";
-/// P0.1 incomplete-todo gate inject (user role — hard block path, not a soft system nudge).
 const TODO_POKE_PREFIX: &str = "[todo-poke]";
-/// P1 plan nudge: a large untracked run is told to write a todo list or a plan file.
 pub(crate) const PLAN_NUDGE_PREFIX: &str = "[plan-nudge]";
-/// P0.2 confidence-spike gate inject.
 const CONFIDENCE_GATE_PREFIX: &str = "[confidence-gate]";
-/// P0.3 hill-climb reframe / remeasure (system nudge via push_nudge).
 const NUDGE_HILL_CLIMB: &str = "[hill-climb]";
-/// Batch-coach (system nudge via push_nudge, once per run): fires after several consecutive
-/// turns that each made exactly ONE read-only call — measured sessions dribble 91% single-call
-/// turns despite the system prompt asking for batching, so the reminder lands mid-run where the
-/// habit is visible, at zero extra round-trips.
 const NUDGE_BATCH: &str = "[batch]";
-/// Consecutive one-read-call turns before the batch coach speaks. Three is a pattern, not luck.
 const BATCH_COACH_AFTER: usize = 3;
-/// GOAL MODE poke (user role — hard block path): the model tried to stop without having declared
-/// completion via `goal_complete`, so we re-inject the goal text and keep it working. Mirrors the
-/// todo-poke gate's shape (a `user` message the model can't ignore), not a soft system nudge.
 const GOAL_POKE_PREFIX: &str = "[goal]";
-/// Budget-continuation / stall-recovery inject (user role — a hard "you are not done" block, same
-/// shape as the todo-poke and goal pokes rather than a soft system nudge). Shared by both paths so
-/// the transcript reads with one consistent marker for "the harness granted more room".
 const CONTINUE_PREFIX: &str = "[continue]";
-/// A sibling posted a new blackboard note mid-run (Phase 2b): the loop refreshes the pointer as
-/// a collapsing system nudge, so the child sees fresh findings without a new spawn.
 const NUDGE_BLACKBOARD: &str = "[blackboard]";
-/// A coordinator instruction arrived via `<run_id>.signals.jsonl` (Phase 2c): drained at the top
-/// of each loop iteration and injected as a collapsing system nudge.
 const NUDGE_SIGNAL: &str = "[signal]";
-/// Running context-budget signal (P-ctx1). Like Claude's server-side `<budget>`/`<system_warning>`
-/// pair, but client-side and CACHE-AWARE: refreshed only when usage crosses a new band (see
-/// `budget_band`), never every turn — every mid-history system-message rewrite busts the provider
-/// prompt cache from that byte onward, so a per-turn refresh would trade the very context it reports
-/// on for churn. One `system` nudge, collapsed in place by `push_nudge`.
 const NUDGE_BUDGET: &str = "Context budget:";
 
-/// Print a short GOAL-MODE retry status line. Deliberately terse and secret-free — it names the
-/// failure shape and the wait, never the URL, key, or body (which could leak a token). Routed
-/// through the TUI when active so it lands in the retained buffer, else stderr.
 fn goal_retry_line(reason: &str, delay_ms: u64) {
     retry_line("goal", reason, delay_ms)
 }
 
-/// The retry trace, with the LANE it belongs to. Ordinary top-level turns retry too now (see
-/// `AgentConfig::max_transient_retries`), and labelling those `goal:` would report a mode the user
-/// never entered — the line exists so a backoff reads as work-in-progress rather than a hang, which
-/// only works if it names the right thing.
 fn retry_line(lane: &str, reason: &str, delay_ms: u64) {
     let line = format!("⟳ {lane}: {reason} — retrying in {delay_ms}ms");
     if crate::ui::tui::active() {
@@ -9124,9 +7642,6 @@ fn retry_line(lane: &str, reason: &str, delay_ms: u64) {
     }
 }
 
-/// Sleep `delay_ms`, but wake early (and return `true`) if the turn is cancelled — so Esc during a
-/// long goal-mode backoff exits promptly instead of waiting out the full delay. Returns `false` when
-/// the sleep completed normally (caller should retry). Mirrors `cancel::race`'s select shape.
 async fn goal_sleep_or_cancel(token: &crate::core::cancel::TurnCancel, delay_ms: u64) -> bool {
     tokio::select! {
         _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => false,
@@ -9134,11 +7649,6 @@ async fn goal_sleep_or_cancel(token: &crate::core::cancel::TurnCancel, delay_ms:
     }
 }
 
-/// The coarse band a usage fraction falls in, for the running budget signal. Returns `None` below
-/// the floor (no point nagging about budget when the window is nearly empty), else a decile
-/// `5..=10` (50%, 60%, …, 100%). Refreshing only on a band CHANGE keeps the injected `system`
-/// message stable across turns within a band, so the prompt cache survives; the model still gets an
-/// escalating signal as pressure climbs. Disabled-window (`window == 0`) is handled by the caller.
 fn budget_band(est: usize, window: usize) -> Option<u8> {
     if window == 0 {
         return None;
@@ -9147,13 +7657,10 @@ fn budget_band(est: usize, window: usize) -> Option<u8> {
     if pct < 50 {
         None
     } else {
-        Some((pct / 10) as u8) // 50→5, 63→6, …, 100→10
+        Some((pct / 10) as u8)
     }
 }
 
-/// The running budget nudge text: `Context budget: ~123.4K/200K tokens used (~76.6K remaining, 38%
-/// left). Spend it deliberately — do not re-read files you already have; wrap up before it runs
-/// out.` Kept terse; the leading `NUDGE_BUDGET` prefix lets `push_nudge` collapse the prior one.
 fn budget_nudge_text(est: usize, window: usize) -> String {
     let remaining = window.saturating_sub(est);
     let pct_left = (remaining * 100).checked_div(window).unwrap_or(0);
@@ -9167,8 +7674,6 @@ fn budget_nudge_text(est: usize, window: usize) -> String {
     )
 }
 
-/// Decide whether a bounded ordinary run earns its one convergence extension.
-/// `divergence_open` is passed explicitly so callers cannot accidentally invert the latch.
 fn should_auto_extend(
     initial_cap: usize,
     cap: usize,
@@ -9185,22 +7690,12 @@ fn should_auto_extend(
         && !divergence_open
 }
 
-/// Two evidence-flat turns trigger the nudge; any evidence resets the flat episode.
 const FLAT_TURNS_BEFORE_NUDGE: usize = 2;
 
-/// Recent executed-turn signatures retained for divergence detection. The detectors inspect only
-/// the last 1 (immediate repeat, A,A) and last 3 (2-cycle, A,B,A,B); a few extra slots are cheap
-/// headroom, nothing more. An INTERSPERSED cycle (A,B,X,A,B) is intentionally NOT treated as a loop
-/// here — if it makes no progress the thrash guard catches it. O(1) memory, cheap String compares.
 const SIG_RING: usize = 6;
 
-/// Tag on a nudge delivered in the user turn, so it is never mistaken for something the user
-/// typed and can be found again for de-duplication and retirement.
 const USER_NUDGE_TAG: &str = "[harness] ";
 
-/// Every nudge kind the loop injects. Used by [`retire_nudges`] to strip stale ones at the start
-/// of the next run — a nudge is advice for THIS run, and left in place it rides every later
-/// request as instructions (and, on the Codex path, inside the hoisted instructions blob).
 const NUDGE_KINDS: &[&str] = &[
     NUDGE_GOAL,
     NUDGE_CONTEXT,
@@ -9216,7 +7711,6 @@ const NUDGE_KINDS: &[&str] = &[
     PLAN_NUDGE_PREFIX,
 ];
 
-/// Is `m` a nudge of `kind_prefix`, in either delivery role?
 fn is_nudge_of_kind(m: &Message, kind_prefix: &str) -> bool {
     let Some(c) = m.content.as_deref() else {
         return false;
@@ -9230,11 +7724,6 @@ fn is_nudge_of_kind(m: &Message, kind_prefix: &str) -> bool {
     }
 }
 
-/// Append a nudge in `role`, first removing any EARLIER nudge of the same kind (`kind_prefix`
-/// must prefix `text`). Scans indices 1.. only — the system prompt at `[0]` is untouchable — and
-/// removes ONLY messages that are nudges of this kind, so assistant↔tool pairing cannot be
-/// orphaned by construction. The new nudge is always the TAIL message, preserving the caller's
-/// error-rollback contract (`messages.pop()` removes exactly the nudge).
 fn push_nudge_as(messages: &mut Vec<Message>, role: NudgeRole, kind_prefix: &str, text: &str) {
     debug_assert!(
         text.starts_with(kind_prefix),
@@ -9253,16 +7742,11 @@ fn push_nudge_as(messages: &mut Vec<Message>, role: NudgeRole, kind_prefix: &str
     }
 }
 
-/// [`push_nudge_as`] in the default `system` role (tests and the paths with no config in reach).
 #[cfg_attr(not(test), allow(dead_code))]
 fn push_nudge(messages: &mut Vec<Message>, kind_prefix: &str, text: &str) {
     push_nudge_as(messages, NudgeRole::System, kind_prefix, text)
 }
 
-/// Remove every nudge left behind by an EARLIER run. Called at loop entry, not at exit: the
-/// harness tests read the nudges a run injected off its history, and a new user turn rewrites
-/// the cache prefix from that point anyway, so stripping here costs nothing extra. Index 0 (the
-/// system prompt) is never touched. Returns how many were removed.
 pub fn retire_nudges(messages: &mut Vec<Message>) -> usize {
     let before = messages.len();
     let mut i = messages.len();
@@ -9278,13 +7762,8 @@ pub fn retire_nudges(messages: &mut Vec<Message>) -> usize {
     before - messages.len()
 }
 
-/// Generic tokens a URL/protocol source contributes that carry no topical signal (scheme, common
-/// TLDs, markup extensions) — filtered so a `web_fetch(url=...)` query doesn't dilute scoring with
-/// words that will spuriously "match" boilerplate (every page has "www"/"html" somewhere).
 const KEYWORD_STOPWORDS: &[&str] = &["http", "https", "www", "com", "org", "net", "html", "htm"];
 
-/// Split a query string into lowercased alphanumeric keyword tokens ≥3 chars, deduped, capped —
-/// the relevance signal for [`truncate_relevant`]. Short/stop-ish tokens add noise, not signal.
 fn relevance_keywords(query: &str) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
@@ -9300,33 +7779,24 @@ fn relevance_keywords(query: &str) -> Vec<String> {
             out.push(low);
         }
         if out.len() >= 24 {
-            break; // a huge query can't dominate the scan cost
+            break;
         }
     }
     out
 }
 
-/// RELEVANCE-AWARE truncation (W11/W22): keep the `max`-char window of `s` most relevant to
-/// `keywords` instead of a blind head+tail. Splits into line-blocks, scores each by keyword hits
-/// (BM25-lite: a keyword's contribution saturates so one repeated term can't dominate), then keeps
-/// the highest-scoring CONTIGUOUS run that fits `max`, always anchored to include the head (a
-/// file's imports / a page's title carry orientation signal). Falls back to [`truncate_result`]
-/// when there is no keyword signal or nothing scores — so a keyword-free result degrades exactly
-/// to the old behavior. Pure; no allocation beyond the kept window.
 pub fn truncate_relevant(s: &str, max: usize, keywords: &[String]) -> String {
     let n = s.chars().count();
     if n <= max {
         return s.to_string();
     }
     if keywords.is_empty() || max < 64 {
-        return truncate_result(s, max); // no signal (or too small a budget) → old head+tail
+        return truncate_result(s, max);
     }
     let lines: Vec<&str> = s.lines().collect();
     if lines.len() < 4 {
-        return truncate_result(s, max); // too few lines to window meaningfully
+        return truncate_result(s, max);
     }
-    // Score each line: sum over keywords of a saturating hit count (min(hits,3)) — cheap, and it
-    // rewards a line matching MANY distinct keywords over one matching a single term many times.
     let score_line = |line: &str| -> u32 {
         let low = line.to_ascii_lowercase();
         keywords
@@ -9336,19 +7806,13 @@ pub fn truncate_relevant(s: &str, max: usize, keywords: &[String]) -> String {
     };
     let scores: Vec<u32> = lines.iter().map(|l| score_line(l)).collect();
     if scores.iter().all(|&x| x == 0) {
-        return truncate_result(s, max); // nothing matched → don't distort; keep head+tail
+        return truncate_result(s, max);
     }
-    // Reserve ~1/4 of the budget for an always-included HEAD (orientation), a small fixed TAIL
-    // (tools put their "…[capped at N — narrow the query]" hints at the very end, and a cut that
-    // drops the hint leaves the model reasoning over a list it cannot tell is incomplete), and the
-    // rest for the best window around the peak-scoring region.
     const TAIL_KEEP: usize = 200;
     let head_budget = (max / 4).min(n);
     let head: String = s.chars().take(head_budget).collect();
-    let body_budget = max.saturating_sub(head.chars().count() + TAIL_KEEP + 64); // 64 ≈ three elision markers
+    let body_budget = max.saturating_sub(head.chars().count() + TAIL_KEEP + 64);
 
-    // Find the contiguous line-run maximizing total score under body_budget chars (greedy window
-    // grown around the single best line — O(lines), good enough and stable).
     let peak = scores
         .iter()
         .enumerate()
@@ -9357,7 +7821,6 @@ pub fn truncate_relevant(s: &str, max: usize, keywords: &[String]) -> String {
         .unwrap_or(0);
     let (mut lo, mut hi) = (peak, peak);
     let mut win_chars = lines[peak].chars().count();
-    // Expand outward toward whichever neighbor has the higher score, staying under budget.
     loop {
         let up = lo.checked_sub(1);
         let down = if hi + 1 < lines.len() {
@@ -9390,8 +7853,6 @@ pub fn truncate_relevant(s: &str, max: usize, keywords: &[String]) -> String {
         }
     }
     let window: String = lines[lo..=hi].join("\n");
-    // Whatever follows the window: appended whole when it is short, else its last TAIL_KEEP chars
-    // behind a marker, so the trailing hint survives either way.
     let rest: String = lines[hi + 1..].join("\n");
     let rest_chars = rest.chars().count();
     let tail = if rest.is_empty() {
@@ -9409,7 +7870,6 @@ pub fn truncate_relevant(s: &str, max: usize, keywords: &[String]) -> String {
     )
 }
 
-/// Truncate a tool result to `max` chars, head+tail, marking the elision.
 pub fn truncate_result(s: &str, max: usize) -> String {
     let n = s.chars().count();
     if n <= max {
@@ -9429,15 +7889,6 @@ pub fn truncate_result(s: &str, max: usize) -> String {
     format!("{head}\n…[{omitted} chars truncated]…\n{tail}")
 }
 
-/// Interactive approval for a destructive op. Non-TTY → safe-deny (mirrors the memory
-/// subsystem's `confirm_core`): scripts/CI never auto-run a destructive tool. EXCEPTION: under the
-/// `aizen serve` daemon (non-TTY but Telegram-connected), route the approval to the owner's phone
-/// (inline ✓/✗) instead of denying — this is the unattended "approve rm -rf from your phone" path.
-///
-/// `cfg` supplies the LANE the prompt belongs to: `serve` runs lanes concurrently, so the reply must
-/// go back to the bot+chat that asked, not to whichever lane last wrote the process-global route.
-/// Render a call's pre-flight payload above its approval question: the patch as a diff box,
-/// the plain rows (cwd, full command, byte counts) as faint lines.
 fn show_preview(p: &crate::agent::tools::ApprovalPreview) {
     if let Some(diff) = &p.diff {
         emit_edit_diff(&p.title, diff);
@@ -9456,7 +7907,6 @@ fn show_preview(p: &crate::agent::tools::ApprovalPreview) {
     }
 }
 
-/// The preview as plain text for a chat surface (Telegram): the rows, then the patch clipped.
 fn preview_plain(p: &crate::agent::tools::ApprovalPreview) -> String {
     const DIFF_CHARS: usize = 1_500;
     let mut s = p.lines.join("\n");
@@ -9488,8 +7938,6 @@ fn approve(
         }
     }
     let _restore_phase = RestorePhase;
-    // WHO is asking: a delegated child's approval used to read exactly like the parent's own
-    // (`Run rm -rf build — approve?`), so the user could not tell a sub-agent's request apart.
     let plain_who = cfg
         .exec_ctx
         .dispatch_label()
@@ -9506,7 +7954,6 @@ fn approve(
     let migration = planning_write::is_human_migration(prepared);
     let once = migration
         || preview.is_some_and(|p| p.lines.iter().any(|line| line == IMAGE_APPROVAL_ONCE));
-    // JSON stream: the question goes out as data and the answer comes back on stdin.
     if crate::ui::events::on() {
         let preview = preview
             .map(|p| serde_json::json!({ "title": p.title, "lines": p.lines, "diff": p.diff }));
@@ -9529,14 +7976,7 @@ fn approve(
             )
         };
     }
-    // Under the sticky TUI the background input thread owns stdin, so we can't run a blocking y/N
-    // read inline. Instead, route a per-action prompt THROUGH that thread: `ask_approval` blocks
-    // until it presses [y]es / [n]o / [a]llow-all-session. (Destructive tools force the serial path,
-    // so we're on a tokio worker where block_in_place is valid — same invariant as the telegram bridge.)
     if crate::ui::tui::active() {
-        // Under the retained backend `ask_approval` raises a menu that carries the choices, so the
-        // transcript line only needs the question; keep the key legend for the fallback where no
-        // menu can be painted and y/n/a on the keyboard is the whole interface.
         let hint = if crate::ui::tui::retained_running() {
             "— approve?"
         } else if migration {
@@ -9551,8 +7991,6 @@ fn approve(
             tool_call_line(tool, args),
             style(hint).color256(crate::ui::theme::WARN)
         );
-        // The payload ABOVE the question, unless the session already said allow-all (then
-        // `ask_approval` answers without asking and the box would be noise).
         if let Some(p) = preview {
             if once || !crate::ui::tui::session_allow_all() {
                 show_preview(p);
@@ -9575,10 +8013,6 @@ fn approve(
                 prompt.push('\n');
                 prompt.push_str(&preview_plain(p));
             }
-            // Bridge to the async approval on the current (multi-thread) runtime; the serve poll
-            // loop runs on another worker and delivers the callback. The route comes from THIS
-            // turn's context — under concurrent lanes the process-global one belongs to whoever
-            // started a turn most recently, which is not necessarily us.
             let route = cfg.exec_ctx.approval_route();
             if let Some(v) = tokio::task::block_in_place(|| {
                 tokio::runtime::Handle::current().block_on(
@@ -9617,10 +8051,6 @@ fn compact_args(v: &serde_json::Value) -> String {
     }
 }
 
-/// Map a tool call to a short, human-readable **action** phrase — an English verb + the salient
-/// target — so the event line reads like a narration of intent (`Write foo.rs`, `Run build.ps1`,
-/// `Search the web`) instead of a bare tool id. Returns `None` for tools with no natural verb, so
-/// [`tool_call_line`] falls back to the raw `name(arg)` shape. Global product → English, always.
 fn tool_action(name: &str, args: &serde_json::Value) -> Option<String> {
     let field = |k: &str| args.get(k).and_then(|v| v.as_str());
     let base = |p: &str| basename(p).to_string();
@@ -9695,14 +8125,10 @@ fn tool_action(name: &str, args: &serde_json::Value) -> Option<String> {
     })
 }
 
-/// The last path segment of `p` (handles both `/` and `\`), so a long absolute path renders as just
-/// the file name in the action line. Empty stays empty.
 fn basename(p: &str) -> &str {
     p.rsplit(['/', '\\']).next().unwrap_or(p)
 }
 
-/// The host of a URL for a compact fetch/crawl label — `https://docs.rs/x` → `docs.rs`. Falls back
-/// to a clipped form of the raw string when there's no recognisable scheme/host.
 fn url_host(u: &str) -> String {
     let after = u.split("://").nth(1).unwrap_or(u);
     let host = after.split(['/', '?', '#']).next().unwrap_or(after);
@@ -9713,18 +8139,13 @@ fn url_host(u: &str) -> String {
     }
 }
 
-/// Pull a readable target out of a shell command: prefer an explicit `-File <script>` (PowerShell)
-/// or the first token that looks like a script/path (has an extension or a `./`/`.\` prefix),
-/// rendered as its basename. Otherwise fall back to the clipped command itself.
 fn shell_target(cmd: &str) -> String {
     let toks: Vec<&str> = cmd.split_whitespace().collect();
-    // `-File <path>` — the canonical "run this script" form on Windows.
     if let Some(i) = toks.iter().position(|t| t.eq_ignore_ascii_case("-file")) {
         if let Some(p) = toks.get(i + 1) {
             return basename(p.trim_matches('"').trim_matches('\'')).to_string();
         }
     }
-    // First token that reads like a script/path: `./x.sh`, `foo.py`, `src\a.ps1`.
     for t in &toks {
         let clean = t.trim_matches('"').trim_matches('\'');
         let looks_pathy = clean.starts_with("./")
@@ -9742,9 +8163,6 @@ fn shell_target(cmd: &str) -> String {
     first_line_clip(cmd, 52)
 }
 
-/// A human-readable one-line trace of a tool call for the TUI — the *salient* argument shown
-/// unescaped (real newlines collapsed, clipped), instead of raw escaped JSON. Falls back to
-/// `compact_args` for tools whose key field we don't recognise.
 fn tool_trace(name: &str, args: &serde_json::Value) -> String {
     let field = |k: &str| args.get(k).and_then(|v| v.as_str());
     let salient = match name {
@@ -9766,10 +8184,6 @@ fn tool_trace(name: &str, args: &serde_json::Value) -> String {
     }
 }
 
-/// First non-blank line of `s`, inner runs of whitespace collapsed, clipped to `max` chars with
-/// a `…` marker (and a `↵` hint if more lines followed). Char-safe. `pub(crate)` so the workflow
-/// runner can label a child with its prompt's opening line using the SAME clipping the spawn line
-/// uses — two clippers would drift and show the same task under two different names.
 pub(crate) fn first_line_clip(s: &str, max: usize) -> String {
     let first = s.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
     let multiline = s.lines().filter(|l| !l.trim().is_empty()).count() > 1;
@@ -9927,7 +8341,6 @@ mod tests {
         assert_eq!(observed[0].kind, design::ReferenceObservationKind::Original);
         assert!(design.snapshot().evidence.is_empty());
 
-        // A correct binary digest is not a source-URL receipt; mismatched occurrence is uncredited.
         let mut wrong_hash = receipt.clone();
         wrong_hash.user_images[0].image_index = 1;
         wrong_hash.user_images[0].source_sha256 = descriptors[0].original.sha256.clone();
@@ -10009,7 +8422,6 @@ mod tests {
         provenance.evidence_id = Some("reference-crop-output".into());
         provenance.parent_sha256 = Some(reference.original.sha256.clone());
         provenance.crop = Some(rect);
-        // Even misleading matching design_scope must not turn a reference read into acceptance.
         provenance.design_scope = Some(design.evidence_scope());
         provenance.approved_destination = Some(crate::llm::media::destination_key(
             "https://fixture.test",
@@ -10249,7 +8661,6 @@ mod tests {
         )));
         let mut config = cfg();
         config.approval_mode = crate::core::approval::ApprovalMode::Ask;
-        // Even without a vision route, argument errors must reach the model before any consent gate.
         config.tool_image_policy = crate::llm::media::VisionPolicy::Unknown;
         config.tool_image_destination = None;
         let calls = [
@@ -10430,7 +8841,6 @@ mod tests {
             Some(&destination),
         );
         assert_eq!(plan.tool_images.len(), 1);
-        // The dimension-based planning allowance replaces the old flat 768/image HUD estimate.
         assert_eq!(plan.estimated_image_tokens(&messages), 1536);
         let mut text_only = projection.messages.clone();
         for message in &mut text_only {
@@ -10450,7 +8860,6 @@ mod tests {
         reason = "Keep process-global AIZEN_HOME stable until the destructive fixture's awaited lease and self-review complete"
     )]
     async fn unavailable_visual_review_still_runs_functional_self_review_demand() {
-        // The destructive fixture acquires its lease under AIZEN_HOME; keep it stable through await.
         let _home = crate::core::config::TEST_HOME_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -10560,7 +8969,6 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        // Newest first; the batch read's files keep their order; other scopes stay out.
         assert_eq!(
             show(read_cache_recent(&scope, 10)),
             vec!["/r/b.rs", "/r/c.rs:5-", "/r/a.rs:10-20"]
@@ -10572,11 +8980,8 @@ mod tests {
     }
     use std::sync::Mutex;
 
-    // ── per-lane workspace root ────────────────────────────────────────────
     #[test]
     fn effective_root_falls_back_to_cwd_when_no_lane_pinned_one() {
-        // The REPL / one-shot CLI never sets `workspace_root`, and MUST keep resolving against the
-        // process cwd exactly as before this field existed.
         let cfg = AgentConfig::default();
         assert_eq!(cfg.workspace_root, None, "default pins no root");
         let expected = std::env::current_dir()
@@ -10587,8 +8992,6 @@ mod tests {
 
     #[test]
     fn effective_root_prefers_the_lane_root_over_cwd() {
-        // The whole point under `serve`: two lanes run concurrently, so the root must come from the
-        // config the lane owns — never from a process-wide cwd another lane could have moved.
         let dir = std::env::temp_dir()
             .canonicalize()
             .expect("temp dir canonicalizes");
@@ -10606,8 +9009,6 @@ mod tests {
 
     #[test]
     fn two_lane_configs_resolve_to_their_own_roots() {
-        // The failure this prevents: lane B taking the workspace writer lease on lane A's repo,
-        // where `HELD` reentrancy would hand it an EMPTY lease and let both write at once.
         let a = std::env::temp_dir().canonicalize().unwrap();
         let b = std::env::current_dir().unwrap().canonicalize().unwrap();
         let cfg_a = AgentConfig {
@@ -10625,16 +9026,11 @@ mod tests {
 
     #[test]
     fn a_default_config_carries_no_approval_route() {
-        // `approve` prefers the context route and falls back to the platform global. A default
-        // config must therefore not claim a lane, or a REPL prompt would try to answer on Telegram.
         assert_eq!(AgentConfig::default().exec_ctx.approval_route(), None);
     }
 
-    // ── display: the ◆ call line + ⎿ result summary ─────────────────────────
     #[test]
     fn tool_call_line_shows_raw_name_then_target() {
-        // The mockup shape: `<icon> <raw tool_name>   <target>` — raw tool id first, salient target
-        // after (a basename here), no English verb and no parenthesised footnote.
         let line = tool_call_line("file_read", &serde_json::json!({"path": "src/main.rs"}));
         let plain = console::strip_ansi_codes(&line).to_string();
         assert!(
@@ -10678,7 +9074,6 @@ mod tests {
 
     #[test]
     fn tool_call_line_unmapped_shows_bare_name() {
-        // An unknown tool with no salient field renders just the raw name (no crash, no JSON dump).
         let line = tool_call_line("mystery_tool", &serde_json::json!({"foo": "bar"}));
         let plain = console::strip_ansi_codes(&line).to_string();
         assert!(plain.contains("mystery_tool"), "{plain:?}");
@@ -10686,9 +9081,6 @@ mod tests {
 
     #[test]
     fn spawn_line_names_the_subject_not_the_args_json() {
-        // The regression this guards: `task`/`workflow` had no arm in `tool_target`, so they fell to
-        // the `_` arm → `compact_args` → a 40-char clip of escaped JSON. A sub-agent runs silently
-        // for minutes, so this line is the ONLY place its topic ever appears.
         let t = tool_target(
             "task",
             &serde_json::json!({"prompt": "Investigate the retained render thread\nmore detail"}),
@@ -10707,19 +9099,16 @@ mod tests {
 
     #[test]
     fn spawn_line_prefers_the_models_label_and_the_specialist_slug() {
-        // A `label` is a deliberate summary — better than a clip of the prompt's first line.
         let t = tool_target(
             "task",
             &serde_json::json!({"prompt": "Read every call site and report", "label": "cwd-audit"}),
         );
         assert_eq!(t, "argus · cwd-audit");
-        // A resolvable `agent` slug supersedes `role` in `resolve_dispatch`; the line must agree.
         let t = tool_target(
             "task",
             &serde_json::json!({"prompt": "check it", "agent": "code-reviewer", "role": "coder"}),
         );
         assert_eq!(t, "code-reviewer · check it");
-        // Read-only vs write-capable is the one thing the WHO half carries; keep it.
         let t = tool_target(
             "task",
             &serde_json::json!({"prompt": "x", "role": "reviewer"}),
@@ -10744,7 +9133,6 @@ mod tests {
             t.contains('…') && !t.contains("third one"),
             "only two subjects fit; the rest are marked, not dropped silently: {t:?}"
         );
-        // verify mode carries findings, not tasks — and the count must read grammatically.
         assert_eq!(
             tool_target(
                 "workflow",
@@ -10801,7 +9189,6 @@ mod tests {
             ),
             "Fetch docs.rs"
         );
-        // an unmapped tool has no natural verb
         assert!(tool_action("mystery_tool", &serde_json::json!({})).is_none());
     }
 
@@ -10827,8 +9214,6 @@ mod tests {
             summarize_result("file_glob", "(no files match 'x')"),
             (true, "0 files".to_string())
         );
-        // an edit result → verb + counts derived from the embedded unified diff
-        // (the path already shows in the tool-row target, so the digest omits it)
         let edit = "edited src/x.rs (1 replacement(s))\n a\n-old\n+new\n b";
         let (ok, s) = summarize_result("file_edit", edit);
         assert!(ok && s.starts_with("edited") && s.contains("+1"), "{s:?}");
@@ -10836,21 +9221,16 @@ mod tests {
             summarize_result("file_edit", "created src/n.rs"),
             (true, "created src/n.rs".to_string())
         );
-        // a tool with no special arm reuses its own header (sans a trailing ':')
         assert_eq!(
             summarize_result("search_files", "7 match(es) in 2 file(s):\nsrc/a.rs:3: hit"),
             (true, "7 match(es) in 2 file(s)".to_string())
         );
-        // an error is coloured as a failure
         let (ok, s) = summarize_result("file_edit", "error: old_string not found");
         assert!(!ok && s.starts_with("error:"), "{s:?}");
     }
 
     #[test]
     fn skill_load_digest_names_the_skill_instead_of_printing_its_body() {
-        // A skill result is a multi-line document (`# skill: <name> — <desc>`, then `(when: …)`,
-        // entry/resources paths and the whole procedure). Taking its first line as the digest used to
-        // put the skill's instructions on screen; the row must name it and keep the body for Ctrl-E.
         let loaded = "# skill: scan-junk-files-windows — Quét rác/dung lượng ở C:\\Users\\admin\n\
                       (when: user asks about disk cleanup)\n\
                       Entry: C:\\Users\\admin\\.aizen\\skills\\scan\\SKILL.md\n\
@@ -10863,12 +9243,10 @@ mod tests {
             summarize_result("skill_load", loaded),
             (true, "skill loaded · scan-junk-files-windows".to_string())
         );
-        // A skill with no description still yields its name.
         assert_eq!(
             summarize_result("skill_load", "# skill: terse\n"),
             (true, "skill loaded · terse".to_string())
         );
-        // Nothing to name: a generic digest rather than an empty row.
         assert_eq!(
             summarize_result("skill_load", "some unexpected shape"),
             (true, "skill loaded · some unexpected shape".to_string())
@@ -11001,7 +9379,6 @@ mod tests {
         );
     }
 
-    // ── test tools ──────────────────────────────────────────────────────────
     struct EchoTool;
     impl Tool for EchoTool {
         fn name(&self) -> &str {
@@ -11063,8 +9440,6 @@ mod tests {
         }
     }
 
-    /// Fails every call with the same template plus a varying number. The evidence classifier must
-    /// collapse these into ONE failure class — changing volatile detail is not diagnosis progress.
     struct NumberedFailTool;
     impl Tool for NumberedFailTool {
         fn name(&self) -> &str {
@@ -11082,9 +9457,6 @@ mod tests {
         }
     }
 
-    /// A destructive tool whose target sits OUTSIDE the current repository — the shape of a write to
-    /// a sibling project (`../aizen_web/x`) now that `builtin::confine` no longer enforces a
-    /// workspace boundary. Returns a sentinel iff the body actually ran.
     struct ExternalWriteTool;
     impl Tool for ExternalWriteTool {
         fn name(&self) -> &str {
@@ -11110,8 +9482,6 @@ mod tests {
         }
     }
 
-    /// A stand-in for the real `shell_run` so the `cmd_guard` floor (keyed on the "shell_run" name)
-    /// can be exercised. Returns a sentinel iff it actually ran (i.e. wasn't blocked/declined).
     struct ShellStub;
     impl Tool for ShellStub {
         fn name(&self) -> &str {
@@ -11127,9 +9497,6 @@ mod tests {
             true
         }
         fn command_to_guard(&self, args: &serde_json::Value) -> Option<String> {
-            // Part of the contract the stub stands in for: the hard floor keys on this method
-            // (not on the tool NAME), so a command-running stub must declare its command exactly
-            // like the real `shell_run` does.
             args.get("command")
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
@@ -11139,8 +9506,6 @@ mod tests {
         }
     }
 
-    /// Returns CONSTANT bytes regardless of args — models a tool called with distinct arguments
-    /// that nonetheless surfaces no new information (the successful-but-useless re-read, W4).
     struct ConstTool;
     impl Tool for ConstTool {
         fn name(&self) -> &str {
@@ -11157,8 +9522,6 @@ mod tests {
         }
     }
 
-    /// Returns Ok(...) with a body that carries NO `error:`/`exit N` shape but self-declares failure
-    /// via `result_is_error` — models an MCP tool encoding `{"isError":true}` (W12).
     struct SelfErrTool;
     impl Tool for SelfErrTool {
         fn name(&self) -> &str {
@@ -11205,8 +9568,6 @@ mod tests {
             }
         }
         let (_workspace, config) = placement_executor_fixture();
-        // This probe takes real leases even though its tool is a stub. Scope those leases and the
-        // workspace to the fixture so unrelated parallel tests cannot affect the result.
         crate::core::exec_ctx::with_current(config.exec_ctx.clone(), || {
             for (mode, expected) in [
                 (0, (Some(""), None)),
@@ -11311,7 +9672,6 @@ mod tests {
             ("AIZEN_HOME", home.as_os_str()),
             ("AIZEN_RUNS_DIR", runs.as_os_str()),
         ]);
-        // Empty output is a successful body result, not a blank required input.
         let calls = vec![
             call("empty-id", "empty_result", "{}"),
             call("body-id", "echo", r#"{"text":"success-body"}"#),
@@ -11398,8 +9758,6 @@ mod tests {
         assert_valid_history(&messages);
     }
 
-    /// Named "file_read" (a relevance-truncatable tool per `is_relevance_truncatable`) so tests can
-    /// exercise the W22 fetch-budget split without a real file. Returns a long fixed document.
     struct LongReadTool;
     impl Tool for LongReadTool {
         fn name(&self) -> &str {
@@ -11419,7 +9777,6 @@ mod tests {
         }
     }
 
-    /// `LongReadTool`'s twin named `web_fetch`: a document tool the loop DOES cut by relevance.
     struct LongFetchTool;
     impl Tool for LongFetchTool {
         fn name(&self) -> &str {
@@ -11436,9 +9793,6 @@ mod tests {
         }
     }
 
-    /// Stateful: returns an INCREMENTING value each call, so every invocation surfaces NEW content
-    /// regardless of args — models a legitimate poll/consume loop, used to prove a productive
-    /// repeated-signature loop is NOT hard-stopped as divergence.
     struct TickTool(std::sync::atomic::AtomicUsize);
     impl Tool for TickTool {
         fn name(&self) -> &str {
@@ -11456,7 +9810,6 @@ mod tests {
         }
     }
 
-    // ── helpers ──────────────────────────────────────────────────────────────
     fn tool_turn(name: &str, args: &str) -> ChatTurn {
         ChatTurn {
             speech_final_verified: false,
@@ -11469,7 +9822,7 @@ mod tests {
                     arguments: args.into(),
                 },
             }],
-            finish_reason: Some("stop".into()), // deliberately NOT "tool_calls" — must still detect
+            finish_reason: Some("stop".into()),
             usage: None,
             empty_wire_note: None,
             empty_wire_raw: None,
@@ -11488,7 +9841,6 @@ mod tests {
             eager: Vec::new(),
         }
     }
-    /// A turn with SEVERAL tool calls (for testing turns that pad a failing call with a throwaway).
     fn multi_tool_turn(calls: &[(&str, &str)]) -> ChatTurn {
         ChatTurn {
             speech_final_verified: false,
@@ -11537,14 +9889,12 @@ mod tests {
     }
 
     fn cfg() -> AgentConfig {
-        // Opaque mock tools still take real leases, but must not borrow another test's HOME.
         let exec_ctx = crate::core::exec_ctx::ExecutionContext::default();
         let namespace = exec_ctx
             .test_lock_namespace()
             .cloned()
             .unwrap_or_else(crate::core::workspace_txn::TestLockNamespace::owned);
         let exec_ctx = exec_ctx.with_test_lock_namespace(namespace);
-        // Verify gate OFF in unit tests (it spawns a real `cargo check`, non-hermetic).
         AgentConfig {
             max_iters: 5,
             auto_extend_to: 5,
@@ -11560,7 +9910,7 @@ mod tests {
             quiet: true,
             enable_verify_gate: false,
             verify_gate_timeout_secs: 90,
-            context_window: 0, // guard off by default in tests; the guard test sets it explicitly
+            context_window: 0,
             assistant_context: None,
             keep_recent_tool_results: 8,
             clear_tool_result_min_chars: 1024,
@@ -11571,7 +9921,7 @@ mod tests {
             collapse_min_chars: 800,
             spill_result_over_chars: 16 * 1024,
             harness_check_after_edits: 3,
-            todo_reminder_every: 0, // recitation OFF in unit tests (todo state is process-global)
+            todo_reminder_every: 0,
             compact_at_pct: 80,
             run_id: None,
             context_guard_pct: 90,
@@ -11579,11 +9929,8 @@ mod tests {
             enable_self_review: false,
             enable_lsp: false,
             lsp_request_timeout_secs: 20,
-            // P0 harness OFF in unit tests unless a test arms them (process-global todos + no
-            // accidental early-exit blocks on unrelated scripts).
             enable_todo_poke: false,
             max_todo_poke_attempts: 2,
-            // OFF like the other harness gates here: tests that exercise it set it explicitly.
             enable_plan_nudge: false,
             workflow_advice: plan_nudge::AdviceContext::default(),
             architect_document: None,
@@ -11593,25 +9940,14 @@ mod tests {
             enable_hill_climb: false,
             hill_climb_gate: 90,
             hill_climb_reminder_every: 6,
-            // Mirrors the production top-level default: a chat error is fatal unless a test opts in
-            // (the delegated-loop tests set it explicitly).
             max_transient_retries: 0,
-            // Continuation / stall recovery OFF by default in unit tests: most scripts assert the
-            // RAW guard behavior (this many steps → MaxIters, this many flat turns → Divergence), and
-            // a default grant would silently change what those assertions mean. The tests that own
-            // these knobs set them explicitly.
             max_continuations: 0,
             max_stall_recoveries: 0,
-            goal: None, // goal mode OFF in unit tests unless a test arms it
-            // Steering OFF by default in unit tests: the mailbox is process-global, so an unrelated
-            // script must not pick up a steer a steering test left behind.
+            goal: None,
             enable_steering: false,
-            on_progress: None, // no live-history publishing in unit tests
+            on_progress: None,
             step_note: None,
             delegated_call_cap: None,
-            // No wall-clock ceiling in unit tests: a scripted run is instant, so a deadline could only
-            // fire spuriously on a loaded CI box and turn an assertion about MaxIters/Divergence into a
-            // flake. The deadline tests set it explicitly.
             deadline: None,
             adaptive_time: None,
             wire_reasoning_effort: None,
@@ -11622,12 +9958,6 @@ mod tests {
         }
     }
 
-    /// The PRODUCTION defaults, with only the non-hermetic bits neutralized (verify gate spawns a
-    /// real `cargo check`; the P0 gates read a process-global
-    /// todo list shared with other tests). Everything the "don't stop early" behavior depends on —
-    /// `max_transient_retries`, `max_continuations`, `max_stall_recoveries`, the caps — is left
-    /// exactly as shipped, so these tests fail if a default regresses. Contrast with [`cfg`], which
-    /// zeroes the grants to assert the raw guards.
     impl AgentConfig {
         fn production_defaults_for_test() -> Self {
             Self {
@@ -11731,8 +10061,6 @@ mod tests {
                 }
                 std::future::ready(Ok(final_turn(reply)))
             };
-            // Fresh transcript and cloned config reproduce the refresh handoff, not compaction
-            // preserving an old prompt message. The third run is a genuinely new request.
             let next = config.clone();
             let out = run_agent(chat, &next, &registry(), "sys", "Migrate storage")
                 .await
@@ -11843,8 +10171,6 @@ mod tests {
             Some("max"),
         )
         .unwrap();
-        // file_write's existing parent requirement is unchanged; directory setup is a separate
-        // approved shell operation in production, not an architect side effect.
         std::fs::create_dir_all(root.join("docs/plans")).unwrap();
         let path = plan.path.as_ref().unwrap();
         let mut messages = vec![Message::user("Update the storage codebase")];
@@ -11944,7 +10270,6 @@ mod tests {
         );
     }
 
-    /// A scripted fake model: pops the next turn; empties → a final "stop".
     fn scripted(
         turns: Vec<ChatTurn>,
     ) -> impl Fn(Vec<Message>, Vec<ToolDef>) -> std::future::Ready<Result<ChatTurn>> {
@@ -11959,8 +10284,6 @@ mod tests {
         }
     }
 
-    /// The barrier path as one call (gate → body), mirroring `execute_calls`' serial arm — lets
-    /// the gate tests stay synchronous and focused.
     fn execute_one_for_test(r: &ToolRegistry, tc: &ToolCall, cfg: &AgentConfig) -> String {
         let args = match parse_call_args(&tc.function.arguments) {
             Ok(a) => a,
@@ -11991,7 +10314,6 @@ mod tests {
         })
     }
 
-    /// Drive the async executor the way the loop does: pre-filled placeholder sink, results out.
     async fn exec(r: &ToolRegistry, calls: &[ToolCall], c: &AgentConfig) -> Vec<(String, String)> {
         let mut sink: Vec<Message> = calls
             .iter()
@@ -12003,7 +10325,6 @@ mod tests {
             execute_calls(r, calls, c, &mut sink, Vec::new(), &mut writer_lease),
         )
         .await;
-        // The sink must mirror the returned results (the loop relies on it).
         for (k, (_, out)) in results.iter().enumerate() {
             assert_eq!(
                 sink[k].content.as_deref(),
@@ -12047,12 +10368,10 @@ mod tests {
 
     #[test]
     fn hard_floor_blocks_even_under_yolo() {
-        // THE security invariant: a catastrophic command is refused even with yolo approval.
-        // The floor runs BEFORE the approval short-circuit, so yolo cannot bypass it.
         let mut r = ToolRegistry::new();
         r.register(Box::new(ShellStub));
         let mut c = cfg();
-        c.approval_mode = crate::core::approval::ApprovalMode::Yolo; // yolo
+        c.approval_mode = crate::core::approval::ApprovalMode::Yolo;
         let out =
             execute_one_for_test(&r, &call("1", "shell_run", r#"{"command":"rm -rf /"}"#), &c);
         assert!(
@@ -12064,7 +10383,6 @@ mod tests {
 
     #[test]
     fn smart_auto_runs_readonly_without_approval() {
-        // Under `smart` (and non-TTY, where approve() would otherwise deny), a read-only command runs.
         let mut r = ToolRegistry::new();
         r.register(Box::new(ShellStub));
         let mut c = cfg();
@@ -12075,11 +10393,10 @@ mod tests {
 
     #[test]
     fn smart_still_asks_for_writes() {
-        // A write-shaped command under smart (non-TTY) → safe-deny, NOT auto-run.
         let mut r = ToolRegistry::new();
         r.register(Box::new(ShellStub));
         let mut c = cfg();
-        c.approval_mode = crate::core::approval::ApprovalMode::Smart; // not yolo
+        c.approval_mode = crate::core::approval::ApprovalMode::Smart;
         let out = execute_one_for_test(
             &r,
             &call("1", "shell_run", r#"{"command":"rm -rf node_modules"}"#),
@@ -12108,8 +10425,6 @@ mod tests {
     #[tokio::test]
     async fn done_gate_at_initial_cap_can_reach_final_answer_after_extension() {
         let r = registry();
-        // Two gate-only iterations reach the initial cap without traversing the tool path. The
-        // boundary must still grant the extension before the third model call.
         let c = AgentConfig {
             max_iters: 2,
             auto_extend_to: 4,
@@ -12208,7 +10523,6 @@ mod tests {
     #[tokio::test]
     async fn identical_tool_calls_diverge_after_one_recovery() {
         let r = registry();
-        // 3 identical: turn1 exec, turn2 nudge (self-resolve), turn3 still identical → diverge.
         let same = || tool_turn("echo", r#"{"text":"x"}"#);
         let out = run_agent(
             scripted(vec![same(), same(), same()]),
@@ -12225,7 +10539,6 @@ mod tests {
     #[tokio::test]
     async fn self_resolve_nudge_lets_it_recover() {
         let r = registry();
-        // turn1 A, turn2 A (→ nudge), turn3 a DIFFERENT call (model took the hint), turn4 final.
         let out = run_agent(
             scripted(vec![
                 tool_turn("echo", r#"{"text":"x"}"#),
@@ -12247,7 +10560,6 @@ mod tests {
     #[tokio::test]
     async fn unknown_tool_error_is_fed_back_not_fatal() {
         let r = registry();
-        // turn1 calls a nonexistent tool → loop feeds an error result, keeps going → turn2 finishes.
         let out = run_agent(
             scripted(vec![tool_turn("nope", "{}"), final_turn("recovered")]),
             &cfg(),
@@ -12294,7 +10606,6 @@ mod tests {
     #[tokio::test]
     async fn destructive_denied_non_tty_then_model_finishes() {
         let r = registry();
-        // ask mode + non-TTY test env → safe-deny → "declined" fed back → model stops.
         let out = run_agent(
             scripted(vec![tool_turn("delete", "{}"), final_turn("stopped")]),
             &cfg(),
@@ -12311,7 +10622,6 @@ mod tests {
     #[tokio::test]
     async fn exhausts_cap_with_distinct_calls() {
         let r = registry();
-        // distinct args each turn → no divergence → hits the cap (no auto-extend: to == max).
         let turns = vec![
             tool_turn("echo", r#"{"text":"1"}"#),
             tool_turn("echo", r#"{"text":"2"}"#),
@@ -12341,16 +10651,12 @@ mod tests {
         std::fs::create_dir(&home).unwrap();
         let _env = crate::core::config::EnvGuard::set([("AIZEN_HOME", &home)]);
         let r = registry();
-        // Every turn calls the always-failing `fail` tool with DIFFERENT args, so the identical-
-        // signature Divergence check never trips — the thrash guard (all-fail, no-edit streak) must
-        // still stop the flail well before the (raised) step cap.
         let c = AgentConfig {
             max_iters: 20,
             auto_extend_to: 20,
             approval_mode: crate::core::approval::ApprovalMode::Ask,
             ..base
         };
-        // The LAST scripted turn is consumed by the synthesis call, not the loop.
         let turns = vec![
             tool_turn("fail", r#"{"n":"1"}"#),
             tool_turn("fail", r#"{"n":"2"}"#),
@@ -12377,8 +10683,6 @@ mod tests {
             StopReason::Divergence,
             "thrash guard must stop the all-failing flail"
         );
-        // Turn 1's failure class is evidence; turns 2-3 add none (the warning fires on 3); turn 4
-        // still adds none and stops. Far below the cap of 20 — and it stops WITH an answer.
         assert_eq!(out.iters, 4);
         assert_eq!(
             out.final_text.as_deref(),
@@ -12389,8 +10693,6 @@ mod tests {
 
     #[tokio::test]
     async fn error_classes_from_distinct_tools_allow_diagnosis_to_finish() {
-        // Distinct tool/class failures are new evidence. Repeating the same template with only a
-        // changed number is not; error_class deliberately collapses that volatile detail.
         let r = registry();
         let c = AgentConfig {
             max_iters: 20,
@@ -12422,9 +10724,6 @@ mod tests {
             auto_extend_to: 40,
             ..cfg()
         };
-        // Same tool, same error TEMPLATE, only the number varies — `error_class` collapses these to
-        // one class, so turn 2 onward adds no evidence. This is the case a body-hash ledger would
-        // have mistaken for a diagnosis chain and rewarded with more room.
         let mut turns: Vec<_> = (1..=4)
             .map(|n| tool_turn("numbered_fail", &format!(r#"{{"n":"{n}"}}"#)))
             .collect();
@@ -12465,10 +10764,6 @@ mod tests {
 
     #[tokio::test]
     async fn every_stop_path_yields_an_answer() {
-        // THE invariant this change exists for. Running out of budget used to synthesize an answer
-        // while being stopped by a guard returned `turn.content` — which on a tool-call turn is
-        // almost always None, so the user got "stopped after N steps" and nothing else, even when
-        // the model had just named the cause. Both Divergence routes must now reach an answer.
         let r = registry();
         let c = AgentConfig {
             max_iters: 20,
@@ -12476,8 +10771,6 @@ mod tests {
             ..cfg()
         };
 
-        // Route 1: the SIGNATURE latch (mod.rs pre-execute site). Returns before executing the
-        // repeat, so the synthesis must run on a throwaway clone to keep history pairing valid.
         let mut messages = vec![Message::system("sys"), Message::user("task")];
         let same = || tool_turn("echo", r#"{"text":"x"}"#);
         let out = run_agent_loop(
@@ -12494,7 +10787,6 @@ mod tests {
             Some("synth-answer"),
             "the signature stop must still produce the model's answer"
         );
-        // The synthesis PROMPT stays on the clone; only the answer is appended.
         assert!(
             !messages.iter().any(|m| m
                 .content
@@ -12510,7 +10802,6 @@ mod tests {
         );
         assert_valid_history(&messages);
 
-        // Route 2: the EVIDENCE ledger (post-execute site) — distinct args, one repeated failure.
         let mut turns: Vec<_> = (1..=4)
             .map(|n| tool_turn("fail", &format!(r#"{{"n":"{n}"}}"#)))
             .collect();
@@ -12534,9 +10825,6 @@ mod tests {
         reason = "Keep process-global AIZEN_HOME stable while awaited destructive calls acquire writer leases; lease failures would invalidate the evidence test"
     )]
     async fn successful_edit_always_counts_as_evidence() {
-        // The report is constant, but every invocation commits a distinct native write. Only the
-        // actual edit evidence can reset the episode after the first report has lost its novelty.
-        // These writes prove progress, not completion: this fixture disables the verifier.
         struct ConstantReport(std::sync::Arc<dyn Tool>);
         impl Tool for ConstantReport {
             fn name(&self) -> &str {
@@ -12634,7 +10922,6 @@ mod tests {
             enable_hill_climb: false,
             ..Default::default()
         };
-        // 3 distinct tool turns then finish: would hit max_iters=2, but auto-extend to 4 lets it finish.
         let turns = vec![
             tool_turn("echo", r#"{"text":"1"}"#),
             tool_turn("echo", r#"{"text":"2"}"#),
@@ -12651,13 +10938,9 @@ mod tests {
         );
     }
 
-    // ── P1 anti-loop overhaul (W1/W2/W3/W4/W6/W9/W10) ─────────────────────────
-
     #[tokio::test]
     async fn two_cycle_oscillation_stops() {
         let r = registry();
-        // A,B,A,B,… never converging. The old single-slot last_sig ran to MaxIters (consecutive
-        // signatures always differ); the ring's 2-cycle detector must stop it within a few turns.
         let c = AgentConfig {
             max_iters: 30,
             auto_extend_to: 30,
@@ -12681,12 +10964,6 @@ mod tests {
             StopReason::Divergence,
             "A,B,A,B oscillation must be caught"
         );
-        // An A,B,A,B echo oscillation replays bodies it has already seen, so the EVIDENCE guard now
-        // reaches the stop first (turn 5) — one turn before the 2-cycle signature detector would fire
-        // at 6. Both are correct verdicts on this script, so pin the bound rather than which mechanism
-        // won the race: an oscillation must die quickly, not run to the cap of 30. The detector itself
-        // is pinned directly by `is_two_cycle_detects_abab_only` (pure) and by
-        // `productive_poll_loop_not_stopped` (the false-positive side).
         assert!(
             out.iters <= 6,
             "an oscillation must be stopped within a few turns, got {}",
@@ -12698,26 +10975,17 @@ mod tests {
     fn is_two_cycle_detects_abab_only() {
         use std::collections::VecDeque;
         let ring = |v: &[&str]| VecDeque::from(v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-        // Genuine A,B,A,B: ring tail [A,B,A], current B completes it.
         assert!(is_two_cycle(&ring(&["a", "b", "a"]), "b"));
-        // Immediate repeat A,A,A is NOT a 2-cycle (the two alternating signatures must differ).
         assert!(!is_two_cycle(&ring(&["a", "a", "a"]), "a"));
-        // Three distinct calls: no cycle.
         assert!(!is_two_cycle(&ring(&["a", "b", "c"]), "d"));
-        // Too short to judge.
         assert!(!is_two_cycle(&ring(&["a", "b"]), "a"));
-        // INTERSPERSED (…B,X,A + current B) is intentionally NOT caught — left to the thrash guard.
         assert!(!is_two_cycle(&ring(&["b", "x", "a"]), "b"));
-        // ring tail [A,B,A] + current A is an immediate repeat, not a 2-cycle.
         assert!(!is_two_cycle(&ring(&["a", "b", "a"]), "a"));
     }
 
     #[tokio::test]
     async fn productive_poll_loop_not_stopped() {
         let r = registry();
-        // A,B,A,B of two fixed-arg calls that each return NEW content every time (a legit poll/consume
-        // loop). The 2-cycle detector must NOT hard-stop it: the novel content clears the latch each
-        // time, so it runs to completion. (Regression test for the false-positive the review found.)
         let c = AgentConfig {
             max_iters: 8,
             auto_extend_to: 8,
@@ -12745,7 +11013,6 @@ mod tests {
 
     #[test]
     fn canonicalization_collapses_whitespace_and_key_order() {
-        // W2: reformatted-JSON whitespace and key reordering must NOT dodge the signature.
         let a = vec![call("1", "echo", r#"{"text":"x"}"#)];
         let b = vec![call("1", "echo", r#"{  "text" :   "x"  }"#)];
         assert_eq!(
@@ -12764,8 +11031,6 @@ mod tests {
 
     #[test]
     fn pagination_window_kept_distinct_in_signature() {
-        // W2 guardrail: a DIFFERENT read window is different work and must stay a distinct signature —
-        // legit sequential paging must never be collapsed into a divergence.
         let p1 = vec![call("1", "file_read", r#"{"path":"X","start":1,"end":50}"#)];
         let p2 = vec![call(
             "1",
@@ -12782,9 +11047,6 @@ mod tests {
     #[tokio::test]
     async fn padded_flail_with_stale_read_still_stops() {
         let r = registry();
-        // Every turn pads a failing call with a throwaway echo of CONSTANT bytes. The old guard reset
-        // on the one non-failure result and never stopped; now the stale echo is not novel, so the
-        // unproductive streak climbs to a stop.
         let c = AgentConfig {
             max_iters: 20,
             auto_extend_to: 20,
@@ -12813,8 +11075,6 @@ mod tests {
     #[tokio::test]
     async fn useless_successful_reread_loop_stops() {
         let r = registry();
-        // Distinct args (no divergence) but the tool returns CONSTANT bytes — novel only once, then
-        // the streak climbs to a stop. A successful-but-useless loop must terminate, not run to cap.
         let c = AgentConfig {
             max_iters: 20,
             auto_extend_to: 20,
@@ -12847,9 +11107,6 @@ mod tests {
     )]
     async fn legit_reread_after_failed_edit_recovers() {
         let r = registry();
-        // THE hardest trap: the system-prompt-sanctioned recovery — a failed edit, then a re-read
-        // (stale bytes) to copy exact text, then a SUCCESSFUL edit. The fresh failure is evidence;
-        // the stale re-read is only the first flat turn, so no nudge fires before the edit resets it.
         let c = AgentConfig {
             approval_mode: crate::core::approval::ApprovalMode::Yolo,
             max_iters: 10,
@@ -12858,15 +11115,12 @@ mod tests {
         };
         let mut messages = vec![Message::system("sys"), Message::user("task")];
         let chat = scripted(vec![
-            tool_turn("echo", r#"{"text":"filecontent"}"#), // seed: read the file
-            tool_turn("fail", r#"{}"#),                     // failed edit
-            tool_turn("echo", r#"{"text":"filecontent"}"#), // re-read to copy exact text (stale bytes)
-            tool_turn("delete", r#"{"x":"1"}"#),            // successful edit → resets everything
+            tool_turn("echo", r#"{"text":"filecontent"}"#),
+            tool_turn("fail", r#"{}"#),
+            tool_turn("echo", r#"{"text":"filecontent"}"#),
+            tool_turn("delete", r#"{"x":"1"}"#),
             final_turn("recovered"),
         ]);
-        // Same home-stability need as the divergence test above: the delete call's writer lease
-        // resolves its lock path through `aizen_home()`, and a concurrent sandbox flip can fail
-        // it — turning the "successful edit resets everything" step into a failure.
         let _g = crate::core::config::TEST_HOME_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -12877,7 +11131,6 @@ mod tests {
             "legit re-read→retry recovery must not be punished"
         );
         assert_eq!(out.final_text.as_deref(), Some("recovered"));
-        // No two consecutive evidence-flat turns occur, so no nudge of either kind must appear.
         assert!(
             !messages.iter().any(|m| m.role == "system"
                 && m.content.as_deref().is_some_and(|c| {
@@ -12894,11 +11147,6 @@ mod tests {
     )]
     async fn repeated_identical_destructive_call_stops() {
         let r = registry();
-        // A repeated IDENTICAL successful destructive call (same signature, same body — models
-        // `git commit --allow-empty`, `>> log`, a no-op file_write) must hard-stop as Divergence, not
-        // run to the extended cap re-executing the side effect. Regression guard: a successful edit is
-        // "productive" for the thrash streak but must NOT clear the divergence latch (only novel
-        // content does), or the insert()==false hard-stop becomes unreachable.
         let c = AgentConfig {
             approval_mode: crate::core::approval::ApprovalMode::Yolo,
             max_iters: 4,
@@ -12913,11 +11161,6 @@ mod tests {
             tool_turn("delete", r#"{}"#),
             final_turn("unreached"),
         ];
-        // Serialize with home-MUTATING sandbox tests: the destructive call's writer lease resolves
-        // its lock path through `aizen_home()` AT ACQUIRE TIME, so a concurrent sandbox flip
-        // (AIZEN_HOME repointed / tree deleted) can fail call #1 — then the first SUCCESS lands on
-        // the nudge iteration, its novel content clears the divergence latch once, and the
-        // hard-stop drifts 3 → 4. The exact-iteration assertion below needs a stable home.
         let _g = crate::core::config::TEST_HOME_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -12938,8 +11181,6 @@ mod tests {
     #[tokio::test]
     async fn large_task_many_distinct_edits_no_false_positive() {
         let r = registry();
-        // A big task that lands many DISTINCT successful edits must never be flagged: each edit is
-        // productive (streak pinned 0) and distinct args keep signatures distinct (no divergence).
         let c = AgentConfig {
             approval_mode: crate::core::approval::ApprovalMode::Yolo,
             max_iters: 30,
@@ -12971,9 +11212,6 @@ mod tests {
     #[tokio::test]
     async fn repeat_after_progress_gets_fresh_nudge() {
         let r = registry();
-        // W6: a repeated call, then genuine progress (clears the nudge memory), then the SAME call
-        // repeats again — it must earn a FRESH nudge and recover. The old run-global latch would have
-        // hard-stopped Divergence at the later repeat.
         let c = AgentConfig {
             max_iters: 12,
             auto_extend_to: 12,
@@ -12981,10 +11219,10 @@ mod tests {
         };
         let turns = vec![
             tool_turn("echo", r#"{"text":"x"}"#),
-            tool_turn("echo", r#"{"text":"x"}"#), // immediate repeat → nudge
-            tool_turn("echo", r#"{"text":"y"}"#), // progress → clears nudged_sigs
             tool_turn("echo", r#"{"text":"x"}"#),
-            tool_turn("echo", r#"{"text":"x"}"#), // repeat again → FRESH nudge (not a hard stop)
+            tool_turn("echo", r#"{"text":"y"}"#),
+            tool_turn("echo", r#"{"text":"x"}"#),
+            tool_turn("echo", r#"{"text":"x"}"#),
             final_turn("recovered"),
         ];
         let out = run_agent(scripted(turns), &c, &r, "sys", "task")
@@ -13000,18 +11238,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_progressing_run_is_continued_past_the_step_cap_instead_of_cut_off() {
-        // THE regression this exists for: aizen stopping mid-task. A run that keeps producing NEW
-        // evidence every turn is not wandering — it is a big task still moving — but the step cap cut
-        // it off anyway, synthesized "here's how far I got", and left the user to type "continue".
-        // With a continuation budget it grants itself the room and finishes.
         let r = registry();
         let c = AgentConfig {
             max_iters: 3,
-            auto_extend_to: 6, // one auto-extend, then continuations take over
+            auto_extend_to: 6,
             max_continuations: 2,
             ..cfg()
         };
-        // 11 productive turns: 3 (cap) + 3 (extend) + 3 + 3 (two continuations) = 12 slots available.
         let mut turns: Vec<_> = (0..11)
             .map(|i| tool_turn("echo", &format!(r#"{{"text":"new {i}"}}"#)))
             .collect();
@@ -13031,8 +11264,6 @@ mod tests {
             "it must actually have run past the extended cap ({} steps)",
             out.iters
         );
-        // The grant is a `user`-role block the model can't treat as ambient noise, and it says
-        // "continue from where you are" rather than "start over".
         let grants: Vec<_> = messages
             .iter()
             .filter(|m| {
@@ -13052,9 +11283,6 @@ mod tests {
 
     #[tokio::test]
     async fn continuation_budget_is_a_ceiling_not_a_licence_to_run_forever() {
-        // "Don't stop early" must never become "never stop". Once the continuation budget is spent, a
-        // still-progressing run DOES hit MaxIters — bounded by
-        // `auto_extend_to + max_continuations * max_iters`.
         let r = registry();
         let c = AgentConfig {
             max_iters: 2,
@@ -13062,7 +11290,6 @@ mod tests {
             max_continuations: 1,
             ..cfg()
         };
-        // Endless novel progress: 4 (extended) + 2 (one continuation) = 6 steps, then stop.
         let turns: Vec<_> = (0..40)
             .map(|i| tool_turn("echo", &format!(r#"{{"text":"new {i}"}}"#)))
             .collect();
@@ -13238,9 +11465,6 @@ mod tests {
 
     #[tokio::test]
     async fn an_elapsed_deadline_stops_before_spending_a_model_call() {
-        // The wall-clock ceiling is checked at the TOP of the loop, so a run whose deadline is already
-        // gone must not reach the gateway at all — the point is to stop spending, and a "deadline" that
-        // still buys one more 300s call is not one.
         let r = registry();
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = calls.clone();
@@ -13249,8 +11473,6 @@ mod tests {
             std::future::ready(Ok(final_turn("should never be reached")))
         };
         let c = AgentConfig {
-            // `Instant` is monotonic, so a deadline captured now has necessarily elapsed by the time
-            // the loop reads the clock — no sleep needed to make this deterministic.
             deadline: Some(std::time::Instant::now()),
             ..cfg()
         };
@@ -13262,8 +11484,6 @@ mod tests {
             0,
             "an elapsed deadline must not spend a model call"
         );
-        // Deliberately NO synthesis on this path: writing a summary would cost one more call on top of
-        // an already-blown ceiling. The caller labels the partial work from the stop reason instead.
         assert!(
             out.final_text.is_none(),
             "a deadline stop must not pay for a synthesis call"
@@ -13281,30 +11501,18 @@ mod tests {
             .unwrap_or_else(|error| error.into_inner());
         let fixture = crate::core::file_placement::tests::TestDir::new();
         let _env = crate::core::config::EnvGuard::set([("AIZEN_HOME", fixture.path())]);
-        // The case the ceiling exists for: a run that is making genuine progress (fresh tool call every
-        // turn, so neither the divergence latch nor the stall guard fires) and has plenty of budget
-        // left. Steps alone would let it continue; only time stops it.
-        //
-        // Goal mode is armed on purpose. It bypasses the STEP cap by design ("run until the goal is
-        // done"), and that is exactly the shape that needs a wall clock — so the deadline check sits
-        // outside the `!goal_mode` guard, and this pins that.
         let r = registry();
         let base = cfg();
-        // Leave time for the first real tool lease to settle on a loaded Windows runner.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = calls.clone();
         let chat = move |_m: Vec<Message>, _d: Vec<ToolDef>| {
             let n = seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             async move {
-                // Finish one ordinary turn, then return strictly after the deadline so the
-                // next tool launch is refused before any worker can race the timer.
                 if n >= 1 {
                     let after_deadline = deadline + std::time::Duration::from_millis(100);
                     tokio::time::sleep_until(tokio::time::Instant::from_std(after_deadline)).await;
                 }
-                // A DISTINCT argument each turn: two identical calls would trip the divergence latch
-                // and stop the run for the wrong reason, hiding whether the deadline works at all.
                 Ok(tool_turn("echo", &format!(r#"{{"text":"step {n}"}}"#)))
             }
         };
@@ -13321,8 +11529,6 @@ mod tests {
             StopReason::Deadline,
             "time must stop a healthy run even in goal mode, which ignores the step cap"
         );
-        // Bounds are wide on purpose — this asserts the SHAPE (work happened, then time cut it), not a
-        // step count, so a loaded CI box changes the number without failing the test.
         assert!(out.iters >= 1, "work should have happened before the cut");
         assert!(
             out.iters < 50,
@@ -13333,8 +11539,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_future_deadline_does_not_disturb_an_ordinary_run() {
-        // The knob must be inert until it fires: a generous ceiling has to leave a normal run
-        // byte-identical, otherwise enabling it by default would change every dispatch's behavior.
         let r = registry();
         let c = AgentConfig {
             deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(3600)),
@@ -13349,18 +11553,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_looping_or_stalled_run_is_never_granted_a_continuation() {
-        // The grant is conditional on HEALTH, and health is judged by the same two signals the
-        // auto-extend uses: an open divergence latch or a flat evidence ledger. A run that is
-        // thrashing must still be stopped promptly — otherwise the continuation budget would just
-        // multiply the length of a loop the guards exist to cut.
         let r = registry();
         let c = AgentConfig {
             max_iters: 8,
-            auto_extend_to: 8, // room to spare: the GUARD must end this, not the cap
-            max_continuations: 5, // generous — and still must not be spent
+            auto_extend_to: 8,
+            max_continuations: 5,
             ..cfg()
         };
-        // Same failing call forever: the divergence latch + flat ledger both fire.
         let turns: Vec<_> = (0..20).map(|_| tool_turn("fail", "{}")).collect();
         let mut messages = vec![Message::system("sys"), Message::user("task")];
         let out = run_agent_loop(scripted(turns), &c, &r, &mut messages)
@@ -13384,9 +11583,6 @@ mod tests {
             "an unhealthy run is never granted a continuation"
         );
 
-        // The other route to the same rule: when the cap is reached WHILE the latch is open, the
-        // boundary breaks (MaxIters) instead of handing out room — the grant is gated on health, and a
-        // small cap must not turn a thrashing run into a long one.
         let c_tight = AgentConfig {
             max_iters: 2,
             auto_extend_to: 4,
@@ -13418,9 +11614,6 @@ mod tests {
         reason = "Serialize the process-global todo fixture through awaited stall-recovery reads and cleanup; the loop uses the separate TODOS mutex"
     )]
     async fn stall_recovery_changes_approach_while_todos_are_open_then_stops() {
-        // The stall guard is right that nothing new landed — but with the model's OWN plan still open,
-        // ending the run abandons work it declared unfinished. One bounded recovery turn is spent
-        // demanding a different approach; if the run goes flat AGAIN, it stops for real.
         let _g = todo::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         todo::set(vec![todo::Todo::new(
             "still-open",
@@ -13430,11 +11623,10 @@ mod tests {
         let c = AgentConfig {
             max_iters: 30,
             auto_extend_to: 30,
-            enable_todo_poke: true, // the gate that says "this run has a declared plan"
+            enable_todo_poke: true,
             max_stall_recoveries: 1,
             ..cfg()
         };
-        // Distinct args, ONE failure class → no signature loop, but the ledger goes flat.
         let mut turns: Vec<_> = (1..=8)
             .map(|n| tool_turn("fail", &format!(r#"{{"n":"{n}"}}"#)))
             .collect();
@@ -13480,8 +11672,6 @@ mod tests {
         reason = "Keep the process-global todo fixture empty throughout awaited stall-recovery checks; the loop uses the separate TODOS mutex"
     )]
     async fn no_stall_recovery_without_an_open_plan() {
-        // Without incomplete todos there is no evidence the work is unfinished, so the stall guard
-        // keeps its original prompt stop — the recovery must not fire on every flat run.
         let _g = todo::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         todo::clear();
         let r = registry();
@@ -13513,9 +11703,6 @@ mod tests {
 
     #[test]
     fn stall_recovery_resets_the_episode_but_keeps_what_was_ruled_out() {
-        // `recover` must clear the flat episode AND the nudged latch (so the next episode re-earns its
-        // warning before it can stop the run), while KEEPING the success/failure keys — those are the
-        // memory of what has been ruled out, and forgetting them would let a re-read pose as evidence.
         let mut ledger = StallLedger::new(0);
         assert!(ledger.note_failure("fail", "error: boom"));
         ledger.observe(false);
@@ -13532,7 +11719,6 @@ mod tests {
             !ledger.note_failure("fail", "error: boom"),
             "the same failure class is still known — no fake evidence"
         );
-        // A second flat episode still warns, then stops: the contract holds per episode.
         ledger.observe(false);
         ledger.observe(false);
         assert!(ledger.should_nudge());
@@ -13544,8 +11730,6 @@ mod tests {
     #[tokio::test]
     async fn maxiters_synthesizes_final_answer() {
         let r = registry();
-        // W9: 3 productive echoes exhaust the cap; the tool-free synthesis call then produces a final
-        // answer where the old code returned None.
         let c = AgentConfig {
             max_iters: 3,
             auto_extend_to: 3,
@@ -13555,7 +11739,7 @@ mod tests {
             tool_turn("echo", r#"{"text":"1"}"#),
             tool_turn("echo", r#"{"text":"2"}"#),
             tool_turn("echo", r#"{"text":"3"}"#),
-            final_turn("synth-answer"), // consumed by the synthesis call
+            final_turn("synth-answer"),
         ];
         let out = run_agent(scripted(turns), &c, &r, "sys", "task")
             .await
@@ -13572,7 +11756,6 @@ mod tests {
     #[tokio::test]
     async fn maxiters_synthesis_degrades_to_none_on_error() {
         let r = registry();
-        // If the synthesis call itself errors, MaxIters degrades to final_text None without panicking.
         let c = AgentConfig {
             max_iters: 3,
             auto_extend_to: 3,
@@ -13644,7 +11827,6 @@ mod tests {
             "synthesis must pass EMPTY tool defs (tool-free)"
         );
         assert_eq!(out.final_text.as_deref(), Some("final answer"));
-        // Throwaway-clone invariant (#3): the synthesis PROMPT must not leak into real history…
         assert!(
             !messages.iter().any(|m| m
                 .content
@@ -13652,7 +11834,6 @@ mod tests {
                 .is_some_and(|c| c.contains("reached the step limit"))),
             "the synthesis prompt must live only on the throwaway clone, never real messages"
         );
-        // …but the synthesized ANSWER is appended so multi-turn callers keep it.
         assert!(
             messages
                 .iter()
@@ -13664,8 +11845,6 @@ mod tests {
     #[tokio::test]
     async fn wanderer_not_auto_extended() {
         let r = registry();
-        // W10: a wandering run (unproductive at the cap) must NOT be granted the extension — it
-        // proceeds to the MaxIters synthesis at the base cap instead of getting a bigger budget.
         let c = AgentConfig {
             max_iters: 3,
             auto_extend_to: 6,
@@ -13701,9 +11880,7 @@ mod tests {
             enable_hill_climb: false,
             ..Default::default()
         };
-        // Prime an oversized history: ~600 chars ≈ 150 tok, well past 90% of the 100-tok window.
         let mut messages = vec![Message::system("sys"), Message::user("x".repeat(600))];
-        // Two tool turns then finish — the guard must fire ONCE, not on every iteration.
         let chat = scripted(vec![
             tool_turn("echo", r#"{"text":"a"}"#),
             tool_turn("echo", r#"{"text":"b"}"#),
@@ -13728,7 +11905,6 @@ mod tests {
     #[tokio::test]
     async fn context_guard_disabled_when_window_zero() {
         let r = registry();
-        // context_window defaults to 0 → guard off even with a huge history.
         let c = AgentConfig {
             max_iters: 5,
             auto_extend_to: 5,
@@ -13755,8 +11931,6 @@ mod tests {
 
     #[tokio::test]
     async fn context_guard_threshold_is_config_driven() {
-        // P-ctx4: the wrap-up guard reads context_guard_pct, not a hardcoded 90. Set it to 50 and a
-        // half-full window must trip it; set it to 0 and even a full window must not.
         let r = registry();
         let mk = |pct: u8| AgentConfig {
             max_iters: 5,
@@ -13770,7 +11944,6 @@ mod tests {
             enable_hill_climb: false,
             ..Default::default()
         };
-        // ~260 chars ≈ 65 tok → past 50% but under 90% of the 100-tok window.
         let hist = || vec![Message::system("sys"), Message::user("x".repeat(260))];
         let fired = |msgs: &[Message]| {
             msgs.iter().any(|m| {
@@ -13814,8 +11987,6 @@ mod tests {
 
     #[test]
     fn estimator_counts_tool_call_args_and_overheads() {
-        // A file_edit-style turn: content null, the whole payload rides in `arguments` — the old
-        // content-only estimate scored this ZERO.
         let big_args = "x".repeat(4000);
         let mut m = Message::system("");
         m.role = "assistant".into();
@@ -13826,8 +11997,7 @@ mod tests {
             tok >= 1000,
             "4000-char arguments must dominate the estimate, got {tok}"
         );
-        // Content-only messages count content/4 plus the flat envelope.
-        let plain = Message::user("abcd".repeat(100)); // 400 chars → 100 tok
+        let plain = Message::user("abcd".repeat(100));
         assert_eq!(estimate_message_tokens(&plain), 100 + MSG_OVERHEAD_TOK);
     }
 
@@ -13880,7 +12050,6 @@ mod tests {
 
     #[test]
     fn prompt_tier_heuristic_and_override() {
-        // Small/local families and size suffixes → strict.
         assert_eq!(
             prompt_tier_for("qwen2.5-coder-7b", None),
             PromptTier::Strict
@@ -13904,20 +12073,17 @@ mod tests {
             PromptTier::Strict,
             "size suffix"
         );
-        // Frontier / unknown → full (the safe default).
         assert_eq!(prompt_tier_for("claude-sonnet-4-6", None), PromptTier::Full);
         assert_eq!(prompt_tier_for("gpt-4o", None), PromptTier::Full);
         assert_eq!(
             prompt_tier_for("totally-unknown-model", None),
             PromptTier::Full
         );
-        // Whole-token matching: substrings never false-positive.
         assert_eq!(prompt_tier_for("geminiacs-pro", None), PromptTier::Full);
         assert_eq!(
             prompt_tier_for("nanotech-writer-xl", None),
             PromptTier::Full
         );
-        // Config override beats the heuristic, both ways.
         assert_eq!(
             prompt_tier_for("gpt-4o", Some("strict")),
             PromptTier::Strict
@@ -13930,12 +12096,9 @@ mod tests {
 
     #[test]
     fn system_prompt_is_byte_stable_per_tier() {
-        // build_system_prompt reads global HOME state (skills/persona/config) — serialize with the
-        // other sandboxing tests or a concurrent skill-write makes the two builds differ.
         let _g = crate::core::config::TEST_HOME_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        // Same inputs → identical bytes (the prefix-cache invariant), on both tiers.
         let a = build_system_prompt("/w", "linux", "2026-07-05", "gpt-4o", None);
         let b = build_system_prompt("/w", "linux", "2026-07-05", "gpt-4o", None);
         assert_eq!(a, b, "full tier must be deterministic");
@@ -13950,9 +12113,31 @@ mod tests {
     }
 
     #[test]
+    fn surface_system_prompt_bundle_is_lean_and_matches_surface_prompt() {
+        let _g = crate::core::config::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let bundle = build_surface_system_prompt_bundle("/w", "windows", "2026-12-08", "gpt-4o");
+        assert!(bundle.dynamic.is_empty());
+        assert!(bundle.stable.contains("<environment>"));
+        for omitted in [
+            "\n<project_context>\n",
+            "\n<skills>\n",
+            "\n<agents>\n",
+            "\n<response_visuals",
+            "\n<ultimate_mode>\n",
+            "\n<user_memory>\n",
+            "\n<persona>\n",
+            "\n<agent_identity>\n",
+            "\n<self>\n",
+        ] {
+            assert!(!bundle.stable.contains(omitted), "unexpected {omitted}");
+        }
+        assert!(computer::SurfacePrompt::new(&Message::system(bundle.stable)).is_some());
+    }
+
+    #[test]
     fn obfuscated_prompts_decode_correctly() {
-        // The build-time XOR must round-trip: a wrong key/decoder would corrupt UTF-8 (panic in
-        // decode) or drop the branding. Cheap guard so obfuscation can't silently break the prompt.
         let base = system_base();
         assert!(!base.is_empty(), "base prompt decoded empty");
         assert!(
@@ -13998,9 +12183,7 @@ mod tests {
             enable_hill_climb: false,
             ..Default::default()
         };
-        // ~1200 chars ≈ 300 tok estimated — far under 90% of the 1000-tok window on its own.
         let mut messages = vec![Message::system("sys"), Message::user("x".repeat(1200))];
-        // …but the provider reports the request REALLY was 950 prompt tokens (code-heavy tokenization).
         let mut anchored = tool_turn("echo", r#"{"text":"a"}"#);
         anchored.usage = Some(crate::core::types::Usage {
             prompt_tokens: Some(950),
@@ -14045,7 +12228,6 @@ mod tests {
     #[tokio::test]
     async fn compacting_loop_summarizes_older_turns_when_over_threshold() {
         let r = registry();
-        // window 100 tok, compact at 80% — the bulky multi-turn history below blows past it.
         let c = AgentConfig {
             context_window: 100,
             compact_at_pct: 80,
@@ -14095,7 +12277,6 @@ mod tests {
                 .is_some_and(|x| x.contains("DENSE_SUMMARY_OK"))),
             "older turns were summarized into the injected compaction note"
         );
-        // The bulky first turn was folded into the summary (no longer present verbatim).
         assert!(
             !messages.iter().any(|m| m
                 .content
@@ -14633,8 +12814,6 @@ mod tests {
             )
             .unwrap();
         });
-        // A disjoint native body remains admitted. Whole-tree admission would conflict with its
-        // shared global gate; the undo must acquire only the selected exact resource instead.
         let b = NativeResource::resolve(&root.join("b.txt")).unwrap();
         let _sibling = crate::core::exec_ctx::with_current(config.exec_ctx.clone(), || {
             NativeResourceLease::acquire(
@@ -14771,8 +12950,6 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let (temp, mut c) = placement_executor_fixture();
-        // Coordination/audit storage is not an approved placement destination. Keep the fixture's
-        // process home separate so bookkeeping cannot satisfy the absent placement-root assertion.
         let _env = crate::core::config::EnvGuard::set([(
             "AIZEN_HOME",
             temp.path().join("coordination-home"),
@@ -14819,8 +12996,6 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         let (_temp, c) = placement_executor_fixture();
         let home = c.exec_ctx.placement().unwrap().home_root().to_path_buf();
-        // Runtime bookkeeping shares the data root. Pin an existing home before preparation so
-        // unrelated store activity cannot create an unowned ancestor inside this approval baseline.
         std::fs::create_dir(&home).unwrap();
         let _env = crate::core::config::EnvGuard::set([("AIZEN_HOME", &home)]);
         let root = c.effective_root();
@@ -15063,7 +13238,6 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let (temp, c) = placement_executor_fixture();
-        // Coordination storage is independent of the still-uncreated placement destination.
         let _env = crate::core::config::EnvGuard::set([(
             "AIZEN_HOME",
             temp.path().join("coordination-home"),
@@ -15113,8 +13287,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn execute_calls_parallel_preserves_order() {
-        // 3 read-only echo calls in one turn → concurrent run; results re-stitch in CALL order
-        // regardless of completion order.
         let r = registry();
         let calls = vec![
             call("1", "echo", r#"{"text":"first"}"#),
@@ -15159,9 +13331,6 @@ mod tests {
             .map(|i| call(&format!("id-{i}"), "slow_reader", "{}"))
             .collect();
 
-        // Without an expired deadline every call must actually run. This proves dispatch starts
-        // real workers, independently of how long setup takes on a loaded machine — the deadline
-        // run below may legitimately start none when the deadline lapses before dispatch.
         let started = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut registry = ToolRegistry::new();
         registry.register(Box::new(SlowReader {
@@ -15180,9 +13349,6 @@ mod tests {
             "a healthy batch dispatches every call"
         );
 
-        // One absolute deadline for the whole batch. Whether dispatch beats the deadline depends on
-        // the machine; the contract under test is that every call ends at that deadline, no later
-        // window starts, and the run does not serialize one deadline per collected worker.
         let started = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut registry = ToolRegistry::new();
         registry.register(Box::new(SlowReader {
@@ -15341,7 +13507,6 @@ mod tests {
             &mut baseline,
             &[],
         ));
-        // Release detached blocking bodies even if a driver assertion fails.
         let unknown_release = ReleaseOnDrop(unknown_release);
         let sibling_release = ReleaseOnDrop(sibling_release);
         let controller = async {
@@ -15390,8 +13555,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn execute_calls_parallel_is_fail_soft() {
-        // echo + fail are both read-only/safe → concurrent; one tool's error must not drop its
-        // sibling's result (fail-soft, no sibling abort).
         let r = registry();
         let calls = vec![
             call("1", "echo", r#"{"text":"ok"}"#),
@@ -15409,12 +13572,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_write_outside_the_repo_runs_instead_of_being_refused() {
-        // REGRESSION: the checkpoint stage used to REFUSE any `WorkspaceEffect::External` write
-        // ("protected change targets a path outside the current repository"), which silently
-        // reinstated the workspace boundary that `builtin::confine` documents as REMOVED — so a
-        // legitimate write to a sibling project (`../aizen_web/x`) was impossible, and because the
-        // refusal was deterministic the model retried it until the divergence guard killed the turn.
-        // The body must RUN; missing rewind coverage is reported, not enforced as a veto.
         let r = registry();
         let c = AgentConfig {
             approval_mode: crate::core::approval::ApprovalMode::Yolo,
@@ -15430,9 +13587,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn execute_calls_destructive_is_a_barrier_siblings_still_run() {
-        // delete is destructive → a BARRIER (approval gating preserved), but the safe sibling
-        // BEFORE it still executes concurrently-eligible; order kept.
-        // non-TTY test env → delete safe-denied.
         let r = registry();
         let calls = vec![
             call("1", "echo", r#"{"text":"x"}"#),
@@ -15450,7 +13604,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn execute_calls_single_call_works() {
-        // a lone safe call runs (one-handle run) and yields the same result.
         let r = registry();
         let results = exec(&r, &[call("1", "echo", r#"{"text":"solo"}"#)], &cfg()).await;
         assert_eq!(results, vec![("1".to_string(), "solo".to_string())]);
@@ -15458,7 +13611,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn execute_calls_parallel_above_cap_keeps_order() {
-        // > MAX_PARALLEL calls → windowed; order still preserved.
         let r = registry();
         let calls: Vec<ToolCall> = (0..(MAX_PARALLEL * 2 + 1))
             .map(|i| call(&format!("id{i}"), "echo", &format!(r#"{{"text":"v{i}"}}"#)))
@@ -15477,8 +13629,6 @@ mod tests {
         reason = "Keep process-global AIZEN_HOME stable through the awaited delete's writer lease so a successful edit really arms self-review"
     )]
     async fn self_review_fires_once_after_edits_then_allows_done() {
-        // enable_self_review + an edit → the first "done" is intercepted by ONE review turn
-        // (nudge mode — no oracle), the second "done" is accepted.
         let _g = crate::core::config::TEST_HOME_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -15547,7 +13697,6 @@ mod tests {
 
     #[test]
     fn review_blocking_classification() {
-        // A [BLOCKING] tag anywhere → gates Done; an all-[ADVISORY] review does not.
         assert!(review_is_blocking(
             "[BLOCKING] src/a.rs:10 off-by-one in the loop bound"
         ));
@@ -15716,8 +13865,6 @@ mod tests {
             call("1", "echo", r#"{"text":"fresh"}"#),
             call("2", "echo", r#"{"text":"normal"}"#),
         ];
-        // Position 0 was eagerly started (with a distinguishable payload) — adoption must use it,
-        // never re-run the tool.
         let h = tools::StartedSafeCall::start(
             calls[0].id.clone(),
             tools::PreparedToolCall::new(serde_json::json!({"text": "fresh"})),
@@ -15799,15 +13946,10 @@ mod tests {
         let r = registry();
         let c = cfg();
         let starter = eager_starter(&r, &c);
-        // Empty arguments = a fragment that hasn't finished streaming. Running it would execute the
-        // tool with `{}` and waste a round trip on a missing-arg error.
         assert!(
             starter(0, &call("1", "echo", "")).is_none(),
             "an argument-less fragment must not start early"
         );
-        // …but it is NOT a barrier: the call is legitimate, just not ready, so later calls keep
-        // their head start. (Tripping the barrier here would silently disable eager execution for
-        // the rest of the response.)
         let h = starter(1, &call("2", "echo", r#"{"text":"b"}"#));
         assert!(h.is_some(), "a later valid call still starts eagerly");
         assert_eq!(h.unwrap().await.unwrap().text, "b");
@@ -15815,8 +13957,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn execute_calls_repairs_a_misnamed_arg_before_dispatch() {
-        // `echo` requires `text`; the model sent `message`. One stray key, one missing required key
-        // ⇒ unambiguous, so the call should just work instead of costing a round trip.
         let r = registry();
         let calls = vec![call("1", "echo", r#"{"message":"hello"}"#)];
         let mut sink: Vec<Message> = calls
@@ -15833,8 +13973,6 @@ mod tests {
         let r = registry();
         let c = cfg();
         let starter = eager_starter(&r, &c);
-        // The eager path must use the same schema repair as the normal executor. `echo` requires
-        // `text`; a single undeclared string key makes `message` an unambiguous alias.
         let h = starter(0, &call("1", "echo", r#"{"message":"hello"}"#))
             .expect("repairable read-only call should start eagerly");
         assert_eq!(h.await.unwrap().text, "hello");
@@ -15869,8 +14007,6 @@ mod tests {
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unrepairable_missing_args_get_a_schema_bearing_error() {
-        // Ambiguous (two strays) ⇒ no repair. The error must then TEACH: name the tool, state what it
-        // requires, and echo what was sent, so the retry is informed rather than another guess.
         let r = registry();
         let calls = vec![call("1", "echo", r#"{"a":"x","b":"y"}"#)];
         let mut sink: Vec<Message> = calls
@@ -15891,7 +14027,6 @@ mod tests {
         let r = registry();
         let c = cfg();
         let starter = eager_starter(&r, &c);
-        // Safe call → started early.
         let h = starter(0, &call("1", "echo", r#"{"text":"a"}"#));
         assert!(h.is_some(), "read-only call starts eagerly");
         assert_eq!(
@@ -15899,19 +14034,16 @@ mod tests {
             "a",
             "the eager body really ran"
         );
-        // Destructive call → None AND trips the barrier…
         assert!(
             starter(1, &call("2", "delete", "{}")).is_none(),
             "writes never start early"
         );
-        // …so a safe call AFTER it must not start either (prefix rule = barrier semantics).
         assert!(
             starter(2, &call("3", "echo", r#"{"text":"b"}"#)).is_none(),
             "post-barrier calls wait"
         );
     }
 
-    /// Records event order across threads for the barrier-semantics + drop tests.
     struct RecordingTool {
         name: &'static str,
         destructive: bool,
@@ -15947,9 +14079,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn barrier_partition_preserves_sequential_observability() {
-        // [read read WRITE read] ⇒ both reads END before the write STARTS; the write ENDS before
-        // the trailing read STARTS. Sequential observability — a read after a write always sees
-        // post-write state.
         let log = std::sync::Arc::new(Mutex::new(Vec::new()));
         let mut r = ToolRegistry::new();
         r.register(Box::new(RecordingTool {
@@ -15977,7 +14106,7 @@ mod tests {
             delay_ms: 5,
         }));
         let mut c = cfg();
-        c.approval_mode = crate::core::approval::ApprovalMode::Yolo; // clear the write barrier without a prompt
+        c.approval_mode = crate::core::approval::ApprovalMode::Yolo;
         let calls = vec![
             call("1", "read_a", "{}"),
             call("2", "read_b", "{}"),
@@ -16003,9 +14132,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dropped_turn_leaves_valid_history_with_placeholders() {
-        // The pre-fill invariant: Esc dropping the turn future mid-batch must leave a VALID
-        // history (assistant tool_calls each paired with a tool result) — placeholders where the
-        // work never completed. Strict gateways 400 on anything less.
         let log = std::sync::Arc::new(Mutex::new(Vec::new()));
         let mut r = ToolRegistry::new();
         r.register(Box::new(RecordingTool {
@@ -16024,7 +14150,6 @@ mod tests {
                 &mut messages,
             );
             tokio::pin!(fut);
-            // 60ms ≪ the 400ms tool sleep — the future is dropped mid-batch at scope end.
             let _ = tokio::time::timeout(std::time::Duration::from_millis(60), &mut fut).await;
         }
         assert_valid_history(&messages);
@@ -16036,12 +14161,8 @@ mod tests {
         assert_eq!(last.content.as_deref(), Some(INTERRUPTED_TOOL_PLACEHOLDER));
     }
 
-    // Turn cancellation is covered with independent tokens above; no test mutates TUI-global state.
-
     #[tokio::test]
     async fn loop_runs_a_parallel_tool_turn_then_finishes() {
-        // end-to-end through run_agent: one turn emits 3 safe tool calls (parallel path), next
-        // turn finishes. Proves the loop wires execute_calls correctly.
         let r = registry();
         let multi = ChatTurn {
             speech_final_verified: false,
@@ -16072,8 +14193,6 @@ mod tests {
 
     #[test]
     fn turn_made_edits_only_on_successful_destructive() {
-        // The verify gate arms (made_edits=true) only when a destructive tool SUCCEEDED. A
-        // read-only turn, an unknown tool, or a denied/errored destructive op must NOT arm.
         let r = registry();
         let res = |id: &str, s: &str| vec![(id.to_string(), s.to_string())];
         assert!(turn_made_edits(
@@ -16097,14 +14216,12 @@ mod tests {
             !turn_made_edits(&r, &[call("1", "nope", "{}")], &res("1", "error: unknown")),
             "unknown never arms"
         );
-        // mixed: one denied destructive + one successful destructive → arms
         let calls = vec![call("1", "delete", "{}"), call("2", "delete", "{}")];
         let results = vec![
             ("1".to_string(), "error: declined".to_string()),
             ("2".to_string(), "deleted".to_string()),
         ];
         assert!(turn_made_edits(&r, &calls, &results));
-        // W16: a write tool that no-op'd (identical content) wrote nothing → must not arm the gate.
         let noop = format!(
             "{}: f.txt already holds this exact content",
             crate::agent::builtin::NOOP_WRITE_PREFIX
@@ -16117,8 +14234,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn execute_calls_parallel_tolerates_duplicate_and_empty_ids() {
-        // Some gateways reuse ids / emit empty ids; position-based stitching must return BOTH
-        // results in original order, never overwrite or drop one (the HIGH bug the review caught).
         let r = registry();
         let calls = vec![
             call("dup", "echo", r#"{"text":"first"}"#),
@@ -16138,8 +14253,6 @@ mod tests {
 
     #[tokio::test]
     async fn read_only_run_does_not_invoke_verify_gate() {
-        // Gate ENABLED, but the run only reads → made_any_edits stays false → gate never fires (so
-        // no `cargo check` subprocess), and the loop reports Done normally.
         let r = registry();
         let c = AgentConfig {
             enable_verify_gate: true,
@@ -16176,8 +14289,6 @@ mod tests {
             ("AIZEN_PROJECT_ROOT", root.as_os_str()),
         ]);
         std::fs::create_dir(root.join(".aizen")).unwrap();
-        // A trusted fixture command writes source on every invocation, so its
-        // output can never prove that a stable snapshot was checked.
         std::fs::write(
             root.join(".aizen/verify.json"),
             serde_json::json!({"commands": ["echo verified>>input.txt"]}).to_string(),
@@ -16231,7 +14342,6 @@ mod tests {
         reason = "Keep process-global AIZEN_HOME stable through the awaited delete's writer lease so the no-manifest verification gate is actually exercised"
     )]
     async fn verify_gate_with_nothing_to_run_remains_incomplete_after_one_demand() {
-        // Absence is reported once; another unsupported completion claim is not a clean check.
         let _g = crate::core::config::TEST_HOME_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -16269,16 +14379,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // ── GOAL MODE (`/goal <text>`): the real loop paths ─────────────────────────
-    // These drive `run_agent_loop` with `cfg.goal = Some(..)` through scripted turns to exercise the
-    // ACTUAL goal gate + smart-retry code (not a re-implementation): premature-stop re-poke, the
-    // declared+verified handshake reaching Done, empty-200 retry (not treated as done), transient
-    // retry-then-succeed, permanent give-up after a bounded count, and clean Esc/cancel. They
-    // serialize on `goal::TEST_LOCK` because the completion handshake uses a process-global `PENDING`.
-
     fn empty_turn() -> ChatTurn {
-        // An HTTP-200 with neither content nor a tool call — this provider's most common silent
-        // failure. Goal mode must retry it, ordinary mode feeds it to the done cascade.
         ChatTurn {
             speech_final_verified: false,
             content: None,
@@ -16291,8 +14392,6 @@ mod tests {
         }
     }
 
-    /// Like `scripted`, but each queued item is a full `Result` so a test can script `chat()` ERRORS
-    /// (goal mode's retry classifies these); exhausting the queue yields a final `Ok("stop")`.
     fn scripted_results(
         items: Vec<Result<ChatTurn>>,
     ) -> impl Fn(Vec<Message>, Vec<ToolDef>) -> std::future::Ready<Result<ChatTurn>> {
@@ -16308,8 +14407,6 @@ mod tests {
     }
 
     fn goal_registry() -> ToolRegistry {
-        // The real `goal_complete` tool, so a scripted call actually records the PENDING claim the
-        // goal gate then drains — the genuine handshake, not a stub.
         let mut r = registry();
         r.register(Box::new(crate::agent::goal::GoalComplete));
         r
@@ -16332,8 +14429,6 @@ mod tests {
             ..cfg()
         };
         let mut messages = vec![Message::system("sys"), Message::user("task")];
-        // 1) model stops WITHOUT declaring → must be poked, not Done. 2) it calls goal_complete
-        // (records PENDING). 3) it stops → gate drains PENDING → Done.
         let chat = scripted(vec![
             final_turn("I think that's everything"),
             tool_turn("goal_complete", r#"{"summary":"added the flag"}"#),
@@ -16379,9 +14474,6 @@ mod tests {
             ..cfg()
         };
         let mut messages = vec![Message::system("sys"), Message::user("task")];
-        // An empty-200 FIRST: if it were fed to the done cascade the goal gate would poke (take_pending
-        // is None). Instead it must be retried silently — so we expect ZERO `[goal]` pokes and a
-        // non-empty Done from the real turn that follows.
         let chat = scripted(vec![
             empty_turn(),
             tool_turn("goal_complete", r#"{"summary":"finished"}"#),
@@ -16412,14 +14504,10 @@ mod tests {
 
     #[tokio::test]
     async fn ordinary_mode_retries_empty_200_instead_of_reporting_empty_done() {
-        // NOT goal mode. An empty-200 (no content, no tool calls) used to fall straight into the done
-        // cascade and, with no edits pending and no open todos, return Done with empty final_text —
-        // the "model went quiet, loop silently reported done" failure. It must instead retry on the
-        // bounded transient budget and return the real turn that follows.
         let r = registry();
         let c = AgentConfig {
             quiet: true,
-            max_transient_retries: 2, // the top-level default; the retry must fit inside it
+            max_transient_retries: 2,
             ..cfg()
         };
         let mut messages = vec![Message::system("sys"), Message::user("task")];
@@ -16435,21 +14523,13 @@ mod tests {
 
     #[tokio::test]
     async fn ordinary_mode_empty_200_errors_rather_than_reporting_a_silent_done() {
-        // THE BUG this pins: a spent budget used to FALL THROUGH with the empty turn, which reached
-        // the done cascade and returned `Done` with empty `final_text`. A provider that never spoke
-        // was therefore indistinguishable from a finished run — and for a delegated dispatch it
-        // surfaced as "(sub-agent produced no final answer)" under a `done` header, which is a
-        // failure reporting itself as a success. It must be an `Err`: every caller already handles
-        // that path (the sub-agent one even names the completed tool turns so partial edits are
-        // findable), and the loop still TERMINATES rather than spinning.
         let r = registry();
         let c = AgentConfig {
             quiet: true,
-            max_transient_retries: 1, // one retry, then give up
+            max_transient_retries: 1,
             ..cfg()
         };
         let mut messages = vec![Message::system("sys"), Message::user("task")];
-        // Three empties: initial + 1 retry both empty ⇒ budget spent on the 2nd.
         let chat = scripted(vec![empty_turn(), empty_turn(), empty_turn()]);
         let err = run_agent_loop(chat, &c, &r, &mut messages)
             .await
@@ -16459,8 +14539,6 @@ mod tests {
             msg.contains("empty"),
             "the error must name provider silence as the cause, got: {msg}"
         );
-        // History must be left exactly as it was found: the re-prompt this branch appends is rolled
-        // back on the error path, so a caller that retries the turn does not inherit a stray nudge.
         assert_eq!(
             messages.len(),
             2,
@@ -16470,14 +14548,6 @@ mod tests {
 
     #[tokio::test]
     async fn ordinary_mode_empty_200_error_carries_wire_note_and_raw_body_once() {
-        // THE FLOOD this pins, and the evidence that replaces it. The screenshot case: a quiet
-        // workflow child billed `completion` tokens with text in no parsed key, and the transcript
-        // filled with unnumbered `empty response — finish_reason=<absent>, …` lines — one per
-        // retry per child, printed by the CLIENT with no quiet gate. Now the client never prints;
-        // the loop prints ONE numbered line per retry carrying the wire note, and the bounded raw
-        // body is captured per empty-200 (a fixture with `empty_wire_raw: Some(..)` models what
-        // the client captures) and surfaced exactly ONCE — attached to the exhausted-budget error,
-        // where it settles "parser missed a key" vs "provider sent nothing" from the trace alone.
         let r = registry();
         let c = AgentConfig {
             quiet: true,
@@ -16493,10 +14563,6 @@ mod tests {
             r#"{"choices":[{"index":0,"message":{"content":[]}}],"usage":{"completion_tokens":42}}"#
                 .into(),
         );
-        // The wired turn is LAST: the exhausted-budget error reports the diagnostics of the
-        // attempt the budget dies on (each attempt captures fresh), so the first call returns the
-        // plain empty turn, the retry line carries nothing, and the second call — the one that
-        // spends the budget — is the one carrying the note + raw.
         let chat = scripted(vec![empty_turn(), wired]);
         let err = run_agent_loop(chat, &c, &r, &mut messages)
             .await
@@ -16524,12 +14590,6 @@ mod tests {
 
     #[tokio::test]
     async fn empty_200_retry_reprompts_instead_of_resending_the_same_request() {
-        // Re-sending the byte-identical request is what produced the observed run of many empty
-        // responses: a provider that answered a request with silence usually answers the same
-        // request with silence again. From the SECOND attempt on, a `user` re-prompt must be
-        // appended so each further attempt asks something the provider has not already refused.
-        // It stays in history when a retry finally lands — it is a legitimate turn the answer
-        // responds to.
         let r = registry();
         let c = AgentConfig {
             quiet: true,
@@ -16537,7 +14597,6 @@ mod tests {
             ..cfg()
         };
         let mut messages = vec![Message::system("sys"), Message::user("task")];
-        // empty, empty (→ re-prompt appended), then the real answer.
         let chat = scripted(vec![
             empty_turn(),
             empty_turn(),
@@ -16578,8 +14637,6 @@ mod tests {
             ..cfg()
         };
         let mut messages = vec![Message::system("sys"), Message::user("task")];
-        // A 5xx (transient) then the real work — goal mode must survive it (ordinary mode would return
-        // Err here, see `normal_mode_chat_error_is_fatal`).
         let chat = scripted_results(vec![
             Err(anyhow::anyhow!(
                 "upstream returned HTTP 503 Service Unavailable: overloaded"
@@ -16616,9 +14673,6 @@ mod tests {
             ..cfg()
         };
         let mut messages = vec![Message::system("sys"), Message::user("task")];
-        // A permanent 401 on every call: goal mode retries a small bounded number of times then
-        // SURFACES the error (it can't be fixed by retrying) — the "retry a few times then stop"
-        // product decision. Contrast with the transient case above which retries indefinitely.
         let chat = scripted_results(vec![
             Err(anyhow::anyhow!(
                 "upstream returned HTTP 401 Unauthorized: bad key"
@@ -16646,11 +14700,8 @@ mod tests {
 
     #[tokio::test]
     async fn normal_mode_chat_error_is_fatal_and_no_goal_tool() {
-        // With a ZERO retry budget, a chat error is fatal — the retry is driven by the budget alone,
-        // not by `cfg.goal`. (The production top level now carries a small non-zero budget; that is
-        // asserted separately by `top_level_default_absorbs_a_transient_blip`.)
         let r = registry();
-        let c = cfg(); // goal: None, max_transient_retries: 0
+        let c = cfg();
         let mut messages = vec![Message::system("sys"), Message::user("task")];
         let chat = scripted_results(vec![Err(anyhow::anyhow!(
             "upstream returned HTTP 503: overloaded"
@@ -16665,10 +14716,6 @@ mod tests {
 
     #[tokio::test]
     async fn top_level_default_absorbs_a_transient_blip() {
-        // The top level used to run with `max_transient_retries: 0`, so one 429/5xx twenty steps into
-        // a task discarded every step already completed and surfaced as an error the user could only
-        // answer with "continue". It now carries a small budget: the blip is absorbed and the work
-        // lands. Kept SMALL on purpose — someone is watching, and each attempt prints a retry line.
         let r = registry();
         let c = AgentConfig {
             quiet: true,
@@ -16697,21 +14744,8 @@ mod tests {
 
     #[tokio::test]
     async fn ordinary_mode_retries_transient_past_the_old_default_then_reports() {
-        // The interactive REPL now sets max_transient_retries=10 (Claude-CLI-style: ride out a
-        // gateway blip, then report clearly — never hang). Two facts to pin, both on the ORDINARY
-        // path (goal: None), because that is where a person is watching:
-        //   (a) the budget is honoured PAST the old default of 2 — a run that recovers after more
-        //       than two blips still succeeds (the whole point of raising it);
-        //   (b) blips that OUTLAST the budget end with the error, not an infinite spin.
-        //
-        // Both parts use SMALL failure counts on purpose: the retry sleeps are real wall-clock
-        // waits (`interactive_backoff_ms`, no paused-time test runtime available here), so a literal
-        // budget of 10 would sleep ~30s. Three failures already exceed the old default of 2, which
-        // is the regression this guards; the backoff's ceiling is unit-tested separately by
-        // `interactive_backoff_is_faster_than_goal`.
         let r = registry();
 
-        // (a) three transient failures (one more than the old default), then the real turn.
         let c = AgentConfig {
             max_transient_retries: 10,
             quiet: true,
@@ -16732,8 +14766,6 @@ mod tests {
             "three blips (past the old default of 2) must be ridden out, not cut short"
         );
 
-        // (b) failures that never stop must terminate with the error once the budget is spent —
-        // a definitive report, not a hang. Small budget so the real backoff sleeps stay short.
         let c_small = AgentConfig {
             max_transient_retries: 3,
             quiet: true,
@@ -16755,9 +14787,6 @@ mod tests {
 
     #[tokio::test]
     async fn delegated_loop_absorbs_bounded_transient_errors_but_not_permanent_ones() {
-        // A DELEGATED loop (task/workflow child) sets max_transient_retries > 0: nobody is watching
-        // it, so one 429/5xx must not discard the steps it already completed. Goal mode is OFF here —
-        // this is the ordinary path, proving the retry is driven by the budget, not by `cfg.goal`.
         let r = registry();
         let c = AgentConfig {
             max_transient_retries: 4,
@@ -16765,7 +14794,6 @@ mod tests {
             ..cfg()
         };
 
-        // Two transient blips then real work → survives, and the work still lands.
         let mut messages = vec![Message::system("sys"), Message::user("task")];
         let chat = scripted_results(vec![
             Err(anyhow::anyhow!(
@@ -16778,8 +14806,6 @@ mod tests {
         assert_eq!(out.stop, StopReason::Done);
         assert_eq!(out.final_text.as_deref(), Some("survived the blips"));
 
-        // A PERMANENT 4xx is NOT retried even with budget left — retrying can't fix a bad key, and
-        // burning backoff on it only delays the report. One call, then the error.
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = calls.clone();
         let counting = move |_m: Vec<Message>, _d: Vec<ToolDef>| {
@@ -16798,8 +14824,6 @@ mod tests {
             "permanent → no retry"
         );
 
-        // The budget is a CEILING: transient errors past it are still fatal (no infinite retry — that
-        // is goal mode's contract, not a sub-agent's).
         let c2 = AgentConfig {
             max_transient_retries: 1,
             quiet: true,
@@ -16819,7 +14843,6 @@ mod tests {
 
     #[tokio::test]
     async fn esc_during_a_delegated_transient_retry_returns_cancelled() {
-        // Esc must escape the new retry backoff cleanly (Cancelled, not a swallowed error).
         let r = registry();
         let c = AgentConfig {
             max_transient_retries: 4,
@@ -16851,7 +14874,7 @@ mod tests {
             quiet: true,
             ..cfg()
         };
-        c.cancel.cancel(); // Esc already pressed → the retry loop's `cancel::race` must bail cleanly.
+        c.cancel.cancel();
         let mut messages = vec![Message::system("sys"), Message::user("task")];
         let chat = scripted(vec![empty_turn(), final_turn("never reached")]);
         let out = run_agent_loop(chat, &c, &r, &mut messages).await.unwrap();
@@ -16882,7 +14905,6 @@ mod tests {
             !k.iter().any(|t| t.chars().count() < 3),
             "short tokens dropped"
         );
-        // URL stopwords are filtered so a url source doesn't dilute scoring.
         let ku = relevance_keywords("https://docs.rs/tokio/latest/tokio/task");
         assert!(!ku.contains(&"https".to_string()) && !ku.contains(&"www".to_string()));
         assert!(ku.contains(&"tokio".to_string()) && ku.contains(&"task".to_string()));
@@ -16890,8 +14912,6 @@ mod tests {
 
     #[test]
     fn truncate_relevant_keeps_the_matching_region() {
-        // A long doc where the ONLY mention of the query term is in the MIDDLE — blind head+tail
-        // would drop it; relevance truncation must keep it.
         let mut lines: Vec<String> = (0..200)
             .map(|i| format!("filler line number {i} lorem ipsum"))
             .collect();
@@ -16911,7 +14931,6 @@ mod tests {
 
     #[test]
     fn truncate_relevant_degrades_to_head_tail_without_signal() {
-        // No keyword match anywhere → must behave EXACTLY like the old head+tail truncation.
         let s = "a".repeat(300) + &"b".repeat(300);
         let kw = relevance_keywords("nonexistentzzz");
         let rel = truncate_relevant(&s, 120, &kw);
@@ -16935,7 +14954,6 @@ mod tests {
             .unwrap_or_else(|error| error.into_inner());
         let _hooks_disabled =
             crate::core::config::EnvGuard::set([("AIZEN_NO_HOOKS", std::ffi::OsStr::new("1"))]);
-        // This output-contract fixture must not acquire the user's live workspace/HOME locks.
         let temp = crate::core::file_placement::tests::TestDir::new();
         crate::core::workspace_txn::with_test_lock_home(temp.path(), || {
             let placement = crate::core::file_placement::PlacementContext::new(
@@ -16946,9 +14964,6 @@ mod tests {
             let context =
                 crate::core::exec_ctx::ExecutionContext::default().with_placement(placement);
             crate::core::exec_ctx::with_current(context, || {
-                // W22: a read/fetch tool's output must be measured against `max_fetch_chars`, NOT the
-                // smaller `max_chars` — otherwise the reach layer's 20k fetch gets halved to 4k before
-                // relevance-truncation ever sees the full document (the double-cut the plan calls out).
                 let small_budget = 200usize;
                 let large_budget = 6000usize;
                 let budgets = ResultBudgets {
@@ -16970,8 +14985,6 @@ mod tests {
                     out.chars().count() <= large_budget + 200,
                     "still bounded by the larger budget"
                 );
-                // `file_read` budgets ITSELF (contiguous, marked) — the loop must not cut it again. Its
-                // 12 k-char output sits under the 4× safety net and comes back verbatim.
                 let read_tool = std::sync::Arc::new(LongReadTool) as std::sync::Arc<dyn Tool>;
                 let verbatim = LongReadTool.execute(&serde_json::json!({})).unwrap();
                 let out =
@@ -16981,7 +14994,6 @@ mod tests {
                     "the loop must not re-cut a self-budgeted read"
                 );
 
-                // A non-truncatable tool (positional output) stays at the SMALL budget regardless.
                 let konst_out = "x".repeat(1000);
                 let plain = truncate_result(&konst_out, small_budget);
                 assert!(
@@ -17002,7 +15014,6 @@ mod tests {
             relevance_query_from_args(&serde_json::json!({"other": 1})),
             ""
         );
-        // A file path is where the file lives, not what the model wants from it.
         assert_eq!(
             relevance_query_from_args(&serde_json::json!({"path": "src/agent/builtin.rs"})),
             ""
@@ -17031,8 +15042,6 @@ mod tests {
 
     #[test]
     fn truncate_log_keeps_the_first_error_and_the_tail() {
-        // A build log: a banner, 200 warning lines, the first real error deep in the middle, more
-        // noise, then the verdict at the end.
         let mut lines: Vec<String> = vec!["exit 101".into(), "   Compiling aizen v0.6.7".into()];
         lines.extend((1..=200).map(|i| format!("warning: unused variable `w{i}` in src/x.rs")));
         lines.push("error[E0599]: no method named `frob` found for struct `Parser`".into());
@@ -17057,7 +15066,6 @@ mod tests {
             "the verdict at the end survives: {out}"
         );
         assert!(out.chars().count() <= 3_000, "{}", out.chars().count());
-        // No error line at all: tail-weighted head+tail.
         let plain: String = (1..=400).map(|i| format!("line {i}\n")).collect();
         let out = truncate_log(&plain, 1_000);
         assert!(out.starts_with("line 1\n"));
@@ -17092,16 +15100,13 @@ mod tests {
             !out.contains("xxxxxxxx"),
             "no fragment of the dropped section leaks"
         );
-        // No headers: fall back to head+tail at this budget.
         let flat = "y".repeat(2_000);
         assert!(truncate_sections(&flat, 500).contains("chars truncated"));
-        // Under budget: untouched.
         assert_eq!(truncate_sections("## A\nshort\n", 500), "## A\nshort\n");
     }
 
     #[test]
     fn truncate_relevant_keeps_the_trailing_hint() {
-        // 80 filler lines, the match deep in the middle, and the tool's cap hint on the last line.
         let mut lines: Vec<String> = (1..=80)
             .map(|i| format!("line {i} filler text here"))
             .collect();
@@ -17134,8 +15139,6 @@ mod tests {
         assert_eq!(truncate_result("short", 4096), "short");
     }
 
-    /// Every tool result must pair with a preceding assistant tool_call — the invariant strict
-    /// gateways 400 on. Run after every history-mutating operation under test.
     fn assert_valid_history(msgs: &[Message]) {
         let mut declared: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for m in msgs {
@@ -17162,11 +15165,10 @@ mod tests {
             Message::system("sys"),
             Message::user("task"),
             Message::assistant_tool_calls(vec![call("1", "echo", "{}")]),
-            Message::tool_result("1", big.clone()), // OLD + large → cleared
+            Message::tool_result("1", big.clone()),
             Message::assistant_tool_calls(vec![call("2", "echo", "{}")]),
-            Message::tool_result("2", big.clone()), // RECENT (within keep=1) → kept
+            Message::tool_result("2", big.clone()),
         ];
-        // target 0 → clear everything clearable.
         let stats = clear_tool_results_to_floor(&mut msgs, 1, 1024, 0, 0);
         assert!(
             stats.chars_reclaimed > 1900,
@@ -17189,7 +15191,6 @@ mod tests {
             Some(big.as_str()),
             "recent result kept verbatim"
         );
-        // Non-tool messages are never touched.
         assert_eq!(msgs[0].content.as_deref(), Some("sys"));
         assert_eq!(msgs[1].content.as_deref(), Some("task"));
         assert_valid_history(&msgs);
@@ -17199,7 +15200,7 @@ mod tests {
     fn clear_to_floor_skips_small_and_is_idempotent() {
         let mut msgs = vec![
             Message::system("sys"),
-            Message::tool_result("1", "tiny"), // below min_chars → never cleared
+            Message::tool_result("1", "tiny"),
             Message::tool_result("2", "x".repeat(2000)),
             Message::tool_result("3", "x".repeat(2000)),
         ];
@@ -17210,7 +15211,6 @@ mod tests {
             Some("tiny"),
             "small result untouched"
         );
-        // Running again reclaims nothing (cleared bodies are shorter than min_chars).
         let second = clear_tool_results_to_floor(&mut msgs, 1, 1024, 0, 0);
         assert_eq!(second, ClearStats::default(), "idempotent — no re-clearing");
     }
@@ -17228,8 +15228,6 @@ mod tests {
 
     #[test]
     fn clear_to_floor_stops_at_target() {
-        // Three 4000-char successes ≈ 1000 tok each. Target generous enough that TWO evictions
-        // suffice — the pass must stop there, not clear everything.
         let mut msgs = vec![
             Message::system("sys"),
             Message::assistant_tool_calls(vec![
@@ -17244,7 +15242,7 @@ mod tests {
             Message::tool_result("4", "recent".repeat(10)),
         ];
         let start = msgs.iter().map(estimate_message_tokens).sum::<usize>();
-        let target = start - 1200; // one ~1000-tok eviction is not enough, two overshoot past it
+        let target = start - 1200;
         let stats = clear_tool_results_to_floor(&mut msgs, 1, 1024, target, 0);
         assert_eq!(
             stats.cleared, 2,
@@ -17271,11 +15269,10 @@ mod tests {
                 call("4", "echo", "{}"),
             ]),
             Message::tool_result("1", fail_body.clone()),
-            Message::tool_result("2", "ok ".repeat(1000)), // bulky success
+            Message::tool_result("2", "ok ".repeat(1000)),
             Message::tool_result("3", exit_fail.clone()),
             Message::tool_result("4", "recent"),
         ];
-        // Generous target: the success eviction alone reaches it → failures fully intact.
         let start = msgs.iter().map(estimate_message_tokens).sum::<usize>();
         let stats = clear_tool_results_to_floor(&mut msgs, 1, 1024, start - 500, 0);
         assert_eq!(stats.cleared, 1, "{stats:?}");
@@ -17285,7 +15282,6 @@ mod tests {
         );
         assert_eq!(msgs[2].content.as_deref(), Some(fail_body.as_str()));
         assert_eq!(msgs[4].content.as_deref(), Some(exit_fail.as_str()));
-        // Target 0: now failures must be TRIMMED (first line + sentinel), never blanked.
         let stats2 = clear_tool_results_to_floor(&mut msgs, 1, 1024, 0, 0);
         assert_eq!(stats2.failures_trimmed, 2, "{stats2:?}");
         let t1 = msgs[2].content.as_deref().unwrap();
@@ -17296,7 +15292,6 @@ mod tests {
         assert!(t1.ends_with(FAILED_TOOL_TRIM_SUFFIX));
         let t3 = msgs[4].content.as_deref().unwrap();
         assert!(t3.starts_with("exit 1"), "exit code survives: {t3}");
-        // Idempotent: a third pass finds nothing.
         let stats3 = clear_tool_results_to_floor(&mut msgs, 1, 1024, 0, 0);
         assert_eq!(stats3, ClearStats::default());
         assert_valid_history(&msgs);
@@ -17343,13 +15338,11 @@ mod tests {
         assert!(is_failure_result("exit 101\n"));
         assert!(!is_failure_result("exit 0\nok"));
         assert!(!is_failure_result("plain file contents"));
-        assert!(!is_failure_result("exit code unknown")); // unparsable code ≠ failure
+        assert!(!is_failure_result("exit code unknown"));
     }
 
     #[test]
     fn result_is_failure_consults_tool_then_heuristic() {
-        // W12: a tool that self-declares failure (SelfErrTool) overrides the generic heuristic even
-        // though its Ok body has no `error:`/`exit N` shape; a tool returning None defers to it.
         let r = registry();
         let err_body = "{\"isError\":true,\"detail\":\"x\"}";
         assert!(
@@ -17360,7 +15353,6 @@ mod tests {
             !result_is_failure(&r, "selferr", "{\"isError\":false}"),
             "self-declared OK must not"
         );
-        // A tool that doesn't override (echo → None) falls back to the heuristic.
         assert!(
             result_is_failure(&r, "echo", "error: boom"),
             "None defers to heuristic (error:)"
@@ -17369,7 +15361,6 @@ mod tests {
             !result_is_failure(&r, "echo", "plain contents"),
             "None defers to heuristic (ok)"
         );
-        // Unknown tool → pure heuristic.
         assert!(result_is_failure(&r, "ghost", "exit 3\n"));
     }
 
@@ -17411,7 +15402,6 @@ mod tests {
             Some("sys prompt"),
             "system prompt never touched"
         );
-        // A DIFFERENT kind is additive, and doesn't disturb the existing one.
         push_nudge(&mut msgs, NUDGE_CONTEXT, "Context is nearly full — wrap up");
         assert!(msgs.iter().any(|m| m
             .content
@@ -17425,7 +15415,6 @@ mod tests {
 
     #[test]
     fn push_nudge_never_touches_index_zero_even_if_matching() {
-        // Pathological: a system PROMPT that happens to start with a nudge prefix must survive.
         let mut msgs = vec![Message::system(
             "Context is nearly full — just kidding, SYSTEM PROMPT",
         )];
@@ -17444,21 +15433,18 @@ mod tests {
 
     #[test]
     fn budget_band_floors_below_50_and_deciles_above() {
-        // P-ctx1: no band below 50% (don't nag on an empty window), then one band per decile.
         assert_eq!(budget_band(0, 200_000), None);
-        assert_eq!(budget_band(99_000, 200_000), None); // 49% → still quiet
-        assert_eq!(budget_band(100_000, 200_000), Some(5)); // 50%
-        assert_eq!(budget_band(126_000, 200_000), Some(6)); // 63% → decile 6
-        assert_eq!(budget_band(199_999, 200_000), Some(9)); // 99%
-        assert_eq!(budget_band(200_000, 200_000), Some(10)); // full
-        assert_eq!(budget_band(999_999, 200_000), Some(10)); // clamps at 100%, never overflows
-        assert_eq!(budget_band(500, 0), None); // disabled window is never a band
+        assert_eq!(budget_band(99_000, 200_000), None);
+        assert_eq!(budget_band(100_000, 200_000), Some(5));
+        assert_eq!(budget_band(126_000, 200_000), Some(6));
+        assert_eq!(budget_band(199_999, 200_000), Some(9));
+        assert_eq!(budget_band(200_000, 200_000), Some(10));
+        assert_eq!(budget_band(999_999, 200_000), Some(10));
+        assert_eq!(budget_band(500, 0), None);
     }
 
     #[test]
     fn budget_nudge_text_is_prefixed_and_reports_remaining() {
-        // Must start with NUDGE_BUDGET so push_nudge collapses the prior one, and carry the honest
-        // remaining figure the model plans against.
         let t = budget_nudge_text(150_000, 200_000);
         assert!(
             t.starts_with(NUDGE_BUDGET),
@@ -17469,7 +15455,6 @@ mod tests {
             "remaining = window - est: {t}"
         );
         assert!(t.contains("25% left"), "pct left: {t}");
-        // Over-budget never underflows the remaining figure.
         let over = budget_nudge_text(210_000, 200_000);
         assert!(
             over.contains("0 remaining") && over.contains("0% left"),
@@ -17501,13 +15486,10 @@ mod tests {
 
     #[tokio::test]
     async fn running_budget_nudge_appears_once_per_band_and_survives_wrapup() {
-        // With a small window, a few large results push usage across bands; the budget nudge must
-        // appear (collapsed to ONE, newest wins) and NOT be popped when the 90% wrap-up nudge lands
-        // on top of it (the wrap-up is the tail; error-rollback pops only that).
         let r = registry();
         let mut c = cfg();
-        c.context_window = 1000; // tiny window so a couple of turns cross 50%/90%
-        let big = "X".repeat(3000); // ~750 tok result → crosses bands fast
+        c.context_window = 1000;
+        let big = "X".repeat(3000);
         let mut messages = vec![Message::system("sys"), Message::user("task")];
         let chat = scripted(vec![
             tool_turn("echo", &format!(r#"{{"text":"{big}"}}"#)),
@@ -17538,8 +15520,8 @@ mod tests {
         for round in 0..2 {
             let chat = scripted(vec![
                 tool_turn("echo", r#"{"text":"same"}"#),
-                tool_turn("echo", r#"{"text":"same"}"#), // repeat → nudge + recovery turn
-                tool_turn("echo", r#"{"text":"same"}"#), // repeat again → Divergence stop
+                tool_turn("echo", r#"{"text":"same"}"#),
+                tool_turn("echo", r#"{"text":"same"}"#),
             ]);
             let out = run_agent_loop(chat, &c, &r, &mut messages).await.unwrap();
             assert_eq!(out.stop, StopReason::Divergence, "round {round}");
@@ -17561,8 +15543,6 @@ mod tests {
         assert_valid_history(&messages);
     }
 
-    // Exercise reminder/confidence behavior with a genuinely satisfied requirement rather than
-    // treating a model's `done` status as evidence. The receipt API is test-only and typed.
     fn task_with_observed_first_todo(items: Vec<todo::Todo>) -> todo::TaskContext {
         let task = todo::TaskContext::private();
         let target = "test-local observed fixture";
@@ -17596,7 +15576,6 @@ mod tests {
             ..cfg()
         };
         let mut messages = vec![Message::system("sys"), Message::user("long task")];
-        // Four distinct tool turns → reminders due after iters 2 and 4 — COLLAPSED to one message.
         let chat = scripted(vec![
             tool_turn("echo", r#"{"text":"1"}"#),
             tool_turn("echo", r#"{"text":"2"}"#),
@@ -17622,7 +15601,6 @@ mod tests {
         assert!(body.contains("[ ] run the tests"), "{body}");
         assert_valid_history(&messages);
 
-        // Empty list → no reminder at all.
         let c2 = AgentConfig {
             exec_ctx: c.exec_ctx.clone().with_task(todo::TaskContext::private()),
             ..c
@@ -17667,7 +15645,6 @@ mod tests {
             ..cfg()
         };
         let mut messages = vec![Message::system("sys"), Message::user("multi-step")];
-        // Two reminders are the nudge budget, never permission to certify open work.
         let chat = scripted(vec![
             final_turn("done early"),
             final_turn("still done"),
@@ -17767,10 +15744,6 @@ mod tests {
         reason = "Hold HOME then todo fixture locks through awaited writer acquisition and merged gate reads; workers use separate runtime locks"
     )]
     async fn done_gates_merge_into_one_round_trip() {
-        // self-review (nudge mode) + incomplete todos both fire on the SAME "done" claim: the old
-        // cascade spent one LLM round-trip PER gate; the merged flush carries both demands in ONE
-        // combined user message, with each gate's budget/latch consumed exactly as before.
-        // Home before todo: the order every other test in the suite uses (home, tape, todo).
         let _h = crate::core::config::TEST_HOME_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -17788,9 +15761,9 @@ mod tests {
         };
         let mut messages = vec![Message::system("sys"), Message::user("edit something")];
         let chat = scripted(vec![
-            tool_turn("delete", "{}"), // successful destructive op arms made_any_edits
-            final_turn("first done"),  // BOTH gates fire here — one merged message
-            final_turn("second done"), // both budgets spent → accepted
+            tool_turn("delete", "{}"),
+            final_turn("first done"),
+            final_turn("second done"),
         ]);
         let out = run_agent_loop(chat, &c, &r, &mut messages).await.unwrap();
         assert_eq!(out.stop, StopReason::Incomplete);
@@ -17808,7 +15781,6 @@ mod tests {
         let body = merged[0].content.as_deref().unwrap();
         assert!(body.contains("[self-review]"), "{body}");
         assert!(body.contains(TODO_POKE_PREFIX), "{body}");
-        // The old one-gate-one-message shape is gone: neither demand went out standalone.
         assert!(
             !messages.iter().any(|m| {
                 m.role == "user"
@@ -17822,8 +15794,6 @@ mod tests {
         todo::clear();
     }
 
-    /// A stub named `file_read` — the loop's re-read short-circuit and batch coach key on the tool
-    /// NAME, and the property under test is the LOOP's bookkeeping, not the real reader's slicing.
     struct StubFileRead;
     impl Tool for StubFileRead {
         fn name(&self) -> &str {
@@ -17847,9 +15817,6 @@ mod tests {
         reason = "Pin the fixture HOME so another test's hook configuration cannot decide this read"
     )]
     async fn identical_re_read_short_circuits_only_while_unchanged() {
-        // Hook configuration is read from the process-global AIZEN_HOME at call time. Pin an empty
-        // owned home for the whole run: a hook test that installs a deny hook in ITS fixture home
-        // must not block this file_read while both tests run in parallel.
         let _home_lock = crate::core::config::TEST_HOME_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
@@ -17868,18 +15835,10 @@ mod tests {
         let c = AgentConfig {
             max_iters: 10,
             auto_extend_to: 10,
-            // Pin the lane root to the fixture directory. `StubFileRead` declares no workspace
-            // footprint, so the dispatch treats it as opaque and takes a workspace writer lease on
-            // the lane root — which, left unset, is the process cwd (this repo). Other tests in a
-            // parallel run take that same repo lease, and the 15s wait would surface here as a
-            // spurious "acquiring workspace writer" instead of a real read.
             workspace_root: Some(dir.clone()),
             ..cfg()
         };
         let mut messages = vec![Message::system("sys"), Message::user("read it")];
-        // Turn 1 reads. Turn 2 repeats the call byte-for-byte → short-circuited. Before turn 3 the
-        // CHAT CLOSURE rewrites the file, so the third identical call must fall through to a real
-        // read (the fingerprint leg fails) — a false "unchanged" here would starve the model.
         let file_for_chat = file.clone();
         let turns = Mutex::new(VecDeque::from(vec![
             tool_turn("file_read", &args),
@@ -17890,7 +15849,6 @@ mod tests {
         let chat = move |_m: Vec<Message>, _d: Vec<ToolDef>| {
             let mut q = turns.lock().unwrap();
             if q.len() == 2 {
-                // about to hand out the THIRD call — change the file under it
                 std::fs::write(&file_for_chat, "beta").unwrap();
             }
             std::future::ready(Ok(q.pop_front().unwrap_or_else(|| final_turn("stop"))))
@@ -17950,20 +15908,15 @@ mod tests {
                     .is_some_and(|c| c.starts_with(NUDGE_BATCH))
             })
             .count();
-        // Fired at streak 3, latched thereafter — the 4th single read must not re-nudge.
         assert_eq!(coach_count, 1, "one batch-coach nudge per run");
         assert_valid_history(&messages);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Steering is a process-global mailbox (the keyboard thread has no handle on the running turn),
-    /// so these tests must not interleave with each other.
     fn steer_guard() -> std::sync::MutexGuard<'static, ()> {
         crate::core::steer::test_lock()
     }
 
-    // The caller holds TEST_HOME_LOCK before the steering mailbox lock. Hook configuration is
-    // process-environment-rooted, so a private task/placement alone cannot isolate this fixture.
     fn steering_fixture() -> (
         crate::core::file_placement::tests::TestDir,
         AgentConfig,
@@ -18005,11 +15958,8 @@ mod tests {
             ..config
         };
         let mut messages = vec![Message::system("sys"), Message::user("original task")];
-        // A tool turn, then a final answer. The steer is posted BEFORE the loop runs, so it is drained
-        // at the very first iteration boundary — the same path a mid-flight Alt+Enter takes.
         crate::core::steer::arm();
         assert!(crate::core::steer::push("also update the README"));
-        // Force another task to remain ambient so libtest thread reuse cannot hide fixture leakage.
         let ambient = todo::TaskContext::private().with_control(
             c.exec_ctx
                 .task()
@@ -18071,7 +16021,6 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("also update the README"));
-        // The ORIGINAL task survives: steering augments the run, it does not replace history.
         assert!(messages
             .iter()
             .any(|m| m.content.as_deref() == Some("original task")));
@@ -18098,12 +16047,6 @@ mod tests {
             ..config
         };
         let mut messages = vec![Message::system("sys"), Message::user("task")];
-        // The steer must land INSIDE the model call — after the top-of-loop drain, while the answer is
-        // being composed. That is the gap the Done gate exists to close: without it the mailbox would
-        // still be full at `return`, and `disarm` would defer the correction to a whole new turn,
-        // arriving after the work it meant to redirect was already reported finished. Pushing from the
-        // fake model reproduces that window exactly (pushing before the loop would be drained at the
-        // first boundary instead — that is the other test).
         crate::core::steer::arm();
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let chat = move |_m: Vec<Message>, _d: Vec<ToolDef>| {
@@ -18131,7 +16074,6 @@ mod tests {
             }),
             "the late steer reached the model rather than being dropped"
         );
-        // The premature final text is recorded so the injected correction reads coherently.
         assert!(messages
             .iter()
             .any(|m| m.role == "assistant" && m.content.as_deref() == Some("all done")));
@@ -18150,8 +16092,6 @@ mod tests {
         let _g = steer_guard();
         let (_fixture, c, _env) = steering_fixture();
         let r = registry();
-        // Sub-agents / workflow children keep the default (false): a steer aimed at the top-level task
-        // must not be swallowed by whatever a delegated child happens to be doing.
         assert!(!c.enable_steering, "steering is opt-in — default OFF");
         let mut messages = vec![Message::system("sys"), Message::user("child task")];
         crate::core::steer::arm();
@@ -18288,7 +16228,6 @@ mod tests {
 
     #[tokio::test]
     async fn todo_poke_disabled_or_empty_list() {
-        // Disabling the nudge avoids another model call, but cannot certify pending work.
         let task = todo::TaskContext::private();
         task.replace(vec![todo::Todo::new("open", todo::Status::Pending)])
             .unwrap();
@@ -18309,7 +16248,6 @@ mod tests {
             .as_deref()
             .is_some_and(|c| c.starts_with(TODO_POKE_PREFIX))));
 
-        // Empty list + poke ON → Done: no effects or requirements are outstanding.
         let c2 = AgentConfig {
             exec_ctx: cfg().exec_ctx.with_task(todo::TaskContext::private()),
             enable_todo_poke: true,
@@ -18336,7 +16274,7 @@ mod tests {
         r.register(Box::new(todo::TodoWrite));
         let c = AgentConfig {
             exec_ctx: cfg().exec_ctx.with_task(task.clone()),
-            enable_todo_poke: false, // isolate confidence gate
+            enable_todo_poke: false,
             enable_verify_gate: true,
             enable_confidence_gate: true,
             conf_high: 90,
@@ -18392,8 +16330,6 @@ mod tests {
             auto_extend_to: 8,
             ..cfg()
         };
-        // Stepwise 40→70→95: no single jump ≥40 into ≥90 from prev.
-        // Actually 70→95 is +25 < 40; 40→70 is +30. No gate.
         let mut messages = vec![Message::system("sys"), Message::user("task")];
         let chat = scripted(vec![
             tool_turn(
@@ -18424,7 +16360,6 @@ mod tests {
         assert_eq!(out.iters, 4);
         assert!(task.is_complete());
 
-        // Omitted confidence → no gate, even when the observed task really completes.
         let task2 =
             task_with_observed_first_todo(vec![todo::Todo::new("x", todo::Status::Pending)]);
         let c2 = AgentConfig {
@@ -18458,7 +16393,7 @@ mod tests {
         let r = registry();
         let c = AgentConfig {
             enable_hill_climb: true,
-            hill_climb_reminder_every: 0, // reframe only
+            hill_climb_reminder_every: 0,
             max_iters: 6,
             auto_extend_to: 6,
             ..cfg()
@@ -18551,13 +16486,9 @@ mod tests {
 
     #[test]
     fn clearing_cadence_steps_not_trickles() {
-        // First crossing fires.
         assert!(clearing_due(60, 3, None, 10, 6));
-        // +2 points later, 1 iter later: NOT due (the trickle this cadence exists to prevent).
         assert!(!clearing_due(62, 4, Some((60, 3)), 10, 6));
-        // +10 points growth: due.
         assert!(clearing_due(70, 5, Some((60, 3)), 10, 6));
-        // Cooldown expiry fires even below the growth step.
         assert!(clearing_due(61, 9, Some((60, 3)), 10, 6));
         assert!(!clearing_due(61, 8, Some((60, 3)), 10, 6));
     }
@@ -18570,21 +16501,15 @@ mod tests {
             "static base must lead the prompt"
         );
         assert!(p1.contains("cwd: /a"));
-        // check the INJECTED block (the base prose also mentions <user_memory>).
         assert!(p1.contains("\n<user_memory>\n") && p1.contains("- terse"));
-        // empty frozen core → no injected user_memory block
         let p2 = build_system_prompt("/a", "linux", "2026-06-20", "m", Some("   "));
         assert!(!p2.contains("\n<user_memory>\n"));
-        // static prefix byte-identical regardless of dynamic inputs (prefix-cache safety)
         let p3 = build_system_prompt("/b", "macos", "2026-01-01", "n", None);
         assert!(p3.starts_with(system_base().trim_end()));
     }
 
     #[test]
     fn prompt_lanes_stable_byte_identical_when_only_memory_changes() {
-        // Lane invariant: the frozen core (user memory) lives in the DYNAMIC lane, so changing it
-        // must leave the STABLE lane byte-identical — otherwise the provider prefix cache is busted
-        // every time a fact is learned. Only the dynamic lane may differ.
         let a = build_system_prompt_bundle("/w", "linux", "2026-07-20", "m", Some("- fact one"));
         let b = build_system_prompt_bundle("/w", "linux", "2026-07-20", "m", Some("- fact two"));
         assert_eq!(
@@ -18596,7 +16521,6 @@ mod tests {
             "the differing memory lands in the dynamic lane"
         );
         assert!(a.dynamic.contains("fact one") && b.dynamic.contains("fact two"));
-        // The environment (cwd/os/date/model) is what the stable lane carries.
         assert!(a.stable.contains("cwd: /w") && a.stable.contains("model: m"));
     }
 
@@ -18606,18 +16530,16 @@ mod tests {
         reason = "Serialize the process-global clarification fixture across awaited pause and resume, pending assertions, and cleanup; PENDING has a separate mutex"
     )]
     async fn clarify_yields_awaiting_input_with_valid_history() {
-        // A `clarify` call pauses with valid history; the picker's ordinary user message then
-        // resumes that history to completion without re-asking or contacting a live provider.
         let _g = crate::agent::clarify::TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let _ = crate::agent::clarify::take_pending(); // clear any leftover from another test
+        let _ = crate::agent::clarify::take_pending();
         let mut r = ToolRegistry::new();
         r.register(Box::new(crate::agent::clarify::Clarify));
         let mut messages = vec![Message::system("sys"), Message::user("ambiguous task")];
         let chat = scripted(vec![
             tool_turn("clarify", r#"{"question":"A or B?","options":["A","B"]}"#),
-            final_turn("Completed using B."), // consumed only after the user's answer
+            final_turn("Completed using B."),
         ]);
         let out = run_agent_loop(&chat, &cfg(), &r, &mut messages)
             .await
@@ -18641,8 +16563,6 @@ mod tests {
             }
             other => panic!("expected AwaitingInput, got {other:?}"),
         };
-        // Resumable: last message is the clarify tool result (the user's next turn continues from
-        // here), and the loop drained the pending cell.
         assert_eq!(
             messages.last().unwrap().role,
             "tool",
@@ -18738,20 +16658,14 @@ mod tests {
         assert_eq!(turn_signature(&a), turn_signature(&b));
     }
 
-    /// Pin all four agent source dirs into an isolated sandbox so `<agents>` discovery is deterministic.
     fn with_agent_sandbox<T>(tag: &str, f: impl FnOnce(&std::path::Path) -> T) -> T {
         let _g = crate::core::config::TEST_HOME_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        // The published tool surface is process-global; pin it to "no registry built yet" so the
-        // top-level prompt is deterministic no matter which test ran before this one.
         let prior_tools = builtin::swap_active_tools_for_test(None);
         let root = std::env::temp_dir().join(format!("aizen-tlp-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        // RESTORE on drop, don't delete: clearing USERPROFILE/HOME leaves the process with no home,
-        // which silently disables every "stop below the user's home" guard for whatever test runs
-        // next. See `EnvGuard`.
         let _env = crate::core::config::EnvGuard::set([
             ("USERPROFILE", root.clone()),
             ("HOME", root.clone()),
@@ -18808,10 +16722,6 @@ mod tests {
 
     #[test]
     fn role_scoped_subagent_prompt_routes_only_its_own_tools() {
-        // A child's routing map is generated from the registry the child was GIVEN. A reviewer holds
-        // a read-only scope, so nothing in its prompt may advertise editing, shell, or delegation —
-        // describing a tool a child does not have invites a call that can only come back as
-        // `error: unknown tool`.
         let reviewer_tools: Vec<String> = ["memory_search", "file_read", "lsp_references"]
             .iter()
             .map(|s| s.to_string())
@@ -18821,7 +16731,7 @@ mod tests {
             "/w",
             "linux",
             "2026-06-20",
-            "m", // Full tier: `m` is not in any strict family / size list
+            "m",
             false,
             None,
         );
@@ -18835,10 +16745,7 @@ mod tests {
                 "read-only child must not be told about {absent}"
             );
         }
-        // The static base no longer carries a hand-written catalog at all — that was the drift
-        // source this replaced.
         assert!(!system_base().contains("# Tool catalog"));
-        // A registry-less caller gets no map rather than an empty or stale one.
         let none = build_subagent_base_prompt("/w", "linux", "2026-06-20", "m", false, None);
         assert!(!none.contains(tool_routing::ROUTING_HEADING));
     }
@@ -18867,7 +16774,6 @@ mod tests {
                 top.starts_with(system_base().trim_end()),
                 "static base prefix is preserved"
             );
-            // The block is a pure SUFFIX: stripping it yields exactly the base prompt.
             let base = build_system_prompt("/w", "linux", "2026-06-20", "m", None);
             assert!(
                 top.starts_with(&base),
@@ -18898,14 +16804,12 @@ mod effort_and_nudge_tests {
         assert!(low.max_log_result_chars < max.max_log_result_chars);
         assert!(!low.enable_self_review && !max.enable_self_review);
         assert!(!max.enable_verify_gate);
-        // A user who enabled self-review keeps it on a low turn.
         let mut reviewed = AgentConfig {
             enable_self_review: true,
             ..AgentConfig::default()
         };
         reviewed.apply_effort("low");
         assert!(reviewed.enable_self_review);
-        // Unknown tiers change nothing.
         let mut odd = AgentConfig::default();
         odd.apply_effort("minimal");
         assert_eq!(odd.max_iters, AgentConfig::default().max_iters);
@@ -18978,7 +16882,6 @@ mod effort_and_nudge_tests {
                     .starts_with(USER_NUDGE_TAG)
         );
         assert!(msgs[3].content.as_deref().unwrap().contains("Really stop"));
-        // A real user message that merely resembles a nudge is never touched.
         msgs.push(Message::user("Context budget: what is it?"));
         push_nudge_as(
             &mut msgs,

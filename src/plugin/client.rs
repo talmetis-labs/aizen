@@ -1,4 +1,3 @@
-//! Versioned Desktop boundary: offline snapshots, explicit release actions and reviewed settings.
 use super::{
     configuration,
     install::InstallPins,
@@ -127,6 +126,10 @@ pub(crate) enum Change {
         provider: String,
         root: Option<String>,
     },
+    Budgets {
+        provider: String,
+        budgets: configuration::ProviderBudgets,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,7 +139,6 @@ pub(crate) struct Review {
     change: Change,
     packages: BTreeMap<String, InstallPins>,
     disclosures: Vec<String>,
-    /// Integrity of the exact review roundtrip, not a credential or a publisher signature.
     review_id: String,
 }
 
@@ -275,7 +277,9 @@ fn validate_query(query: &Query) -> Result<()> {
 
 fn validate_change(change: &Change) -> Result<()> {
     match change {
-        Change::Activate { provider, .. } | Change::Storage { provider, .. } => {
+        Change::Activate { provider, .. }
+        | Change::Storage { provider, .. }
+        | Change::Budgets { provider, .. } => {
             super::manifest::validate_id(provider)?;
         }
         Change::Learning {
@@ -308,6 +312,9 @@ fn validate_change(change: &Change) -> Result<()> {
             "storage root must be absolute"
         );
     }
+    if let Change::Budgets { budgets, .. } = change {
+        budgets.validate()?;
+    }
     Ok(())
 }
 
@@ -326,8 +333,6 @@ pub(crate) fn failure(request_id: String, error: anyhow::Error, default_code: &s
         Err(error) => (error, None),
     };
     let mut message = format!("{error:#}");
-    // Serde diagnostics can quote invalid values from the whole CLI configuration, including
-    // unrelated account/model fields. The client is not a configuration-export interface.
     if message.contains("CLI config") {
         message =
             "Memory configuration is invalid or unreadable; repair it locally before retrying"
@@ -422,7 +427,6 @@ fn coherent(state: &MemoryPlugins, policy: Option<bool>, recovery: bool) -> Resu
     Ok(())
 }
 
-/// No provider context is constructed here: device::current() can create identity on disk.
 fn snapshot(workspace: &str) -> Result<Value> {
     let (state, policy) = crate::core::cli_config::read_memory_configuration()?;
     let current = binding(workspace, &state)?;
@@ -480,8 +484,6 @@ fn snapshot(workspace: &str) -> Result<Value> {
                     grant.manifest_sha256 == saved.pins.manifest.sha256
                         && configuration::validate_grant(manifest, grant).is_ok()
                 });
-                // A disclosure preview does not grant anything. It shows required platform/network
-                // execution authority with learning/model sharing off unless previously authorized.
                 let preview =
                     saved
                         .grant
@@ -544,7 +546,7 @@ fn snapshot(workspace: &str) -> Result<Value> {
     Ok(
         json!({"binding":current,"enabled":state.enabled,"selected":state.selected,"state":label,
         "recovery_required":status.recovery_required,"learning":{"policy":policy.unwrap_or(true),"effective":learning_reasons.is_empty(),"reasons":learning_reasons},
-        "packages":packages,"client_features":["install_local","inspect","manage","adoption","mnemos_releases_v1","mnemos_updates_v1"],"limits":{"max_records":100,"max_request_bytes":MAX_REQUEST,"max_response_bytes":MAX_RESPONSE}}),
+        "packages":packages,"client_features":["install_local","inspect","manage","adoption","budgets_v1","mnemos_releases_v1","mnemos_updates_v1"],"limits":{"max_records":100,"max_request_bytes":MAX_REQUEST,"max_response_bytes":MAX_RESPONSE}}),
     )
 }
 
@@ -584,6 +586,22 @@ fn review_change(workspace: &str, expected: &Binding, change: &Change) -> Result
             let requested = root.as_ref().map(std::path::PathBuf::from).unwrap_or(manager::default_data_root(provider)?);
             let normalized = super::storage::validate(&requested, provider, &state, Some(Path::new(&current.workspace)))?;
             disclosures.push(format!("Use storage directory {}. No data is moved, copied, adopted or deleted; existing data is preserved.", normalized.display()));
+        }
+        Change::Budgets { provider, budgets } => {
+            let package = manager::review(provider)?;
+            ensure!(
+                package.generation == state.generation,
+                "Memory configuration changed during review"
+            );
+            disclosures.push(format!(
+                "Update {} memory budgets: standing context={} tokens, recall search={} tokens, recall injection={} tokens, recall limit={}, max records={}.",
+                package.package.manifest.id,
+                budgets.context_tokens,
+                budgets.recall_tokens,
+                budgets.recall_inject_tokens,
+                budgets.recall_limit,
+                budgets.max_records
+            ));
         }
         Change::ClearSelection {} => disclosures.push("Select None and disable Memory. Installed packages and their data are preserved.".into()),
         Change::Disable {} => disclosures.push("Disable Memory without clearing the selected provider. Data and permissions are preserved.".into()),
@@ -625,7 +643,6 @@ fn apply(workspace: &str, reviewed: &Review) -> Result<Value> {
             "Reviewed action or complete package context changed; review again",
         ));
     }
-    // Manager re-verifies payload pins and generation under its own Admission. Never nest locks.
     match &reviewed.change {
         Change::Activate { provider, grant } => {
             let package = verified_review(reviewed, provider)?;
@@ -658,10 +675,17 @@ fn apply(workspace: &str, reviewed: &Review) -> Result<Value> {
                 Some(Path::new(&reviewed.binding.workspace)),
             )?;
         }
+        Change::Budgets { provider, budgets } => {
+            let package = verified_review(reviewed, provider)?;
+            manager::configure(
+                &package,
+                package.state.settings.clone(),
+                Some(budgets.clone()),
+            )?;
+        }
         Change::ClearSelection {} => manager::clear_selection(reviewed.binding.generation)?,
         Change::Disable {} => manager::disable_expected(reviewed.binding.generation)?,
     }
-    // A failure after commit is explicitly ambiguous; clients must refresh, never auto-retry.
     let snapshot = snapshot(workspace).map_err(|e| {
         fail(
             "ambiguous_result",
@@ -923,8 +947,6 @@ async fn rich_request_inner(
     {
         return Err(fail("stale", "Memory context changed before request"));
     }
-    // Outcome inspection must also work while the engine itself has a recovery barrier;
-    // it does not require a schema preflight or the background Learning capability.
     if let Some(query @ rich::Inspect::Outcome { .. }) = query {
         let value = super::runtime::request(
             super::runtime::ApprovedInvocation::explicit_cli().without_management(),
@@ -940,7 +962,6 @@ async fn rich_request_inner(
         check_binding(&current, &binding(workspace, &manager::read_state()?)?)?;
         return Ok(json!({"binding":current,"result":result}));
     }
-    // Negotiation is an explicitly authorized provider read, never part of offline snapshot.
     let schema = super::runtime::request(
         super::runtime::ApprovedInvocation::explicit_cli().without_management(),
         context.clone(),
@@ -1043,8 +1064,6 @@ fn install_local(
             "Memory provider recovery required before installation",
         ));
     }
-    // Offline manager verifies source identity and refuses existing paths. It neither launches
-    // nor selects the package. A partial install is retained for manual recovery, never retried.
     let installed = manager::install_local_expected(Path::new(source), Some(expected_id))?;
     let snapshot = snapshot(workspace).map_err(|e| {
         fail(

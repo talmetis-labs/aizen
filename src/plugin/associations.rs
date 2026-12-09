@@ -1,6 +1,3 @@
-//! Optional cross-kind associations. Every queued event retains its original live turn owner;
-//! a conversation name alone never authorizes feedback from a later turn or a delegated child.
-
 use super::{memory_api as api, snapshots};
 use crate::core::{cancel::TurnCancel, exec_ctx::ExecutionContext};
 use std::cell::RefCell;
@@ -42,8 +39,6 @@ thread_local! {
 }
 static PENDING: Mutex<Vec<Pending>> = Mutex::new(Vec::new());
 
-/// Synchronous prompt construction uses the snapshot actually being rendered, not a last-session
-/// lookup. The stack is scoped, restores on unwind and never opens a provider or persistent store.
 pub(crate) fn with_affinity<T>(snapshot: &snapshots::Snapshot, f: impl FnOnce() -> T) -> T {
     struct Pop;
     impl Drop for Pop {
@@ -58,7 +53,6 @@ pub(crate) fn with_affinity<T>(snapshot: &snapshots::Snapshot, f: impl FnOnce() 
     f()
 }
 
-/// Background identity learning carries its original snapshot even if another user turn is seated.
 pub(crate) async fn scoped<F: std::future::Future>(
     snapshot: snapshots::Snapshot,
     execution: ExecutionContext,
@@ -83,7 +77,6 @@ fn binding_with(
     snapshot_for_session: impl FnOnce(&str) -> Option<snapshots::Snapshot>,
 ) -> Option<(snapshots::Snapshot, ExecutionContext)> {
     if let Some(execution) = crate::core::exec_ctx::current() {
-        // A denied TLS carrier is authoritative: no parent task-local fallback for children.
         if !execution.can_restore_workspace() {
             return None;
         }
@@ -185,6 +178,30 @@ pub(crate) fn skill_affinity() -> std::collections::HashMap<String, f64> {
         .unwrap_or_default()
 }
 
+pub(crate) fn recalled_ids() -> Vec<String> {
+    if crate::core::exec_ctx::current().is_some_and(|execution| !execution.can_restore_workspace())
+    {
+        return Vec::new();
+    }
+    AFFINITY
+        .with(|slot| slot.borrow().last().map(|snapshot| snapshot.ids.clone()))
+        .or_else(|| {
+            BINDING
+                .try_with(|bound| {
+                    (bound.execution.can_restore_workspace()
+                        && bound
+                            .snapshot
+                            .turn_owner
+                            .as_ref()
+                            .is_some_and(|owner| owner.live()))
+                    .then(|| bound.snapshot.ids.clone())
+                })
+                .ok()
+                .flatten()
+        })
+        .unwrap_or_default()
+}
+
 fn take_owned(snapshot: &snapshots::Snapshot, pending: &mut Vec<Pending>) -> Vec<Pending> {
     let Some(owner) = &snapshot.turn_owner else {
         return Vec::new();
@@ -196,7 +213,6 @@ fn take_owned(snapshot: &snapshots::Snapshot, pending: &mut Vec<Pending>) -> Vec
     work
 }
 
-/// Reset/cancel/error deliberately drops unattempted work. It is never adopted by a later turn.
 pub(crate) fn discard(snapshot: &snapshots::Snapshot) {
     if let Some(owner) = &snapshot.turn_owner {
         owner.feedback_cancel.cancel();
@@ -207,8 +223,6 @@ pub(crate) fn discard(snapshot: &snapshots::Snapshot) {
     );
 }
 
-/// Drain only this exact live snapshot. Runtime admission rechecks selection and generation;
-/// original cancellation/deadline travel through dispatch, including physical actor settlement.
 pub(crate) async fn flush(snapshot: &snapshots::Snapshot) -> anyhow::Result<()> {
     let work = take_owned(
         snapshot,
@@ -233,7 +247,6 @@ pub(crate) async fn flush(snapshot: &snapshots::Snapshot) -> anyhow::Result<()> 
         )
         .await
         {
-            // No replay after an ambiguous attempt; remaining local work is deliberately dropped.
             super::runtime::optional_failure(error)?;
             crate::ui::tui::note_line(
                 "Memory association failed; no automatic retry was attempted.",
@@ -268,7 +281,6 @@ mod tests {
     }
 
     fn snapshot(execution: &ExecutionContext) -> snapshots::Snapshot {
-        // Inert protocol bytes: no store, config, provider or filesystem is opened.
         let root = std::env::temp_dir()
             .join("aizen-association-no-io-fixture")
             .display()
@@ -433,13 +445,18 @@ mod tests {
         let (parent, _) = executions();
         let snapshot = snapshot(&parent);
         assert!(skill_affinity().is_empty());
+        assert!(recalled_ids().is_empty());
         with_affinity(&snapshot, || {
             assert_eq!(skill_affinity(), snapshot.affinity);
+            assert_eq!(recalled_ids(), snapshot.ids);
             with_affinity(&snapshots::Snapshot::default(), || {
-                assert!(skill_affinity().is_empty())
+                assert!(skill_affinity().is_empty());
+                assert!(recalled_ids().is_empty());
             });
             assert_eq!(skill_affinity(), snapshot.affinity);
+            assert_eq!(recalled_ids(), snapshot.ids);
         });
         assert!(skill_affinity().is_empty());
+        assert!(recalled_ids().is_empty());
     }
 }

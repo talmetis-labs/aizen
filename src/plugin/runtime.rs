@@ -1,5 +1,3 @@
-//! Lazy serial provider actor. This module owns physical work, not a resident provider process.
-
 use super::{install, manager, memory_api as api, transport};
 use crate::agent::process::{SettlementLifetime, UnsettledCharge, UnsettledOwnership};
 use crate::agent::tools::{ToolEffectState, ToolEffectsUnsettled};
@@ -36,8 +34,6 @@ fn unresolved_outcome(message: &str) -> anyhow::Error {
         .context(message.to_owned())
 }
 
-/// Queue/observer ownership starts before admission or marker creation. Losing an observer is not
-/// proof that its queued work stopped; only the actor's pre-spawn exit or physical release clears it.
 struct Observer {
     settlement: Arc<SettlementLifetime<()>>,
     _charge: UnsettledCharge,
@@ -72,7 +68,6 @@ impl BeforeSpawnProof {
         spawn: impl FnOnce() -> T,
     ) -> Result<T> {
         check_before_spawn(cancel, deadline)?;
-        // After this point, only the contained spawn's cleanup proof or physical release may settle.
         self.settlement.take();
         self.marker.take();
         Ok(spawn())
@@ -101,8 +96,6 @@ fn check_before_spawn(cancel: &crate::core::cancel::TurnCancel, deadline: Instan
     Ok(())
 }
 
-/// Called at model/turn boundaries, including optional-context failures. Marker absence alone is
-/// never settlement proof: an observer can disappear before the actor reaches marker creation.
 pub(crate) fn check_effects() -> Result<()> {
     if !unsettled().wait_for_recent_settlement(crate::agent::mcp::STARTUP_SETTLEMENT_GRACE) {
         return Err(unknown_worker(
@@ -141,22 +134,20 @@ fn clean_terminal_reply(result: &Result<api::Result<Value>>, stderr_ok: bool) ->
         }
 }
 
-/// Constructed by a host dispatcher only AFTER its ordinary approval decision. Never deserialized
-/// from provider/model JSON. The saved package execution grant is checked again at physical launch.
 pub(crate) struct ApprovedInvocation {
     background_learning: bool,
     human_management: bool,
+    intent_profile: bool,
 }
 impl ApprovedInvocation {
     pub(crate) fn explicit_cli() -> Self {
         Self {
             background_learning: false,
             human_management: true,
+            intent_profile: false,
         }
     }
 
-    /// A scoped browser is an explicit human read, not a cross-workspace/device management
-    /// request. Attenuate the sealed approval before the runtime constructs wire capabilities.
     pub(crate) fn without_management(mut self) -> Self {
         self.human_management = false;
         self
@@ -170,6 +161,7 @@ impl ApprovedInvocation {
         Self {
             background_learning: false,
             human_management: false,
+            intent_profile: false,
         }
     }
 
@@ -177,6 +169,15 @@ impl ApprovedInvocation {
         Self {
             background_learning: true,
             human_management: false,
+            intent_profile: false,
+        }
+    }
+
+    pub(crate) fn intent_profile(remember: bool) -> Self {
+        Self {
+            background_learning: remember,
+            human_management: false,
+            intent_profile: true,
         }
     }
 }
@@ -186,7 +187,6 @@ fn check_invocation_origin(
     context: &api::ProviderContext,
     execution: Option<&crate::core::exec_ctx::ExecutionContext>,
 ) -> Result<()> {
-    // Callers cannot supply the wire grant. Only run(), after pinned-manifest validation, adds it.
     ensure!(
         !context
             .granted_capabilities
@@ -201,6 +201,14 @@ fn check_invocation_origin(
             "delegated or speculative execution cannot request human Memory management"
         );
     }
+    if approval.intent_profile {
+        ensure!(
+            context.session_id.starts_with("hostbot:intent:profile:")
+                && context.granted_capabilities == [api::Capability::Records]
+                && execution.is_some_and(|ctx| ctx.permits_automation()),
+            "intent profiles require a scoped host-owned Mnemos request"
+        );
+    }
     Ok(())
 }
 
@@ -209,7 +217,6 @@ fn grant_management(
     context: &mut api::ProviderContext,
     declared: &[api::Capability],
 ) {
-    // Optional 1.0 extension: old third-party providers receive the unchanged base context.
     if approval.human_management && declared.contains(&api::Capability::Management) {
         context
             .granted_capabilities
@@ -250,7 +257,6 @@ fn actor() -> Result<tokio::sync::mpsc::Sender<Work>> {
         .spawn(move || {
             runtime.block_on(async move {
                 while let Some(work) = receiver.recv().await {
-                    // Receiver cancellation cancels this transaction but does not abandon its settlement.
                     let result = run(
                         work.approval,
                         work.context,
@@ -280,8 +286,6 @@ fn operation_params(
         Method::BuildContext | Method::Recall | Method::Search
     ) && params.get("operation_id").is_none()
     {
-        // Context/search may persist exposure or caches. The host supplies an opaque identity even
-        // when a minimal provider treats them as reads; no retry is inferred from this identifier.
         let binding = serde_json::to_vec(&json!({
             "context": context, "method": method.name(), "params": params,
         }))?;
@@ -334,7 +338,6 @@ async fn observe_response(
         }
     }
     let _cancel_on_drop = CancelOnDrop(child_cancel);
-    // Only logical observation expires here. The actor still owns admission and physical cleanup.
     tokio::select! {
         biased;
         result = response => result.map_err(|_| unknown_worker("Memory actor stopped without a settlement result"))?,
@@ -345,7 +348,6 @@ async fn observe_response(
     }
 }
 
-/// Async orchestration boundary. Prompt builders must only consume an already-adopted snapshot.
 pub(crate) async fn request(
     approval: ApprovedInvocation,
     context: api::ProviderContext,
@@ -381,7 +383,6 @@ pub(crate) async fn request(
             "same-turn model jobs require the sealed completed-turn invocation"
         );
     }
-    // Validate before enqueueing; no arbitrary large/unbounded JSON is retained by the actor queue.
     let params = operation_params(&context, method, params)?;
     api::strict_json(&serde_json::to_vec(&params)?)?;
     check_effects()?;
@@ -416,8 +417,6 @@ pub(crate) fn request_blocking(
     method: Method,
     params: Value,
 ) -> Result<Value> {
-    // Called only by the synchronous Tool worker dispatcher, never prompt/render futures. The
-    // actor has its own runtime; this bridge does not enter or nest the caller's Tokio runtime.
     let execution = crate::core::exec_ctx::current();
     let parent_cancel = crate::core::cancel::current().unwrap_or_default();
     check_before_enqueue(execution.as_ref(), &parent_cancel)?;
@@ -488,7 +487,6 @@ pub(crate) fn request_blocking(
 }
 
 struct Ownership {
-    // Dispatch carriers and all admission are held until tree exit AND both pipe drains.
     _execution: Option<crate::core::exec_ctx::ExecutionContext>,
     _admission: Arc<manager::Admission>,
     _lease: crate::core::workspace_txn::MemoryProviderLease,
@@ -505,8 +503,6 @@ impl Drop for Ownership {
             let _ =
                 crate::core::persist::remove_if_unchanged(&self.marker, &self.marker_fingerprint);
         }
-        // A plugin may put unknown paths/links here. Never recursively delete provider-controlled
-        // contents; empty-dir removal is the only automatic cleanup allowed after settlement.
         let _ = std::fs::remove_dir(self.private_temp.join("home"));
         let _ = std::fs::remove_dir(&self.private_temp);
     }
@@ -535,10 +531,11 @@ fn check_learning_policy(
     if approval.background_learning {
         ensure!(
             granted
-                && matches!(
+                && (matches!(
                     method,
                     Method::ProcessTurn | Method::PrepareJob | Method::CompleteJob
-                ),
+                ) || (approval.intent_profile
+                    && matches!(method, Method::Store | Method::Update))),
             "completed-turn Memory sharing was not explicitly authorized"
         );
         ensure!(
@@ -596,6 +593,17 @@ async fn run(
         &state.pins,
         manager::host_target()?,
     )?;
+    if approval.intent_profile {
+        ensure!(
+            id == "mnemos"
+                && super::releases::version(&package.manifest.version)? >= [0, 1, 1]
+                && matches!(
+                    (approval.background_learning, method),
+                    (false, Method::Search) | (true, Method::Store | Method::Update)
+                ),
+            "intent profiles require Mnemos 0.1.1 or later and an approved intent operation"
+        );
+    }
     let configured =
         super::configuration::effective_settings(&package.manifest.settings, &state.settings)?;
     let supplied: std::collections::BTreeMap<_, _> = context
@@ -604,7 +612,7 @@ async fn run(
         .filter(|(key, _)| {
             !matches!(
                 key.as_str(),
-                "prepared_job" | "graph_recording" | "graph_expansion"
+                "prepared_job" | "graph_recording" | "graph_expansion" | "model_roots"
             )
         })
         .map(|(key, value)| (key.clone(), value.clone()))
@@ -665,7 +673,6 @@ async fn run(
         grant.guarded_execution,
         "Windows Memory execution needs informed guarded consent"
     );
-    // Data initialization happens only for an actual explicitly authorized active operation.
     let configured_data = manager::data_root_for(&id, &state)?;
     let data =
         super::storage::validate(&configured_data, &id, &manager::read_state()?, Some(&root))?;
@@ -681,21 +688,89 @@ async fn run(
     ));
     ensure!(!private_temp.try_exists()?, "Memory private temp collision");
     install::ensure_private_root(&private_temp.join("home"))?;
-    let policy = crate::sandbox::request::NativePluginPolicy::new(
-        crate::sandbox::request::NativePluginPaths {
-            package_root: package.directory.clone(),
-            data_root: data,
-            model_roots: vec![],
-            synthetic_home: private_temp.join("home"),
-            private_temp: private_temp.clone(),
-        },
-        crate::sandbox::request::NativePluginPlatformEnv::for_host()?,
-        if grant.network && package.manifest.permissions.network {
-            crate::sandbox::request::NativePluginNetworkGrant::Granted
-        } else {
-            crate::sandbox::request::NativePluginNetworkGrant::Denied
-        },
-    )?;
+    let platform_env = crate::sandbox::request::NativePluginPlatformEnv::for_host()?;
+    let network = if grant.network && package.manifest.permissions.network {
+        crate::sandbox::request::NativePluginNetworkGrant::Granted
+    } else {
+        crate::sandbox::request::NativePluginNetworkGrant::Denied
+    };
+    let models_dir = crate::core::config::aizen_home().join("models");
+    let candidate_models = if models_dir.is_dir() {
+        match std::fs::canonicalize(&models_dir) {
+            Ok(canonical)
+                if !crate::sandbox::request::paths_overlap(&canonical, &data)
+                    && !crate::sandbox::request::paths_overlap(&canonical, &private_temp) =>
+            {
+                #[cfg(windows)]
+                let overlaps_system =
+                    crate::sandbox::request::paths_overlap(&canonical, platform_env.system_root());
+                #[cfg(not(windows))]
+                let overlaps_system = false;
+                if overlaps_system {
+                    Vec::new()
+                } else {
+                    vec![canonical]
+                }
+            }
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    let (policy, active_model_roots) = if candidate_models.is_empty() {
+        (
+            crate::sandbox::request::NativePluginPolicy::new(
+                crate::sandbox::request::NativePluginPaths {
+                    package_root: package.directory.clone(),
+                    data_root: data,
+                    model_roots: Vec::new(),
+                    synthetic_home: private_temp.join("home"),
+                    private_temp: private_temp.clone(),
+                },
+                platform_env,
+                network,
+            )?,
+            Vec::new(),
+        )
+    } else {
+        match crate::sandbox::request::NativePluginPolicy::new(
+            crate::sandbox::request::NativePluginPaths {
+                package_root: package.directory.clone(),
+                data_root: data.clone(),
+                model_roots: candidate_models.clone(),
+                synthetic_home: private_temp.join("home"),
+                private_temp: private_temp.clone(),
+            },
+            platform_env.clone(),
+            network,
+        ) {
+            Ok(policy) => (policy, candidate_models),
+            Err(_) => (
+                crate::sandbox::request::NativePluginPolicy::new(
+                    crate::sandbox::request::NativePluginPaths {
+                        package_root: package.directory.clone(),
+                        data_root: data,
+                        model_roots: Vec::new(),
+                        synthetic_home: private_temp.join("home"),
+                        private_temp: private_temp.clone(),
+                    },
+                    platform_env,
+                    network,
+                )?,
+                Vec::new(),
+            ),
+        }
+    };
+    if id == "mnemos" && !active_model_roots.is_empty() {
+        let encoded = active_model_roots
+            .iter()
+            .map(|p| json!(p.to_string_lossy().into_owned()))
+            .collect::<Vec<_>>();
+        context
+            .settings
+            .insert("model_roots".into(), json!(encoded));
+        context.validate()?;
+    }
     let request = crate::sandbox::request::SandboxRequest::native_plugin(
         crate::sandbox::CommandOrigin::MemoryProvider,
         package.entrypoint.clone(),
@@ -730,7 +805,6 @@ async fn run(
     );
     check_learning_policy(&approval, method, grant.learning)?;
     check_before_spawn(&cancel, deadline)?;
-    // Arm cleanup before writing: owner-only hardening can fail after an atomic rename.
     before_spawn.marker = Some((
         marker.clone(),
         crate::core::persist::FileFingerprint::for_bytes(&bytes),
@@ -779,11 +853,7 @@ async fn run(
     ));
     let stdout_drain = lifetime.drain();
     let stderr_drain = lifetime.drain();
-    // Do not publish release until protocol/IO outcome is classified, even if the process exits
-    // and both pipes finish first. This is ownership of THIS admitted transaction, not new work.
     let classification_drain = lifetime.drain();
-    // Extract all pipes before publishing the monitor's tree proof. Missing pipe paths are retained
-    // by the same lifetime and are never interpreted as successful cleanup.
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -819,7 +889,6 @@ async fn run(
                 let _ = stderr_failure.send(());
                 anyhow::bail!("Memory combined transaction IO limit exceeded");
             }
-            // Intentionally discard lower-trust stderr instead of leaking arbitrary secret text.
         }
     });
     let operation = async {
