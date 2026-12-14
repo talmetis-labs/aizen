@@ -29,6 +29,10 @@ pub struct VisualNote {
     /// Live retention priority, copied into request planning but never restored from disk.
     #[serde(skip)]
     pub runtime_pinned: bool,
+    /// Successful delivery of this tool occurrence, or a user reference with a live
+    /// reread handle. Compact projection may omit it. This is neither a release nor a pin.
+    #[serde(skip)]
+    pub runtime_reference_delivered: bool,
 }
 
 impl VisualNote {
@@ -66,6 +70,10 @@ impl VisualNote {
                 .get(self.image_index)
                 .is_some_and(|url| self.matches(self.image_index, url))
         }
+    }
+
+    pub(crate) fn omit_surface_replay(&self) -> bool {
+        self.runtime_reference_delivered && !self.runtime_pinned && !self.pinned
     }
 
     pub fn releases_pixels(&self) -> bool {
@@ -158,6 +166,10 @@ impl VisualRequirements {
 #[derive(Debug, Default)]
 pub struct VisualContext {
     entries: BTreeMap<String, Entry>,
+    // The 32 live note slots can be displaced by pinned attachments before the
+    // corresponding tool payloads are evicted. Keep only retained delivery keys,
+    // local to this execution. They never confer approval or a reread handle.
+    tool_receipts: BTreeSet<(String, String)>,
     revision: u64,
     group_mutations: BTreeSet<String>,
 }
@@ -227,13 +239,47 @@ impl VisualContext {
         required: &VisualRequirements,
     ) -> Result<()> {
         let controller_pins = required.occurrences(messages);
-        let priority = self.pinned_occurrences(messages, required);
+        let mut priority = self.pinned_occurrences(messages, required);
         ensure!(priority.len() <= MAX_NOTES, "live image pins exceed the visual working-set limit; unpin optional images before continuing");
+        // Keep scoped attachment receipts across long runs. Frequent screenshots must not
+        // evict their notes and cause the same originals to reappear after MAX_NOTES.
+        if let Some(access) = refs.filter(|_| {
+            crate::agent::computer::bound() || crate::llm::media::compact_desktop_references()
+        }) {
+            let attachments = VisualRequirements {
+                references: access.ids().to_vec(),
+                ..Default::default()
+            };
+            for occurrence in attachments.occurrences(messages) {
+                if priority.len() == MAX_NOTES {
+                    break;
+                }
+                priority.insert(occurrence);
+            }
+        }
+        let mut retained_receipts = BTreeSet::new();
         for message in messages.iter_mut() {
             for state in &mut message.visual_context {
                 state.runtime_pinned = false;
+                state.runtime_reference_delivered = false;
+                if !state.tool_image || self.tool_receipts.is_empty() {
+                    continue;
+                }
+                let key = (state.id.clone(), state.source_sha256.clone());
+                if self.tool_receipts.contains(&key)
+                    && message
+                        .tool_images
+                        .get(state.image_index)
+                        .is_some_and(|image| {
+                            image.is_available() && state.matches_tool(state.image_index, image)
+                        })
+                {
+                    retained_receipts.insert(key);
+                    state.runtime_reference_delivered = true;
+                }
             }
         }
+        self.tool_receipts = retained_receipts;
         let complete: BTreeSet<_> = crate::llm::media::completed_tool_image_occurrences(messages)
             .into_iter()
             .map(|image| (image.message_index, image.image_index))
@@ -346,6 +392,7 @@ impl VisualContext {
                             dormant: false,
                             pinned: false,
                             runtime_pinned: false,
+                            runtime_reference_delivered: false,
                         });
                         state.id = id.clone();
                         // Saved pins describe the previous task; they never pin a fresh execution.
@@ -370,6 +417,7 @@ impl VisualContext {
                             dormant: false,
                             pinned: false,
                             runtime_pinned: false,
+                            runtime_reference_delivered: false,
                         };
                         entry.delivered = false;
                     }
@@ -391,6 +439,19 @@ impl VisualContext {
                         }
                     }
                     entry.state.runtime_pinned = controller_pinned || entry.state.pinned;
+                    let delivered = if tool_image {
+                        let known = self
+                            .tool_receipts
+                            .contains(&(id.clone(), entry.state.source_sha256.clone()));
+                        // Re-entering the note window restores only this run's
+                        // matched delivery. Reread capability is resolved separately.
+                        entry.delivered |= known;
+                        known
+                    } else {
+                        entry.delivered && matches!(entry.reread, Some(Reread::Reference(_)))
+                    };
+                    changed |= delivered != entry.state.runtime_reference_delivered;
+                    entry.state.runtime_reference_delivered = delivered;
                     messages[message_index].visual_context.retain(|state| {
                         state.tool_image != tool_image || state.image_index != image_index
                     });
@@ -433,6 +494,12 @@ impl VisualContext {
         !self.entries.is_empty()
     }
 
+    /// Stable, run-local tool occurrences only. Metadata or matching bytes alone cannot
+    /// establish that the provider ever received the previous frame.
+    pub(crate) fn delivered_tools(&self) -> BTreeSet<(String, String)> {
+        self.tool_receipts.clone()
+    }
+
     pub fn record_delivery(&mut self, receipt: &crate::llm::media::ImageDeliveryReceipt) {
         for delivered in &receipt.user_images {
             for entry in self.entries.values_mut() {
@@ -456,6 +523,8 @@ impl VisualContext {
                     && entry.tool_sha256.as_deref() == Some(delivered.sha256.as_str())
                 {
                     entry.delivered = true;
+                    self.tool_receipts
+                        .insert((entry.state.id.clone(), entry.state.source_sha256.clone()));
                 }
             }
         }

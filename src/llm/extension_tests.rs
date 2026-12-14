@@ -207,6 +207,38 @@ fn extension_rejects_tools_legacy_functions_and_incomplete_output() {
 }
 
 #[test]
+fn extension_accepts_null_function_call_end_turn_and_crlf() {
+    run(async {
+        for (message, finish, expected) in [
+            (
+                serde_json::json!({
+                    "role": "assistant",
+                    "content": "{\"facts\":[],\"used\":[]}",
+                    "refusal": null,
+                    "audio": null,
+                    "function_call": null,
+                    "reasoning_content": "analysis"
+                }),
+                "stop",
+                "{\"facts\":[],\"used\":[]}",
+            ),
+            (
+                serde_json::json!({
+                    "content": "{\r\n\"facts\":[],\r\n\"used\":[]\r\n}",
+                    "function_call": null
+                }),
+                "end_turn",
+                "{\n\"facts\":[],\n\"used\":[]\n}",
+            ),
+        ] {
+            let backend = Backend::new("200 OK", "", reply(message, finish)).await;
+            assert_eq!(backend.complete().await.unwrap(), expected);
+            assert_eq!(backend.requests.lock().unwrap().len(), 1);
+        }
+    });
+}
+
+#[test]
 fn extension_bounds_wire_and_completion_and_does_not_apply_reasoning() {
     run(async {
         for body in [

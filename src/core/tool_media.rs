@@ -250,12 +250,7 @@ impl ToolImage {
                     .is_none_or(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())),
             "invalid image provenance"
         );
-        let (width, height) = if actual == "image/png" {
-            let (info, _) = decode_png(bytes)?;
-            (Some(info.width), Some(info.height))
-        } else {
-            (None, None)
-        };
+        let (width, height) = image_dimensions(actual, bytes)?;
         Ok(Self {
             unavailable: None,
             base64: ImagePayload::new(base64_encode(bytes), memory),
@@ -745,6 +740,61 @@ pub fn rgba_size(width: u32, height: u32) -> Result<usize> {
     Ok(size)
 }
 
+pub(crate) fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.get(..2) != Some(&[0xff, 0xd8]) {
+        return None;
+    }
+    let mut offset = 2usize;
+    while offset < bytes.len() {
+        if bytes[offset] != 0xff {
+            break;
+        }
+        while bytes.get(offset) == Some(&0xff) {
+            offset += 1;
+        }
+        let marker = *bytes.get(offset)?;
+        offset += 1;
+        if marker == 0x00 || marker == 0x01 || (0xd0..=0xd8).contains(&marker) {
+            continue;
+        }
+        if marker == 0xd9 || marker == 0xda {
+            break;
+        }
+        let size = bytes.get(offset..offset + 2)?;
+        let length = u16::from_be_bytes([size[0], size[1]]) as usize;
+        if length < 2 {
+            break;
+        }
+        let end = offset.checked_add(length)?;
+        let segment = bytes.get(offset + 2..end)?;
+        if matches!(marker, 0xc0..=0xc3) {
+            if segment.len() >= 5 {
+                let height = u16::from_be_bytes([segment[1], segment[2]]) as u32;
+                let width = u16::from_be_bytes([segment[3], segment[4]]) as u32;
+                if width > 0 && height > 0 {
+                    return Some((width, height));
+                }
+            }
+            break;
+        }
+        offset = end;
+    }
+    None
+}
+
+fn image_dimensions(mime: &str, bytes: &[u8]) -> Result<(Option<u32>, Option<u32>)> {
+    match mime {
+        "image/png" => {
+            let (info, _) = decode_png(bytes)?;
+            Ok((Some(info.width), Some(info.height)))
+        }
+        "image/jpeg" => {
+            Ok(jpeg_dimensions(bytes).map_or((None, None), |(w, h)| (Some(w), Some(h))))
+        }
+        _ => Ok((None, None)),
+    }
+}
+
 pub(crate) fn decode_png(bytes: &[u8]) -> Result<(png::OutputInfo, Vec<u8>)> {
     // Check IHDR before even read_info (which can expand compressed ancillary chunks).
     ensure!(
@@ -1059,6 +1109,49 @@ mod tests {
             modified.extend_from_slice(&bytes[bytes.len() - 12..]);
             assert!(crop_png_preflight(&modified).is_err());
         }
+    }
+
+    #[test]
+    fn jpeg_dimensions_parsed_from_sof_markers() {
+        use image::codecs::jpeg::JpegEncoder;
+        let mut jpeg = Vec::new();
+        let pixels = [40, 80, 120].repeat(37 * 23);
+        JpegEncoder::new_with_quality(&mut jpeg, 85)
+            .encode(&pixels, 37, 23, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let img = ToolImage::from_bytes(
+            &jpeg,
+            "image/jpeg",
+            ImageProvenance::new("computer_observe", None),
+        )
+        .unwrap();
+        assert_eq!(img.metadata().width, Some(37));
+        assert_eq!(img.metadata().height, Some(23));
+
+        // SOF1, SOF2 (progressive), SOF3 (lossless) synthetic marker frames after APP1 EXIF thumbnail.
+        for sof in [0xc0u8, 0xc1, 0xc2, 0xc3] {
+            let synthetic = vec![
+                0xff, 0xd8, // SOI
+                0xff, 0xe1, 0x00, 0x08, b'E', b'x', b'i', b'f', 0x00, 0x00, // APP1
+                0xff, sof, 0x00, 0x0b, 0x08, 0x04, 0x38, 0x07, 0x80, 0x03, 0x01, 0x11,
+                0x00, // 1920x1080
+                0xff, 0xda, 0x00, 0x03, 0x00, // SOS
+                0xff, 0xd9, // EOI
+            ];
+            assert_eq!(jpeg_dimensions(&synthetic), Some((1920, 1080)));
+            let parsed = ToolImage::from_bytes(
+                &synthetic,
+                "image/jpeg",
+                ImageProvenance::new("computer_observe", None),
+            )
+            .unwrap();
+            assert_eq!(
+                (parsed.metadata().width, parsed.metadata().height),
+                (Some(1920), Some(1080))
+            );
+        }
+        assert_eq!(jpeg_dimensions(&[0xff, 0xd8, 0xff, 0xd9]), None);
+        assert_eq!(jpeg_dimensions(b"not a jpeg"), None);
     }
 
     #[test]

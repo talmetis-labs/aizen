@@ -296,6 +296,10 @@ fn operation_target(
     args: &Value,
     navigate_url: Option<&str>,
 ) -> Result<(String, config::BrowserProfile)> {
+    // A deferred tool may have been registered before Desktop attached its target.
+    if crate::agent::computer::bound() {
+        bail!("A Computer Use target is already selected. Continue on it with computer_observe.");
+    }
     // Load the explicit authorization snapshot once, before mutating pins or any network I/O.
     let cfg = config::load_explicit()?;
     operation_target_from_config(&cfg, args, navigate_url)

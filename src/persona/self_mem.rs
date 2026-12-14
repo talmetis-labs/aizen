@@ -366,7 +366,18 @@ pub fn record_episode(persona_slug: &str, body: &str, importance: u8) -> Result<
     if importance < FORMATIVE_MIN {
         return Ok(None);
     }
-    if is_near_duplicate(persona_slug, body) {
+    if let Some(topic) = super::secretary::feedback_topic(body) {
+        // A reversal (brief -> detailed -> brief) is new feedback, not a duplicate.
+        let latest = list(persona_slug)
+            .into_iter()
+            .filter(|m| {
+                m.kind == Kind::Episode && super::secretary::feedback_topic(&m.body) == Some(topic)
+            })
+            .max_by_key(|m| m.mtime_ms);
+        if latest.is_some_and(|m| m.body.trim() == body) {
+            return Ok(None);
+        }
+    } else if is_near_duplicate(persona_slug, body) {
         return Ok(None);
     }
     let id = write(persona_slug, Kind::Episode, importance, body)?;
@@ -770,7 +781,10 @@ fn rank(m: &SelfMemory, today: chrono::NaiveDate) -> f64 {
 /// zero pairs. Genuine near-duplicates in this store restate an idea in different words, which is an
 /// embedding question, not a token-overlap one. The honest fix is curation — see `persona insights`.
 pub fn self_block(persona_slug: &str, max_tokens: usize) -> Option<String> {
-    let mems = list(persona_slug);
+    render_self(&list(persona_slug), max_tokens)
+}
+
+pub(crate) fn render_self(mems: &[SelfMemory], max_tokens: usize) -> Option<String> {
     if mems.is_empty() {
         return None;
     }
@@ -780,6 +794,9 @@ pub fn self_block(persona_slug: &str, max_tokens: usize) -> Option<String> {
         .iter()
         .filter(|m| m.kind == Kind::Episode && m.importance >= HOT_EPISODE_INJECT_MIN)
         .collect();
+    hot_eps.sort_by_key(|m| std::cmp::Reverse(m.mtime_ms));
+    let mut seen = std::collections::HashSet::new();
+    hot_eps.retain(|m| super::secretary::feedback_topic(&m.body).is_none_or(|t| seen.insert(t)));
     insights.sort_by(|a, b| {
         rank(b, today)
             .partial_cmp(&rank(a, today))
@@ -799,7 +816,31 @@ pub fn self_block(persona_slug: &str, max_tokens: usize) -> Option<String> {
     let mut budget = max_tokens.saturating_sub(est_tokens(header) + 1);
     let mut lines: Vec<String> = Vec::new();
 
-    // Pass 1: insights fill the budget.
+    // A full shelf of older insights must not crowd out every new experience.
+    // Reserve one recent unreflected episode inside the existing token budget.
+    let last_insight = insights.iter().map(|m| m.mtime_ms).max().unwrap_or(0);
+    let recent = hot_eps
+        .iter()
+        .filter(|m| m.mtime_ms > last_insight)
+        .max_by_key(|m| m.mtime_ms)
+        .copied();
+    if let Some(latest) = recent {
+        hot_eps.retain(|m| m.id != latest.id);
+        hot_eps.insert(0, latest);
+    }
+    let reserved = recent
+        .map(|m| {
+            let body = sanitize_body(m.body.trim());
+            est_tokens(&format!("- [episode] {body}")) + 1
+        })
+        .filter(|cost| *cost <= budget / 3)
+        .unwrap_or(0);
+    if let Some(newest) = insights.iter().max_by_key(|m| m.mtime_ms).copied() {
+        insights.retain(|m| m.id != newest.id);
+        insights.insert(0, newest);
+    }
+    budget -= reserved;
+    // Pass 1: insights fill the remainder.
     for m in &insights {
         let body = sanitize_body(m.body.trim());
         if body.is_empty() {
@@ -813,6 +854,7 @@ pub fn self_block(persona_slug: &str, max_tokens: usize) -> Option<String> {
         budget -= cost;
         lines.push(line);
     }
+    budget += reserved;
     // Pass 2: at most MAX_HOT_EPISODES_IN_BLOCK high-importance episodes.
     let mut eps_taken = 0usize;
     for m in &hot_eps {
@@ -838,7 +880,7 @@ pub fn self_block(persona_slug: &str, max_tokens: usize) -> Option<String> {
     Some(format!("{header}\n{}", lines.join("\n")))
 }
 
-/// Prune each kind to its LRU cap: move the lowest (importance, then oldest) over the limit
+/// Keep recent arrivals, then move the lowest (importance, then oldest) over the limit
 /// into `<slug>.self/.archive/`. Nothing is hard-deleted — a character's accumulated experience
 /// is user data, and at a saturated cap this path runs after *every* formative turn.
 fn prune(persona_slug: &str) {
@@ -860,8 +902,10 @@ fn prune_kind(persona_slug: &str, kind: Kind, cap: usize) {
     if of_kind.len() <= cap {
         return;
     }
-    // keep the best `cap` by (importance desc, mtime desc); archive the rest.
-    of_kind.sort_by(|a, b| {
+    // Keep fresh experience in play long enough to inform a reply and reflection.
+    of_kind.sort_by_key(|m| std::cmp::Reverse(m.mtime_ms));
+    let window = cap.min(if kind == Kind::Episode { 6 } else { 3 });
+    of_kind[window..].sort_by(|a, b| {
         b.importance
             .cmp(&a.importance)
             .then(b.mtime_ms.cmp(&a.mtime_ms))
@@ -1197,6 +1241,46 @@ mod tests {
             assert!(r.is_none(), "importance < FORMATIVE_MIN must not persist");
             let (eps, _) = counts("aria");
             assert_eq!(eps, 0);
+        });
+    }
+
+    #[test]
+    fn saturated_shelf_admits_recent_feedback_and_new_lessons() {
+        with_home("recent-shelf", || {
+            let dir = self_dir("aria");
+            fs::create_dir_all(&dir).unwrap();
+            for i in 0..40 {
+                for (kind, prefix) in [(Kind::Insight, "in"), (Kind::Episode, "ep")] {
+                    let body = format!(
+                        "A prior high scoring lesson about a different situation number {i}"
+                    );
+                    fs::write(
+                        dir.join(format!("{prefix}-{i}.md")),
+                        render(kind, 10, "2022-01-01", "2022-01-01", &body),
+                    )
+                    .unwrap();
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            record_episode("aria", "I kept replies concise after feedback", 6)
+                .unwrap()
+                .unwrap();
+            record_episode("aria", "I paused to clarify uncertainty", 7)
+                .unwrap()
+                .unwrap();
+            assert!(should_reflect("aria"));
+            let b = self_block("aria", 180).unwrap();
+            assert!(b.contains("[episode]") && b.contains("[insight]"), "{b}");
+            assert!(est_tokens(&b) <= 180);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let id = save_insight("aria", "I lead with verified outcomes", 6).unwrap();
+            assert!(dir.join(format!("{id}.md")).is_file());
+            assert!(self_block("aria", 180)
+                .unwrap()
+                .contains("verified outcomes"));
+            assert!(!should_reflect("aria"));
+            assert_eq!(counts("aria"), (40, 40));
+            assert_eq!(fs::read_dir(archive_dir("aria")).unwrap().count(), 3);
         });
     }
 

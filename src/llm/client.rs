@@ -2455,12 +2455,12 @@ pub(crate) async fn extension_completion(
         .body(wire)
         .send()
         .await
-        .map_err(|_| anyhow!("Memory learning model transport failed; no retry"))?;
+        .map_err(|_| LearningUnavailable::Transport)?;
     ensure_extension_status(response.status())?;
     let mut stream = response.bytes_stream();
     let mut raw = Vec::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| anyhow!("Memory learning model response interrupted"))?;
+        let chunk = chunk.map_err(|_| LearningUnavailable::Interrupted)?;
         if raw.len().saturating_add(chunk.len()) > 256 * 1024 {
             bail!("Memory learning model response exceeds 256 KiB");
         }
@@ -2475,9 +2475,19 @@ pub(crate) async fn extension_completion(
         .choices
         .first_mut()
         .context("model returned no choices")?;
+    let has_function_call = choice
+        .message
+        .extra
+        .get("function_call")
+        .is_some_and(|value| !value.is_null());
     if !choice.message.tool_calls.is_empty()
-        || choice.message.extra.contains_key("function_call")
-        || matches!(choice.finish_reason.as_deref(), Some(reason) if reason != "stop")
+        || has_function_call
+        || matches!(
+            choice.finish_reason.as_deref(),
+            Some(reason)
+                if !reason.eq_ignore_ascii_case("stop")
+                    && !reason.eq_ignore_ascii_case("end_turn")
+        )
     {
         bail!("Memory learning model returned tool calls or an incomplete response");
     }
@@ -2486,7 +2496,7 @@ pub(crate) async fn extension_completion(
         .content
         .as_deref()
         .unwrap_or_default()
-        .to_owned();
+        .replace("\r\n", "\n");
     if content.len() > 32 * 1024
         || content
             .chars()
@@ -2497,9 +2507,33 @@ pub(crate) async fn extension_completion(
     Ok(content)
 }
 
+/// Only a host's own transient HTTP failure before any completion is
+/// submitted can select local extraction. Never classify plugin prose.
+#[derive(Debug)]
+pub(crate) enum LearningUnavailable {
+    Http(u16),
+    Transport,
+    Interrupted,
+    Timeout,
+}
+impl std::fmt::Display for LearningUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Http(code) => write!(f, "Memory learning model returned HTTP {code}"),
+            Self::Transport => f.write_str("Memory learning model transport failed; no retry"),
+            Self::Interrupted => f.write_str("Memory learning model response interrupted"),
+            Self::Timeout => f.write_str("same-turn Memory model request timed out; no retry"),
+        }
+    }
+}
+impl std::error::Error for LearningUnavailable {}
+
 fn ensure_extension_status(status: reqwest::StatusCode) -> Result<()> {
     if !status.is_success() {
         // Do not log an endpoint, key, prompt or arbitrary provider body on this optional path.
+        if status.is_server_error() || matches!(status.as_u16(), 408 | 429) {
+            return Err(LearningUnavailable::Http(status.as_u16()).into());
+        }
         bail!("Memory learning model returned HTTP {}", status.as_u16());
     }
     Ok(())

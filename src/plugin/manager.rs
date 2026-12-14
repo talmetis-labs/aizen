@@ -25,7 +25,7 @@ pub(crate) fn host_target() -> Result<&'static str> {
 }
 
 pub(crate) fn packages_root() -> PathBuf {
-    crate::core::config::aizen_home().join("plugins")
+    crate::core::config::memory_home().join("plugins")
 }
 
 pub(crate) fn default_data_root(id: &str) -> Result<PathBuf> {
@@ -49,7 +49,7 @@ pub(crate) fn read_state() -> Result<MemoryPlugins> {
 }
 
 pub(crate) fn transaction_marker() -> PathBuf {
-    crate::core::config::aizen_home()
+    crate::core::config::memory_home()
         .join("plugin-state")
         .join("memory-transaction.json")
 }

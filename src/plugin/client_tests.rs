@@ -612,6 +612,7 @@ fn stale_reads_are_rejected_before_context_device_or_launch() {
         let mut expected = current(root.path());
         expected.generation += 1;
         let response = execute(Request {
+            topic: None,
             version: 1,
             request_id: "read-1".into(),
             workspace: root.path().to_str().unwrap().into(),

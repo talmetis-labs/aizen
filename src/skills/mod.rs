@@ -1302,7 +1302,7 @@ pub fn with_prompt_query<T>(query: &str, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-fn active_prompt_query() -> Option<String> {
+pub(crate) fn active_prompt_query() -> Option<String> {
     PROMPT_QUERY.with(|slot| slot.borrow().last().cloned())
 }
 

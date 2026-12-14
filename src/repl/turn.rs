@@ -104,8 +104,20 @@ impl ResolvedTurn {
                 .tool_images
                 .extend(self.reference_markers.iter().cloned());
             if let Some(access) = &self.references {
-                let ids = access.ids().join(", ");
-                let note = format!("\n<selected_references>Current task reference IDs: {ids}. Inspect authorized originals with reference_read before constructing the implementation. Discover reference_read, reference_compare and reference_trace with tool_search when they are not advertised. Pass only selected reference_ids to same-route delegates. Exact fidelity requires current implementation capture and whole-frame comparison; preview/crop inspection is not original review.</selected_references>");
+                // A resumed Desktop turn may restore originals solely to renew scoped
+                // reference handles. Never claim previous delivery for a fresh turn.
+                if crate::llm::media::compact_desktop_references()
+                    && std::env::var("AIZEN_RESTORED_REFS").as_deref() == Ok("1")
+                    && !message.images.is_empty()
+                    && message.images.len() == access.ids().len()
+                {
+                    message.images.clear();
+                    message.image_preferences.clear();
+                    message.content.get_or_insert_with(String::new).push_str(
+                        "\n[Restored reference handles only. No image pixels attached this turn. Use prior notes. Request one current reference or crop only if missing a necessary detail. Uploads do not require reading images.]",
+                    );
+                }
+                let note = crate::agent::image_read::reference_note(access.ids());
                 message
                     .content
                     .get_or_insert_with(String::new)
@@ -261,7 +273,18 @@ fn register_current_reference_images(
     } else {
         preferences.to_vec()
     };
-    let descriptors = registry.register_loaded(std::slice::from_mut(&mut current))?;
+    let mut descriptors = registry.register_loaded(std::slice::from_mut(&mut current))?;
+    // register_loaded prioritizes recent occurrences and returns a map ordered by opaque ID.
+    // Resolve this single current selection in the controller's original attachment order.
+    descriptors.sort_by_key(|descriptor| {
+        descriptor
+            .original
+            .provenance
+            .locator
+            .as_deref()
+            .and_then(|s| s.strip_prefix("attachment:"))
+            .and_then(|s| s.parse::<usize>().ok())
+    });
     turn.reference_markers = current.tool_images;
     Ok((registry, descriptors))
 }
@@ -1288,6 +1311,45 @@ mod smoke_tests {
         validate_current_reference_route(&turn).unwrap();
         turn.endpoint.api_key = "fixture-account-b".into();
         assert!(validate_current_reference_route(&turn).is_err());
+    }
+
+    #[test]
+    fn current_reference_order_and_renewal_do_not_reauthorize_saved_ids() {
+        use crate::core::tool_media::{encode_rgba_png, ImageProvenance, ToolImage};
+        let (mut first, _) = current_reference_fixture();
+        let images: Vec<_> = (1..=4)
+            .map(|n| {
+                ToolImage::from_bytes(
+                    &encode_rgba_png(&[n, 1, 2, 255], 1, 1).unwrap(),
+                    "image/png",
+                    ImageProvenance::new("fixture", None),
+                )
+                .unwrap()
+                .data_url()
+            })
+            .collect();
+        prepare_current_references(&mut first, &images).unwrap();
+        let initial = first.references.as_ref().unwrap();
+        assert_eq!(initial.user_message("child").unwrap().images, images);
+        let mut history = vec![Message::user_with_images("first", images.clone())];
+        first.seat_reference_markers(&mut history);
+        let old = initial.ids()[0].clone();
+        let original_text = history[0].content.clone();
+        let (mut next, _) = current_reference_fixture();
+        prepare_current_references(&mut next, &images).unwrap();
+        let active = next.references.as_ref().unwrap();
+        assert!(active.original(&old).is_err());
+        history.push(Message::user_with_images("continue", images));
+        next.seat_reference_markers(&mut history);
+        let mut wire = history.clone();
+        crate::agent::image_read::project_reference_notes(&mut wire, &next.execution_context());
+        assert_eq!(history[0].content, original_text);
+        assert!(!wire[0].content.as_deref().unwrap().contains(&old));
+        assert!(wire[1]
+            .content
+            .as_deref()
+            .unwrap()
+            .contains(&active.ids().join(", ")));
     }
 
     #[test]

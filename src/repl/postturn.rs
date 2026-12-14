@@ -109,6 +109,9 @@ impl LocalLearningContext {
         history: &[Message],
         snapshot: &crate::plugin::snapshots::Snapshot,
     ) -> Vec<skill::LoadedSkillReport> {
+        if desktop_paused() {
+            return Vec::new();
+        }
         let reports = skill::settle_turn_outcomes(execution, stop, history, &snapshot.ids);
         let summary = summarize_recalled_memory(&snapshot.standing, &snapshot.recall);
         let turn_id = snapshot
@@ -165,7 +168,7 @@ impl LocalLearningContext {
     }
 
     fn flags(&self) -> persona::secretary::IdentityLearning {
-        let owned = self.owns_current_workspace();
+        let owned = self.owns_current_workspace() && !desktop_paused();
         persona::secretary::IdentityLearning {
             skills: owned && auto_skill_learn_enabled(),
             persona_evolve: owned && persona_evolve_enabled(),
@@ -249,7 +252,11 @@ impl LocalLearningContext {
         .await
         .is_err()
         {
-            tui::note_line("Skill/Persona learning timed out; coding result preserved.");
+            if crate::ui::events::streaming() {
+                crate::ui::events::learning("identity", "timeout", 0, 0, 0);
+            } else {
+                tui::note_line("Skill/Persona learning timed out; coding result preserved.");
+            }
         }
     }
 }
@@ -432,8 +439,9 @@ pub(crate) async fn maybe_run_secretary(
     let user_text = turn
         .first()
         .and_then(crate::core::memory_context::clean_content)
-        .unwrap_or("")
-        .trim();
+        .map(agent::chat_input::learning_text)
+        .unwrap_or_default();
+    let user_text = user_text.trim();
     let tool_calls = turn
         .iter()
         .filter(|m| m.role == "assistant")
@@ -477,8 +485,19 @@ pub(crate) async fn maybe_run_secretary(
     }
     let reason =
         secretary::should_extract(flags, user_text, tool_calls, recovered, authored_persona);
-    let persona_wants =
-        allow_new_or_persona && flags.persona_evolve && flags.persona_active && reason.fires();
+    let identity =
+        allow_new_or_persona && flags.persona_evolve && flags.persona_active && !authored_persona;
+    let direct = identity
+        .then(|| secretary::direct_feedback(user_text))
+        .flatten();
+    if let (Some(proposal), Some(expected)) = (direct.as_ref(), active_persona) {
+        if learning.owns_current_workspace() {
+            record_persona_episode(expected, proposal);
+        }
+    }
+    let persona_wants = identity && direct.is_none() && reason.fires();
+    flags.persona_active = persona_wants;
+    flags.skills = skill_mode.fires();
     if !skill_mode.fires() && !persona_wants {
         return;
     }
@@ -515,7 +534,7 @@ pub(crate) async fn maybe_run_secretary(
     );
     let ep = summarizer_endpoint(base, key, model);
     let messages = [
-        Message::system(secretary::system_prompt()),
+        Message::system(&secretary::turn_prompt(persona_wants, flags.skills)),
         Message::user(input),
     ];
     let response =
@@ -626,7 +645,11 @@ pub(crate) async fn maybe_run_secretary(
 }
 
 fn persona_still_current(expected: &persona::Persona) -> bool {
-    persona_evolve_enabled() && persona::active().as_ref() == Some(expected)
+    // Selection is per turn. Revalidate the captured card, not the picker for
+    // the next turn. Deletion, replacement and an opt-out still stop learning.
+    !desktop_paused()
+        && persona_evolve_enabled()
+        && persona::load(&expected.name).as_ref() == Some(expected)
 }
 
 fn record_persona_episode(
@@ -635,7 +658,11 @@ fn record_persona_episode(
 ) {
     if persona_still_current(expected) {
         let slug = skill::sanitize_name(&expected.name);
-        let _ = persona::self_mem::record_episode(&slug, &proposal.text, proposal.importance);
+        match persona::self_mem::record_episode(&slug, &proposal.text, proposal.importance) {
+            Ok(Some(_)) => crate::ui::events::learning("episode", "ok", 1, 0, 0),
+            Ok(None) => (),
+            Err(_) => crate::ui::events::learning("episode", "failed", 0, 0, 0),
+        }
     }
 }
 
@@ -665,7 +692,23 @@ pub(crate) fn turn_recovered_from_dead_end(turn: &[Message]) -> bool {
     )
 }
 
+fn desktop_paused() -> bool {
+    std::env::var_os("AIZEN_DESKTOP_LEARNING_PAUSED").is_some()
+}
+
 pub(crate) fn memory_auto_learn_enabled() -> bool {
+    if desktop_paused() {
+        return false;
+    }
+    if let Ok(raw) = std::env::var("AIZEN_MEMORY_AUTO_LEARN") {
+        let trimmed = raw.trim();
+        if trimmed == "0"
+            || trimmed.eq_ignore_ascii_case("false")
+            || trimmed.eq_ignore_ascii_case("off")
+        {
+            return false;
+        }
+    }
     cli_config::load().memory_auto_learn.unwrap_or(true)
 }
 
@@ -733,14 +776,22 @@ async fn run_persona_reflection(
     if insights.is_empty() {
         return;
     }
+    let prior = persona::self_mem::list(slug);
     let mut saved = 0usize;
     for ins in &insights {
+        if crate::core::prompt_safety::threat_scan(&ins.text).rejected {
+            continue;
+        }
         if let Ok(id) = persona::self_mem::save_insight(slug, &ins.text, ins.importance) {
-            saved += 1;
+            if !prior.iter().any(|m| m.id == id) {
+                saved += 1;
+            }
             persona::self_mem::note_insight_cofire(slug, &id);
         }
     }
-    if saved > 0 {
+    if saved > 0 && crate::ui::events::streaming() {
+        crate::ui::events::learning("insight", "ok", saved, 0, 0);
+    } else if saved > 0 {
         tui::emit_line(
             &style(format!(
                 "{}{} reflected — +{saved} insight(s) from recent sessions (/persona to view)",
@@ -754,7 +805,7 @@ async fn run_persona_reflection(
 }
 
 pub(crate) fn render_transcript(msgs: &[Message]) -> String {
-    agent::compact::render_transcript(msgs)
+    agent::compact::learning_transcript(msgs)
 }
 
 pub(crate) async fn compact_history(
@@ -817,6 +868,16 @@ pub(crate) async fn compact_now(
     model_label: &str,
     design: Option<&crate::agent::design::TaskDesignState>,
 ) -> Result<(usize, usize)> {
+    if agent::compact::automatic::local_only() {
+        let Some(result) = agent::compact::automatic::local(history) else {
+            let tokens = agent::compact::approx_tokens(history);
+            return Ok((tokens, tokens));
+        };
+        return compact_live_with(history, model_label, design, move |_| async move {
+            Ok((result.history, (result.before, result.after)))
+        })
+        .await;
+    }
     let (base, key, model) = resolve_endpoint(None, None, None)?;
     let http = http_client()?;
     compact_live_with(history, model_label, design, |mut staged| async move {
@@ -1129,9 +1190,9 @@ mod learning_tests {
             importance: 7,
         };
         persona::set_active("Second").unwrap();
-        assert!(!persona_still_current(&original));
+        assert!(persona_still_current(&original));
         record_persona_episode(&original, &proposal);
-        assert_eq!(persona::self_mem::counts("first"), (0, 0));
+        assert_eq!(persona::self_mem::counts("first"), (1, 0));
         assert_eq!(persona::self_mem::counts("second"), (0, 0));
         persona::set_active("First").unwrap();
         record_persona_episode(&original, &proposal);

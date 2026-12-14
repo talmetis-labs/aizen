@@ -87,12 +87,20 @@ impl IntentAudit {
         .flatten() else {
             return Ok(None);
         };
-        let search_query = build_search_query(&proposed.intent_description, &terms);
+        let scope = BotScope::from_session(&context.session_id);
+        let query_terms = scope
+            .as_ref()
+            .map(|s| s.tokens(&terms))
+            .unwrap_or_else(|| terms.clone());
+        let search_query = match &scope {
+            Some(s) => format!("{} {}", s.tag, query_terms.join(" ")),
+            None => build_search_query(&proposed.intent_description, &terms),
+        };
         let result = match runtime::request(
             runtime::ApprovedInvocation::intent_profile(false),
             context.clone(),
             api::Method::Search,
-            json!({"query": search_query, "scope": "user", "limit": 5}),
+            json!({"query": search_query, "scope": "user", "limit": if scope.is_some() {24} else {5}}),
             Some(execution),
             cancel,
         )
@@ -110,19 +118,29 @@ impl IntentAudit {
         let entries: Vec<(String, u64, Intent)> = hits
             .items
             .iter()
-            .take(5)
+            .filter(|hit| !hit.record.archived)
             .filter_map(|hit| {
-                serde_json::from_str::<Intent>(&hit.record.content)
-                    .ok()
+                decode_intent(scope.as_ref(), &hit.record.content)
                     .map(|intent| (hit.record.id.clone(), hit.record.revision, intent))
             })
+            .take(5)
             .collect();
         let candidates: Vec<Intent> = entries
             .iter()
             .map(|(_, _, intent)| intent.clone())
             .collect();
-        let matched_idx = closest_index(&candidates, &terms);
-        let matched_intent = matched_idx.map(|idx| entries[idx].2.clone());
+        let matched_idx = closest_index(&candidates, &query_terms);
+        let matched_intent = matched_idx.map(|idx| {
+            let mut intent = entries[idx].2.clone();
+            if scope.is_some() {
+                // Only the current user's words may enter a bot hint.
+                intent.intent_name.clone_from(&proposed.intent_name);
+                intent
+                    .intent_description
+                    .clone_from(&proposed.intent_description);
+            }
+            intent
+        });
         let matched_record = matched_idx.map(|idx| (entries[idx].0.clone(), entries[idx].1));
         let hint = matched_intent
             .as_ref()
@@ -319,20 +337,106 @@ fn build_search_query(intent_description: &str, terms: &[String]) -> String {
     format!("{intent_description} {}", terms.join(" "))
 }
 
+/// Mnemos session ids do not partition user records. Use an explicit
+/// owner at lookup AND write. Store only scoped term digests, never the
+/// channel, sender id or original bot prompt in shared user memory.
+struct BotScope {
+    tag: String,
+}
+
+impl BotScope {
+    fn from_session(session: &str) -> Option<Self> {
+        (session != "hostbot:intent:profile:desktop").then(|| Self {
+            tag: format!("bot{}", &manifest::sha256(session.as_bytes())[..24]),
+        })
+    }
+
+    fn tokens(&self, terms: &[String]) -> Vec<String> {
+        let mut result: Vec<_> = terms
+            .iter()
+            .take(24)
+            .map(|term| {
+                format!(
+                    "w{}",
+                    &manifest::sha256(format!("{}:{term}", self.tag).as_bytes())[..16]
+                )
+            })
+            .collect();
+        result.sort_unstable();
+        result
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BotRoute {
+    aizen_intent_v2: String,
+    terms: Vec<String>,
+    route: IntentRoute,
+    tools: Vec<String>,
+}
+
+fn decode_intent(scope: Option<&BotScope>, raw: &str) -> Option<Intent> {
+    let Some(scope) = scope else {
+        return serde_json::from_str(raw).ok();
+    };
+    let record: BotRoute = serde_json::from_str(raw).ok()?;
+    if record.aizen_intent_v2 != scope.tag
+        || !(3..=24).contains(&record.terms.len())
+        || record.terms.iter().any(|s| {
+            s.len() != 17 || !s.starts_with('w') || !s[1..].bytes().all(|b| b.is_ascii_hexdigit())
+        })
+        || record.tools.len() > 6
+        || record.tools.iter().any(|s| {
+            s.is_empty()
+                || s.len() > 64
+                || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+    {
+        return None;
+    }
+    Some(Intent {
+        intent_name: String::new(),
+        intent_description: record.terms.join(" "),
+        route: Some(record.route),
+        tools_used: record.tools,
+    })
+}
+
 fn store_or_update_params(
     context: &api::ProviderContext,
     existing: Option<(&str, u64)>,
     proposed: &Intent,
     terms: &[String],
 ) -> Option<(api::Method, serde_json::Value)> {
-    let key = manifest::sha256(terms.join(" ").as_bytes());
+    let (key, content, description) =
+        if let Some(scope) = BotScope::from_session(&context.session_id) {
+            let tokens = scope.tokens(terms);
+            let description = indexed_description(&scope.tag, &tokens);
+            let content = serde_json::to_string(&BotRoute {
+                aizen_intent_v2: scope.tag,
+                terms: tokens,
+                route: proposed.route?,
+                tools: proposed.tools_used.clone(),
+            })
+            .ok()?;
+            (
+                manifest::sha256(description.as_bytes()),
+                content,
+                description,
+            )
+        } else {
+            (
+                manifest::sha256(terms.join(" ").as_bytes()),
+                serde_json::to_string(proposed).ok()?,
+                indexed_description(&proposed.intent_name, terms),
+            )
+        };
     let short_key = &key[..32];
     let operation =
         manifest::sha256(format!("{}\n{}\n{key}", context.session_id, context.turn_id).as_bytes());
-    let content = serde_json::to_string(proposed).ok()?;
     let operation_id = format!("intent-{operation}");
     let name = format!("intent-{short_key}");
-    let description = indexed_description(&proposed.intent_name, terms);
     Some(match existing {
         Some((id, expected_revision)) => (
             api::Method::Update,
@@ -364,6 +468,12 @@ fn store_or_update_params(
 
 fn profile_session(sender: Option<[&str; 4]>) -> String {
     let Some(sender) = sender else {
+        if let Some(bot) = crate::assistants::active() {
+            return format!(
+                "hostbot:intent:profile:assistant-{}",
+                manifest::sha256(bot.intent_id().as_bytes())
+            );
+        }
         return "hostbot:intent:profile:desktop".into();
     };
     let encoded = serde_json::to_vec(&sender).expect("string identity is serializable");
@@ -712,6 +822,32 @@ mod tests {
         assert_ne!(a, profile_session(None));
         assert_ne!(a, profile_session(Some(["telegram", "main", "100", "b"])));
         assert_ne!(a, profile_session(Some(["telegram", "main", "200", "a"])));
+    }
+
+    #[test]
+    fn same_task_two_bots_have_distinct_records_and_only_match_the_owner() {
+        let mut intent = intent_from("Inspect the violet orchid inventory").unwrap();
+        intent.route = Some(IntentRoute::FocusedLookup);
+        intent.tools_used = vec!["file_read".into()];
+        let words = terms(&intent.intent_description);
+        let mut a = fixture_context("a");
+        let mut b = fixture_context("b");
+        a.session_id = profile_session(Some(["telegram", "alpha-private", "1", "sender"]));
+        b.session_id = profile_session(Some(["telegram", "beta-private", "1", "sender"]));
+        let (_, first) = store_or_update_params(&a, None, &intent, &words).unwrap();
+        let (_, second) = store_or_update_params(&b, None, &intent, &words).unwrap();
+        assert_ne!(first["metadata"]["name"], second["metadata"]["name"]);
+        for forbidden in ["violet", "sender", "alpha-private"] {
+            assert!(!first.to_string().contains(forbidden));
+        }
+        let raw = first["content"].as_str().unwrap();
+        let owner = BotScope::from_session(&a.session_id).unwrap();
+        let other = BotScope::from_session(&b.session_id).unwrap();
+        let candidate = decode_intent(Some(&owner), raw).unwrap();
+        assert_eq!(closest_index(&[candidate], &owner.tokens(&words)), Some(0));
+        assert!(decode_intent(Some(&other), raw).is_none());
+        assert!(decode_intent(None, raw).is_none());
+        assert!(decode_intent(Some(&other), &serde_json::to_string(&intent).unwrap()).is_none());
     }
 
     #[test]

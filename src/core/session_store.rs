@@ -3571,6 +3571,7 @@ mod bounded_sessions_tests {
                 dormant: true,
                 pinned: false,
                 runtime_pinned: false,
+                runtime_reference_delivered: false,
             });
         let mut reread = Message::tool_result("read", "ROI observation");
         for source in ["user_reference", "reference_read"] {

@@ -51,7 +51,7 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 fn path() -> PathBuf {
-    crate::core::config::aizen_home()
+    crate::core::config::memory_home()
         .join("plugin-state")
         .join("mnemos-update-check.json")
 }

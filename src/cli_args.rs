@@ -615,6 +615,9 @@ pub(crate) enum PersonaCmd {
         #[arg(short, long)]
         all: bool,
     },
+    /// Desktop feedback bridge. Input is bounded JSON over stdin, never argv.
+    #[command(hide = true)]
+    Feedback,
     /// Record a free self-memory episode for the ACTIVE persona (no model call).
     Remember {
         /// What the character lived through.
@@ -1773,6 +1776,21 @@ pub(crate) struct AgentArgs {
     /// Skip speculative planning and workspace warm-up for a direct action on the granted surface.
     #[arg(long, requires = "desktop_computer")]
     pub(crate) desktop_computer_direct: bool,
+    /// The task combines local workspace operations with interaction on the granted surface.
+    #[arg(long, requires = "desktop_computer", conflicts_with_all = ["desktop_computer_direct", "desktop_computer_isolated", "desktop_computer_read_only"])]
+    pub(crate) desktop_computer_workspace: bool,
+    /// Use project tools for this turn without granting the Desktop UI controller.
+    #[arg(long, conflicts_with_all = ["desktop_computer", "host_browser_preview"])]
+    pub(crate) desktop_workspace_only: bool,
+    /// Retain conversation history but retire prior-folder task state after a workspace switch.
+    #[arg(long)]
+    pub(crate) desktop_workspace_changed: bool,
+    /// Expose a turn-scoped local filename lookup through Desktop's stream transport.
+    #[arg(long, conflicts_with_all = ["desktop_computer_isolated", "desktop_computer_read_only", "desktop_computer_direct"])]
+    pub(crate) desktop_machine_search: bool,
+    /// The host has verified a Git project and can serve its related repository maps.
+    #[arg(long, requires = "desktop_machine_search")]
+    pub(crate) desktop_machine_map: bool,
     /// Grant only the private VM display and input, without registering host tools.
     #[arg(long, requires = "desktop_computer")]
     pub(crate) desktop_computer_isolated: bool,

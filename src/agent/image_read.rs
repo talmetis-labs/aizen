@@ -7,6 +7,94 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
+const NOTE_START: &str = "\n<selected_references>Current task reference IDs: ";
+const NOTE_END: &str = "</selected_references>";
+const CURRENT_GUIDANCE: &str = "IDs follow the current attachment order, starting at image 1. Use only these IDs for reference_read, never historical IDs or upload handles. Check original detail when needed. Pass only selected reference_ids to same-route delegates. Exact fidelity requires current implementation capture and whole-frame comparison.";
+const SURFACE_GUIDANCE: &str = "IDs follow the current attachment order, starting at image 1. Use these previews immediately and remember relevant details with image_context. Do not reread all files. For missing detail use one reference_read crop or compact detail. Only exact comparisons need original:true. Uploads use separate handles with no reference_read. Only current IDs are valid. Give same-route delegates only required IDs.";
+const PRIOR_SURFACE_GUIDANCE: &str = "IDs follow the current attachment order, starting at image 1. Use current previews for general reference. Uploads use separate attachment handles and need no reference_read. Record useful details now with image_context. Unpinned reference pixels are sent once. For missing detail request one original or crop at a time with reference_read using only these current IDs. Exact comparisons still require originals and whole-frame implementation evidence. Pass selected reference_ids only to same-route delegates.";
+const LEGACY_GUIDANCE: &str = "Inspect authorized originals with reference_read before constructing the implementation. Discover reference_read, reference_compare and reference_trace with tool_search when they are not advertised. Pass only selected reference_ids to same-route delegates. Exact fidelity requires current implementation capture and whole-frame comparison; preview/crop inspection is not original review.";
+
+pub(crate) fn reference_note(ids: &[String]) -> String {
+    let ordered = ids.join(", ");
+    let guidance =
+        if crate::agent::computer::bound() || crate::llm::media::compact_desktop_references() {
+            SURFACE_GUIDANCE
+        } else {
+            CURRENT_GUIDANCE
+        };
+    format!("{NOTE_START}{ordered}. {guidance}{NOTE_END}")
+}
+
+/// Historical selection hints are part of saved user messages, but their grants are volatile.
+/// Only edit a generated hint backed by attachment markers, on the request copy of history.
+pub(crate) fn project_reference_notes(
+    history: &mut [crate::core::types::Message],
+    ctx: &crate::core::exec_ctx::ExecutionContext,
+) {
+    let grant = ctx.references();
+    for message in history
+        .iter_mut()
+        .filter(|m| m.role == "user" && !m.tool_images.is_empty())
+    {
+        let Some(text) = message.content.as_mut() else {
+            continue;
+        };
+        let Some(start) = text.rfind(NOTE_START) else {
+            continue;
+        };
+        let Some((body, _)) = text[start + NOTE_START.len()..].split_once(NOTE_END) else {
+            continue;
+        };
+        let Some((ids, guidance)) = body.split_once(". ") else {
+            continue;
+        };
+        if ![
+            LEGACY_GUIDANCE,
+            CURRENT_GUIDANCE,
+            PRIOR_SURFACE_GUIDANCE,
+            SURFACE_GUIDANCE,
+        ]
+        .contains(&guidance)
+        {
+            continue;
+        }
+        let marked = |id: &str| {
+            message.tool_images.iter().any(|image| {
+                let p = &image.metadata().provenance;
+                p.source == crate::core::reference_media::REFERENCE_SOURCE
+                    && p.evidence_id.as_deref() == Some(id)
+            })
+        };
+        if !ids.split(", ").all(marked)
+            || grant.as_ref().is_some_and(|g| {
+                ids.split(", ")
+                    .all(|id| g.ids().iter().any(|live| live == id))
+            })
+        {
+            continue;
+        }
+        let end = start + NOTE_START.len() + body.len() + NOTE_END.len();
+        text.replace_range(
+            start..end,
+            "\n[Historical attachment IDs expired. Use only current reference IDs.]",
+        );
+    }
+}
+
+const MISSING_GRANT: &str = "No current reference grant. Do not retry historical IDs. Check image_context list for current handles. Upload handles are separate. If original pixels are needed, ask for the missing images to be selected again.";
+
+fn check_grant(args: &Args, ctx: &crate::core::exec_ctx::ExecutionContext) -> Result<()> {
+    if let Some(id) = args.ref_id.as_deref() {
+        let grant = ctx.references_checked()?.context(MISSING_GRANT)?;
+        ensure!(
+            grant.ids().iter().any(|live| live == id),
+            "Reference ID expired or not selected. Use only these current reference IDs in attachment order: {}",
+            grant.ids().join(", ")
+        );
+    }
+    Ok(())
+}
+
 pub struct ImageRead {
     root: PathBuf,
 }
@@ -15,6 +103,8 @@ pub struct ImageRead {
 #[serde(deny_unknown_fields)]
 struct Args {
     transmit_image: bool,
+    #[serde(default)]
+    original: bool,
     path: Option<String>,
     evidence_id: Option<String>,
     ref_id: Option<String>,
@@ -39,6 +129,10 @@ impl Args {
         let args: Self =
             serde_json::from_value(value.clone()).context("invalid image_read arguments")?;
         ensure!(args.transmit_image, "image transmission was not requested");
+        ensure!(
+            !args.original || args.crop.is_none(),
+            "choose either original or crop"
+        );
         let sources = usize::from(args.path.is_some())
             + usize::from(args.evidence_id.is_some())
             + usize::from(args.ref_id.is_some());
@@ -200,19 +294,42 @@ fn safe_display(text: &str) -> String {
     text.chars().flat_map(char::escape_default).collect()
 }
 
+fn compact_detail(original: bool, preview_allowed: bool, exact: bool) -> bool {
+    !original
+        && preview_allowed
+        && !exact
+        && crate::llm::media::compact_desktop_references()
+        && crate::llm::image_send::ImageSendPolicy::snapshot_environment()
+            != crate::llm::image_send::ImageSendPolicy::Original
+}
+
+fn detail_observation(source: &ToolImage, id: Option<&str>) -> Result<Option<ToolObservation>> {
+    let Some(image) = crate::llm::image_send::detail_preview(source)? else {
+        return Ok(None);
+    };
+    let meta = source.metadata();
+    Ok(Some(ToolObservation {
+        text: json!({"image":image.metadata(), "reference_id":id, "representation":"detail_preview",
+            "original_dimensions":[meta.width,meta.height], "freshness":"unavailable",
+            "note":"Compressed reference detail. Not the original or rendered acceptance evidence. For small missing details request a crop using original coordinates. Use original:true only for exact inspection."}).to_string(),
+        images: vec![image],
+    }))
+}
+
 impl Tool for ImageRead {
     fn name(&self) -> &str {
         "image_read"
     }
     fn description(&self) -> &str {
-        "Send original PNG/JPEG/GIF/WebP: exactly one local path, scoped evidence_id or granted user ref_id. Optional PNG/JPEG crop uses original-raster coordinates, refuses profiles/animation/orientation. Requires transmit_image:true and destination approval. Refs need live controller consent. No freshness/visual-review claim."
+        "Inspect one approved image. Desktop defaults to compressed detail. PNG/JPEG crops use original coordinates and reject profiles, animation or orientation. Requires transmit_image:true, destination approval and live consent for references."
     }
     fn parameters(&self) -> Value {
         json!({"type":"object","properties":{
-            "path":{"type":"string","minLength":1,"maxLength":2048,"description":"Local PNG/JPEG/GIF/WebP path; omit evidence_id and ref_id."},
-            "evidence_id":{"type":"string","minLength":1,"maxLength":128,"description":"Scoped retained image; omit path and ref_id."},
-            "ref_id":{"type":"string","minLength":1,"maxLength":128,"description":"Granted user reference; omit path and evidence_id."},
+            "path":{"type":"string","minLength":1,"maxLength":2048,"description":"Local PNG/JPEG/GIF/WebP."},
+            "evidence_id":{"type":"string","minLength":1,"maxLength":128,"description":"Scoped retained image."},
+            "ref_id":{"type":"string","minLength":1,"maxLength":128,"description":"Granted reference."},
             "transmit_image":{"type":"boolean","enum":[true]},
+            "original":{"type":"boolean","description":"Full file for exact review only. Omit with crop."},
             "crop":{"type":"object","properties":{
                 "x":{"type":"integer","minimum":0},"y":{"type":"integer","minimum":0},
                 "width":{"type":"integer","minimum":1},"height":{"type":"integer","minimum":1}
@@ -240,9 +357,9 @@ impl Tool for ImageRead {
     fn prepare_call(
         &self,
         args: &Value,
-        _ctx: &crate::core::exec_ctx::ExecutionContext,
+        ctx: &crate::core::exec_ctx::ExecutionContext,
     ) -> Result<PreparedToolCall> {
-        Args::parse(args)?;
+        check_grant(&Args::parse(args)?, ctx)?;
         Ok(PreparedToolCall::new(args.clone()))
     }
     fn execute(&self, _args: &Value) -> Result<String> {
@@ -320,6 +437,9 @@ impl Tool for ImageRead {
         Some(ApprovalPreview {
             title: "image_read".into(), diff: None,
             lines: vec![source,
+                if value.get("original") == Some(&Value::Bool(true)) {
+                    "Explicit full-resolution original requested.".into()
+                } else { "An image read may send a preview, crop or original according to the request and grant.".into() },
                 "Transmit potentially sensitive image pixels to the configured image-capable model destination; approval is still required.".into(),
                 "Local source validation only; no network, capture, runtime, install or upload in this preview.".into(),
                 format!("pixel crop: {}", safe_display(&value.get("crop").map(Value::to_string).unwrap_or_else(|| "none".into()))),
@@ -329,10 +449,16 @@ impl Tool for ImageRead {
     fn execute_observation(&self, value: &Value) -> Result<ToolObservation> {
         let args = Args::parse(value)?;
         let design = crate::core::exec_ctx::current().and_then(|ctx| ctx.design());
+        let exact = design.as_ref().is_some_and(|d| {
+            d.snapshot()
+                .comparison_request
+                .as_ref()
+                .is_some_and(|r| r.mode == crate::agent::design::FidelityMode::Exact)
+        });
         if let Some(id) = args.ref_id.as_deref() {
             let access = crate::core::exec_ctx::current()
                 .and_then(|ctx| ctx.references())
-                .context("reference unavailable: no live controller grant in this task")?;
+                .context(MISSING_GRANT)?;
             let crop = args.crop.map(|crop| PixelRect {
                 x: crop.x,
                 y: crop.y,
@@ -340,6 +466,12 @@ impl Tool for ImageRead {
                 height: crop.height,
             });
             let image = access.read(id, crop)?;
+            if crop.is_none() && compact_detail(args.original, access.derivatives().preview, exact)
+            {
+                if let Some(observation) = detail_observation(&image, Some(id))? {
+                    return Ok(observation);
+                }
+            }
             // This explicit reference lineage can credit only a reference observation receipt,
             // never implementation capture/review evidence in the parent's or child's ledger.
             return Ok(ToolObservation {
@@ -396,6 +528,15 @@ impl Tool for ImageRead {
                 image = ToolImage::from_bytes(&image.bytes()?, "image/png", provenance)?;
             }
         }
+        // Preserve an existing evidence handle and its exact crop/reference contract.
+        if args.evidence_id.is_none()
+            && image.metadata().provenance.crop.is_none()
+            && compact_detail(args.original, true, exact)
+        {
+            if let Some(observation) = detail_observation(&image, None)? {
+                return Ok(observation);
+            }
+        }
         // Manual reference reads are not rendered acceptance captures and must not spend the
         // design viewport capture budget. Their scoped identity is selection provenance only.
         Ok(ToolObservation {
@@ -429,7 +570,7 @@ impl Tool for ReferenceRead {
         "reference_read"
     }
     fn description(&self) -> &str {
-        "Read original PNG/JPEG/GIF/WebP or a bounded PNG/JPEG original-raster crop from a current-task granted user ref_id only. Profiled/oriented/animated crop is refused. Requires transmit_image:true, vision support and destination approval. No filesystem path, rendered evidence or sibling access. Not visual review."
+        "Use a current ref_id only for missing detail. Prefer one PNG/JPEG crop in original coordinates. Desktop otherwise returns compact detail. Rejects profiled, oriented or animated crops. Requires transmit_image:true, vision and destination approval."
     }
     fn parameters(&self) -> Value {
         let mut parameters = self.0.parameters();
@@ -465,10 +606,10 @@ impl Tool for ReferenceRead {
     fn prepare_call(
         &self,
         args: &Value,
-        _ctx: &crate::core::exec_ctx::ExecutionContext,
+        ctx: &crate::core::exec_ctx::ExecutionContext,
     ) -> Result<PreparedToolCall> {
         Self::validate(args)?;
-        Ok(PreparedToolCall::new(args.clone()))
+        self.0.prepare_call(args, ctx)
     }
     fn execute(&self, _args: &Value) -> Result<String> {
         bail!("reference_read requires the approval-gated image-aware observation executor")
@@ -526,6 +667,48 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn compact_detail_has_new_digest_and_preserves_original_identity() {
+        let mut rng = 123456_u32;
+        let data = (0..512 * 384 * 4)
+            .map(|i| {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                if i % 4 == 3 {
+                    255
+                } else {
+                    rng as u8
+                }
+            })
+            .collect::<Vec<u8>>();
+        let bytes = encode_rgba_png(&data, 512, 384).unwrap();
+        let source = ToolImage::from_bytes(
+            &bytes,
+            "image/png",
+            ImageProvenance::new("reference_read", Some("ref-1".into())),
+        )
+        .unwrap();
+        let obs = detail_observation(&source, Some("ref-1")).unwrap().unwrap();
+        let detail = &obs.images[0];
+        assert!(detail.data_url().len() <= 128 * 1024);
+        assert_eq!(
+            detail.metadata().provenance.parent_sha256.as_ref(),
+            Some(&source.metadata().sha256)
+        );
+        assert_ne!(detail.metadata().sha256, source.metadata().sha256);
+        assert_eq!(source.bytes().unwrap(), bytes);
+        assert!(obs.text.contains("detail_preview"));
+        assert!(!compact_detail(true, true, false));
+        assert!(!compact_detail(false, false, false));
+        assert!(!compact_detail(false, true, true));
+        assert!(Args::parse(
+            &json!({"path":"x.png","transmit_image":true,"original":true,
+            "crop":{"x":0,"y":0,"width":1,"height":1}})
+        )
+        .is_err());
     }
 
     #[test]
@@ -592,7 +775,6 @@ mod tests {
         for args in [
             json!({"transmit_image":true,"path":"missing.png"}),
             json!({"transmit_image":true,"evidence_id":"scoped-id"}),
-            json!({"transmit_image":true,"ref_id":"ref-test"}),
             json!({"transmit_image":true,"path":"missing.png","evidence_id":null,"ref_id":null}),
         ] {
             assert_eq!(tool.plan_call(&args, &ctx).unwrap().args, args);
@@ -607,9 +789,15 @@ mod tests {
             assert!(reference.plan_call(&args, &ctx).is_err());
             assert!(reference.prepare_call(&args, &ctx).is_err());
         }
-        assert!(reference
-            .plan_call(&json!({"transmit_image":true,"ref_id":"ref-test"}), &ctx)
-            .is_ok());
+        let ungranted = json!({"transmit_image":true,"ref_id":"ref-test"});
+        for result in [
+            tool.plan_call(&ungranted, &ctx),
+            tool.prepare_call(&ungranted, &ctx),
+            reference.plan_call(&ungranted, &ctx),
+            reference.prepare_call(&ungranted, &ctx),
+        ] {
+            assert_eq!(result.unwrap_err().to_string(), MISSING_GRANT);
+        }
         assert!(reference.parameters().get("oneOf").is_none());
         assert_eq!(
             tool.parameters()["oneOf"],
@@ -735,6 +923,18 @@ mod tests {
         .with_references(access.clone());
         let value = json!({"ref_id":id,"transmit_image":true,
             "crop":{"x":1,"y":0,"width":1,"height":1}});
+        let stale = json!({"ref_id":"ref-expired","transmit_image":true});
+        let tool = ReferenceRead::new(fixture.0.clone());
+        assert!(tool.prepare_call(&value, &ctx).is_ok());
+        let error = tool.prepare_call(&stale, &ctx).err().unwrap().to_string();
+        assert!(error.contains(&id));
+        let missing = fixture
+            .tool()
+            .prepare_call(&value, &ctx.without_references())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(missing.contains("Do not retry historical IDs") && !missing.contains(&id));
         let observation = crate::core::exec_ctx::with_current(ctx.clone(), || {
             fixture.tool().execute_observation(&value)
         })

@@ -297,6 +297,7 @@ mod tests {
             dormant: true,
             pinned: false,
             runtime_pinned: false,
+            runtime_reference_delivered: false,
         });
         let history = vec![message];
         let listed = descriptors(&history);

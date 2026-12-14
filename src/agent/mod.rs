@@ -234,7 +234,17 @@ pub(super) fn system_prompt_with_skill_index(
             dynamic.push_str("\n<persona>\n");
             dynamic.push_str(p.trim());
             dynamic.push_str("\n</persona>\n");
-            if let Some(sb) = crate::persona::self_block() {
+            let lessons = crate::persona::self_block().and_then(|block| {
+                match crate::skills::active_prompt_query() {
+                    Some(task) => {
+                        crate::plugin::snapshots::recall_filter::Query::new(&task).lessons(&block)
+                    }
+                    None => Some(block),
+                }
+            });
+            if let Some(sb) = lessons {
+                dynamic.push('\n');
+                dynamic.push_str(crate::plugin::snapshots::recall_filter::LESSON_POLICY);
                 dynamic.push_str("\n<self>\n");
                 dynamic.push_str(sb.trim());
                 dynamic.push_str("\n</self>\n");
@@ -485,6 +495,7 @@ pub struct AgentConfig {
     pub harness_check_after_edits: usize,
     pub todo_reminder_every: usize,
     pub compact_at_pct: u8,
+    pub local_compact_only: bool,
     pub run_id: Option<String>,
     pub context_guard_pct: u8,
     pub max_verify_attempts: usize,
@@ -594,6 +605,7 @@ impl Default for AgentConfig {
             harness_check_after_edits: 3,
             todo_reminder_every: 8,
             compact_at_pct: 80,
+            local_compact_only: compact::automatic::local_only(),
             run_id: None,
             context_guard_pct: 90,
             max_verify_attempts: 2,
@@ -998,12 +1010,14 @@ where
             .filter(|s| !text_only && s.matches(&history, &defs))
         {
             surface.apply(&mut history);
+            computer::compact_expired_controls(&mut history);
         } else if let Some(view) = view {
             view.apply(&mut history);
         }
         if text_only {
             defs.clear();
         }
+        image_read::project_reference_notes(&mut history, &cfg.exec_ctx);
         let reply = chat(history, defs);
         async move {
             let turn = reply.await?;
@@ -1082,7 +1096,7 @@ where
     let mut budget_band_shown: Option<u8> = None;
     let mut real_anchor: Option<RealAnchor> = None;
     let mut last_compact: Option<(usize, usize)> = None;
-    let mut compact_failures: usize = 0;
+    let mut allow_summary = !cfg.local_compact_only;
     let mut last_todo_reminder = 0usize;
     let mut todo_poke_attempts = 0usize;
     let mut planning = cfg.enable_plan_nudge.then(|| {
@@ -1363,80 +1377,138 @@ where
                     cfg.clear_step_pct,
                     cfg.clear_cooldown_iters,
                 ) {
-                    let mut staged = messages.clone();
-                    let cycle = crate::ui::events::CompactCycle::start();
-                    let compacted = tokio::select! {
-                        biased;
-                        _ = cfg.cancel.cancelled() => {
+                    let local = compact::automatic::local(messages);
+                    // A no-op is not a failed summary. Cool down even if protected content
+                    // alone is over the threshold, and emit no spurious started/failed pair.
+                    last_compact = Some((pct, iter));
+                    let local = local.filter(|r| {
+                        request_size(&r.history, schema_overhead, &defs)
+                            < request_size(messages, schema_overhead, &defs)
+                    });
+                    if allow_summary || local.is_some() {
+                        let wait =
+                            cfg.run_deadline()
+                                .map_or(compact::automatic::WAIT, |deadline| {
+                                    compact::automatic::WAIT.min(
+                                        deadline
+                                            .saturating_duration_since(std::time::Instant::now()),
+                                    )
+                                });
+                        let cycle = crate::ui::events::CompactCycle::start();
+                        let compacted = tokio::select! {
+                            biased;
+                            _ = cfg.cancel.cancelled() => {
+                                cycle.cancelled();
+                                return Ok(AgentOutcome {
+                                    speech_final_verified: false,
+                                    final_text: None,
+                                    iters: iter,
+                                    verification: design_verification(cfg, verify_passed, made_any_edits),
+                                    stop: StopReason::Cancelled,
+                                });
+                            }
+                            result = compact::automatic::reduce(
+                                messages, local, allow_summary, wait, summarize,
+                            ) => result,
+                        };
+                        if cfg.cancel.is_cancelled() {
                             cycle.cancelled();
                             return Ok(AgentOutcome {
                                 speech_final_verified: false,
                                 final_text: None,
                                 iters: iter,
-                                verification: design_verification(cfg, verify_passed, made_any_edits),
+                                verification: design_verification(
+                                    cfg,
+                                    verify_passed,
+                                    made_any_edits,
+                                ),
                                 stop: StopReason::Cancelled,
                             });
                         }
-                        result = compact::compact_history(
-                            &mut staged, summarize, compact::KEEP_TURNS,
-                        ) => result,
-                    };
-                    if cfg.cancel.is_cancelled() {
-                        cycle.cancelled();
-                        return Ok(AgentOutcome {
-                            speech_final_verified: false,
-                            final_text: None,
-                            iters: iter,
-                            verification: design_verification(cfg, verify_passed, made_any_edits),
-                            stop: StopReason::Cancelled,
+                        if cfg
+                            .run_deadline()
+                            .is_some_and(|d| std::time::Instant::now() >= d)
+                        {
+                            cycle.cancelled();
+                            return Ok(AgentOutcome {
+                                speech_final_verified: false,
+                                final_text: None,
+                                iters: iter,
+                                verification: design_verification(
+                                    cfg,
+                                    verify_passed,
+                                    made_any_edits,
+                                ),
+                                stop: StopReason::Deadline,
+                            });
+                        }
+                        plan_boundary = plan_boundary.wrapping_add(1);
+                        let compacted = compacted.and_then(|result| {
+                            anyhow::ensure!(
+                                result.method != compact::automatic::Method::Model
+                                    || request_size(&result.history, schema_overhead, &defs)
+                                        < request_size(messages, schema_overhead, &defs),
+                                "compaction did not reduce the outgoing request"
+                            );
+                            Ok(result)
                         });
-                    }
-                    plan_boundary = plan_boundary.wrapping_add(1);
-                    let arm = match compacted {
-                        Ok((before, after)) => {
-                            cfg.exec_ctx.refresh_tool_images(&staged);
-                            cfg.exec_ctx.refresh_visual(&mut staged)?;
-                            *messages = staged;
-                            compact_failures = 0;
-                            context_warned = false;
-                            budget_band_shown = None;
-                            real_anchor = None;
-                            stall.forget_successes();
-                            read_cache_clear_scope(&read_cache_scope);
-                            visual_revision = cfg.exec_ctx.visual().revision();
-                            est_now = request_size(messages, schema_overhead, &defs);
-                            cycle.success(before, after, est_now, cfg.context_window);
-                            if compact_prose_enabled(cfg.quiet, crate::ui::events::on()) {
-                                let line =
-                                    format!("→ context: auto-compacted ~{before} → ~{after} tok");
-                                if crate::ui::tui::active() {
-                                    crate::ui::tui::emit_line(&line);
-                                } else {
-                                    emit_trace(&line);
+                        match compacted {
+                            Ok(compact::automatic::Reduction {
+                                history: mut staged,
+                                before,
+                                after,
+                                method,
+                            }) => {
+                                cfg.exec_ctx.refresh_tool_images(&staged);
+                                cfg.exec_ctx.refresh_visual(&mut staged)?;
+                                *messages = staged;
+                                if method == compact::automatic::Method::Fallback {
+                                    allow_summary = false;
                                 }
-                            }
-                            true
-                        }
-                        Err(e) => {
-                            cycle.failed();
-                            compact_failures += 1;
-                            if compact_prose_enabled(cfg.quiet, crate::ui::events::on()) {
-                                let line = format!(
-                                    "⚠ context: auto-compact failed ({e:#}) — continuing without \
-                                     it; older results still collapse to digests and the overflow shrink stands"
+                                context_warned = false;
+                                budget_band_shown = None;
+                                real_anchor = None;
+                                stall.forget_successes();
+                                read_cache_clear_scope(&read_cache_scope);
+                                visual_revision = cfg.exec_ctx.visual().revision();
+                                est_now = request_size(messages, schema_overhead, &defs);
+                                cycle.success(
+                                    before,
+                                    after,
+                                    est_now,
+                                    cfg.context_window,
+                                    method != compact::automatic::Method::Model,
                                 );
-                                if crate::ui::tui::active() {
-                                    crate::ui::tui::emit_line(
-                                        &crate::ui::theme::faint(line).to_string(),
+                                if compact_prose_enabled(cfg.quiet, crate::ui::events::on()) {
+                                    let line = format!(
+                                        "→ context: auto-compacted ~{before} → ~{after} tok"
                                     );
-                                } else {
-                                    emit_trace(&line);
+                                    if crate::ui::tui::active() {
+                                        crate::ui::tui::emit_line(&line);
+                                    } else {
+                                        emit_trace(&line);
+                                    }
                                 }
                             }
-                            compact_failures >= COMPACT_FAILURES_BEFORE_LATCH
+                            Err(e) => {
+                                cycle.failed();
+                                // One failed remote cycle is enough. The local path stays available.
+                                allow_summary = false;
+                                if compact_prose_enabled(cfg.quiet, crate::ui::events::on()) {
+                                    let line = format!(
+                                        "⚠ context: auto-compact failed ({e:#}) — continuing without \
+                                         it; older results still collapse to digests and the overflow shrink stands"
+                                    );
+                                    if crate::ui::tui::active() {
+                                        crate::ui::tui::emit_line(
+                                            &crate::ui::theme::faint(line).to_string(),
+                                        );
+                                    } else {
+                                        emit_trace(&line);
+                                    }
+                                }
+                            }
                         }
-                    };
-                    if arm {
                         last_compact =
                             Some((est_now.saturating_mul(100) / cfg.context_window, iter));
                     }
@@ -3145,6 +3217,12 @@ where
                 ));
             }
         }
+        let opened_browser = calls.iter().zip(&results).any(|(tc, (_, result))| {
+            tc.function.name == "computer_open_browser"
+                && !result_is_failure(registry, &tc.function.name, result)
+        });
+        let promoted_computer =
+            opened_browser && promote_computer_surface_tools(registry, &mut defs);
         let matched: Vec<_> = calls
             .iter()
             .zip(&results)
@@ -3156,7 +3234,10 @@ where
             })
             .flat_map(|(_, (_, result))| tool_search::discovered_names(result, registry))
             .collect();
-        if tool_search::select_matches(registry, &mut defs, &matched) || discoveries.is_some() {
+        if tool_search::select_matches(registry, &mut defs, &matched)
+            || discoveries.is_some()
+            || promoted_computer
+        {
             if goal_mode {
                 defs.retain(|def| def.function.name != clarify::NAME);
             }
@@ -3202,7 +3283,8 @@ where
         }
 
         if stall.should_stop() {
-            let plan_still_open = !cfg.enable_todo_poke || todo::has_incomplete();
+            let plan_still_open =
+                !cfg.enable_todo_poke || todo::has_incomplete() || crate::agent::computer::bound();
             if stall_recoveries < cfg.max_stall_recoveries
                 && nudged_sigs.is_empty()
                 && plan_still_open
@@ -5122,10 +5204,14 @@ pub fn mark_image_delivery(
             continue;
         }
         if let (Some(id), Some(original)) = (&p.locator, &p.parent_sha256) {
-            let kind = p.crop.map_or(
-                ReferenceObservationKind::Original,
-                ReferenceObservationKind::Crop,
-            );
+            // Detail previews inherit the authorized parent, never its original-review credit.
+            let kind = if let Some(crop) = p.crop {
+                ReferenceObservationKind::Crop(crop)
+            } else if &metadata.sha256 == original {
+                ReferenceObservationKind::Original
+            } else {
+                ReferenceObservationKind::Preview
+            };
             let _ = ctx.record_reference_observation(id, original, kind);
         }
     }
@@ -6842,15 +6928,73 @@ pub(crate) fn read_cache_recent(scope: &str, max: usize) -> Vec<(std::path::Path
     out
 }
 
+fn strip_computer_nonces(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let prev_is_hex = i > 0 && bytes[i - 1].is_ascii_hexdigit();
+        if !prev_is_hex
+            && i + 25 <= bytes.len()
+            && bytes[i + 24] == b'.'
+            && bytes[i..i + 24].iter().all(u8::is_ascii_hexdigit)
+        {
+            i += 25;
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn normalize_computer_json(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::Object(map) => {
+            for (k, val) in map.iter_mut() {
+                if k == "ref" {
+                    if let Some(s) = val.as_str() {
+                        *val = serde_json::Value::String(strip_computer_nonces(s));
+                    }
+                } else if matches!(k.as_str(), "x" | "y") {
+                    if let Some(n) = val.as_i64() {
+                        *val = serde_json::Value::Number(serde_json::Number::from((n / 16) * 16));
+                    }
+                } else {
+                    normalize_computer_json(val);
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                normalize_computer_json(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn canonical_computer_args(raw: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(mut v) => {
+            normalize_computer_json(&mut v);
+            canonical_json(&v)
+        }
+        Err(_) => strip_computer_nonces(raw.trim()),
+    }
+}
+
 fn turn_signature(calls: &[ToolCall]) -> String {
     let mut sigs: Vec<String> = calls
         .iter()
         .map(|c| {
-            format!(
-                "{}({})",
-                c.function.name,
+            let args = if c.function.name.starts_with("computer_") {
+                canonical_computer_args(&c.function.arguments)
+            } else {
                 canonical_args(&c.function.arguments)
-            )
+            };
+            format!("{}({})", c.function.name, args)
         })
         .collect();
     sigs.sort();
@@ -6914,7 +7058,15 @@ impl StallLedger {
     }
 
     fn note_success(&mut self, body: &str) -> bool {
-        self.success.insert(hash_str(body))
+        let mut normalized = strip_computer_nonces(body);
+        if let Some((head, tail)) = normalized.split_once("[state: UNCHANGED (streak=") {
+            if let Some((count, rest)) = tail.split_once(')') {
+                if count.parse::<u32>().is_ok() {
+                    normalized = format!("{head}[state: UNCHANGED{rest}");
+                }
+            }
+        }
+        self.success.insert(hash_str(&normalized))
     }
 
     fn note_failure(&mut self, tool: &str, body: &str) -> bool {
@@ -7116,6 +7268,29 @@ pub struct ClearStats {
     pub failures_trimmed: usize,
 }
 
+fn promote_computer_surface_tools(registry: &mut ToolRegistry, defs: &mut Vec<ToolDef>) -> bool {
+    const NAMES: [&str; 2] = ["computer_observe", "computer_act"];
+    let mut changed = false;
+    registry.advertise(&NAMES);
+    for name in NAMES {
+        if let Some(tool) = registry.get(name) {
+            let fresh = ToolDef::function(tool.name(), tool.description(), tool.parameters());
+            if let Some(existing) = defs.iter_mut().find(|d| d.function.name == name) {
+                if existing.function.description != fresh.function.description
+                    || existing.function.parameters != fresh.function.parameters
+                {
+                    *existing = fresh;
+                    changed = true;
+                }
+            } else {
+                defs.push(fresh);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 fn result_is_failure(registry: &ToolRegistry, tool_name: &str, content: &str) -> bool {
     if let Some(t) = registry.get(tool_name) {
         if let Some(verdict) = t.result_is_error(content) {
@@ -7140,8 +7315,6 @@ pub(crate) fn is_failure_result(content: &str) -> bool {
 }
 
 const MAX_OVERFLOW_SHRINKS: usize = 3;
-
-const COMPACT_FAILURES_BEFORE_LATCH: usize = 2;
 
 fn emergency_overflow_shrink(
     messages: &mut [Message],
@@ -9923,6 +10096,7 @@ mod tests {
             harness_check_after_edits: 3,
             todo_reminder_every: 0,
             compact_at_pct: 80,
+            local_compact_only: false,
             run_id: None,
             context_guard_pct: 90,
             max_verify_attempts: 2,
@@ -12308,6 +12482,39 @@ mod tests {
         assert!(messages
             .iter()
             .any(|m| m.content.as_deref() == Some(&"x".repeat(400))));
+    }
+
+    #[tokio::test]
+    async fn compacting_offline_skips_provider_even_when_nothing_can_shrink() {
+        let c = AgentConfig {
+            context_window: 100,
+            compact_at_pct: 20,
+            local_compact_only: true,
+            ..cfg()
+        };
+        for bulky in [false, true] {
+            let mut messages = vec![
+                Message::system("sys"),
+                Message::user("first"),
+                Message::assistant("old ".repeat(if bulky { 4000 } else { 1 })),
+                Message::user("last"),
+            ];
+            let (out, events) = crate::ui::events::capture_compaction(run_agent_loop_compacting(
+                scripted(vec![final_turn("done")]),
+                |_| async { panic!("local profile must not call summarizer") },
+                &c,
+                &ToolRegistry::new(),
+                &mut messages,
+            ))
+            .await;
+            out.unwrap();
+            if bulky {
+                assert_compact_terminal(&events, "success");
+                assert_eq!(events[1]["compact_metadata"]["method"], "local");
+            } else {
+                assert!(events.is_empty());
+            }
+        }
     }
 
     #[tokio::test]
@@ -15332,6 +15539,77 @@ mod tests {
     }
 
     #[test]
+    fn strip_computer_nonces_and_stall_detects_identical_screens_with_rotating_nonces() {
+        assert_eq!(
+            strip_computer_nonces("[0123456789abcdef01234567.12] Button \"Send\""),
+            "[12] Button \"Send\""
+        );
+        // Must not strip inside a 64-hex SHA256.
+        let sha = format!("{}.bin", "a".repeat(64));
+        assert_eq!(strip_computer_nonces(&sha), sha);
+
+        let mut ledger = StallLedger::new(0);
+        assert!(ledger.note_success("[state: UNCHANGED (streak=1), modal_detected=false] field"));
+        assert!(!ledger.note_success("[state: UNCHANGED (streak=2), modal_detected=false] field"));
+        assert!(ledger.note_success("[state: UNCHANGED (streak=3), modal_detected=false] updated"));
+        let s1 = "[0123456789abcdef01234567.0] Window \"App\"\n[0123456789abcdef01234567.1] Button \"Save\"";
+        let s2 = "[fedcba9876543210fedcba98.0] Window \"App\"\n[fedcba9876543210fedcba98.1] Button \"Save\"";
+        let s3 = "[11223344556677889900aabb.0] Window \"App\"\n[11223344556677889900aabb.1] Button \"Save\"";
+        let s4 = "[aabbccddeeff001122334455.0] Window \"App\"\n[aabbccddeeff001122334455.1] Button \"Save\"";
+
+        assert!(ledger.note_success(s1));
+        ledger.observe(true);
+        assert!(!ledger.note_success(s2));
+        ledger.observe(false);
+        assert!(!ledger.note_success(s3));
+        ledger.observe(false);
+        assert!(ledger.should_nudge());
+        ledger.mark_nudged();
+        assert!(!ledger.note_success(s4));
+        ledger.observe(false);
+        assert!(ledger.should_stop());
+    }
+
+    #[test]
+    fn turn_signature_normalizes_computer_nonces_and_quantizes_coords() {
+        let click1 = vec![call(
+            "1",
+            "computer_act",
+            r#"{"action":"click","ref":"0123456789abcdef01234567.14"}"#,
+        )];
+        let click2 = vec![call(
+            "2",
+            "computer_act",
+            r#"{"action":"click","ref":"fedcba9876543210fedcba98.14"}"#,
+        )];
+        let click_other = vec![call(
+            "3",
+            "computer_act",
+            r#"{"action":"click","ref":"fedcba9876543210fedcba98.15"}"#,
+        )];
+        assert_eq!(turn_signature(&click1), turn_signature(&click2));
+        assert_ne!(turn_signature(&click1), turn_signature(&click_other));
+
+        let pos1 = vec![call(
+            "1",
+            "computer_act",
+            r#"{"action":"click_at","x":100,"y":200}"#,
+        )];
+        let pos2 = vec![call(
+            "2",
+            "computer_act",
+            r#"{"action":"click_at","x":105,"y":207}"#,
+        )];
+        let pos_far = vec![call(
+            "3",
+            "computer_act",
+            r#"{"action":"click_at","x":160,"y":200}"#,
+        )];
+        assert_eq!(turn_signature(&pos1), turn_signature(&pos2));
+        assert_ne!(turn_signature(&pos1), turn_signature(&pos_far));
+    }
+
+    #[test]
     fn failure_result_convention() {
         assert!(is_failure_result("error: no such tool"));
         assert!(is_failure_result("exit 1\nstderr"));
@@ -16908,5 +17186,114 @@ mod effort_and_nudge_tests {
             msgs[2].content.as_deref(),
             Some("Context budget: what is it?")
         );
+    }
+
+    #[test]
+    fn promote_computer_surface_tools_advertises_and_survives_later_tool_search() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct DynamicTool {
+            name: &'static str,
+            version: std::sync::Arc<AtomicUsize>,
+        }
+        impl crate::agent::tools::Tool for DynamicTool {
+            fn name(&self) -> &str {
+                self.name
+            }
+            fn description(&self) -> &str {
+                if self.version.load(Ordering::Relaxed) == 0 {
+                    "pc"
+                } else {
+                    "browser_v2"
+                }
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object", "v": self.version.load(Ordering::Relaxed)})
+            }
+            fn execute(&self, _: &serde_json::Value) -> anyhow::Result<String> {
+                Ok(String::new())
+            }
+        }
+
+        let ver = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut reg = ToolRegistry::new();
+        reg.register(Box::new(DynamicTool {
+            name: "computer_observe",
+            version: ver.clone(),
+        }));
+        reg.register(Box::new(DynamicTool {
+            name: "computer_act",
+            version: ver.clone(),
+        }));
+        reg.register(Box::new(DynamicTool {
+            name: "computer_open_browser",
+            version: ver.clone(),
+        }));
+        reg.register(Box::new(DynamicTool {
+            name: "memory_save",
+            version: ver.clone(),
+        }));
+        reg.defer("computer_observe", "builtin");
+        reg.defer("computer_act", "builtin");
+        reg.defer("memory_save", "builtin");
+        crate::agent::builtin::install_tool_search(&mut reg);
+
+        let mut defs = reg.defs();
+        assert!(!defs.iter().any(|d| d.function.name == "computer_observe"));
+        assert!(!defs.iter().any(|d| d.function.name == "computer_act"));
+
+        ver.store(1, Ordering::Relaxed);
+        assert!(promote_computer_surface_tools(&mut reg, &mut defs));
+        assert!(!reg.is_deferred("computer_observe"));
+        assert!(!reg.is_deferred("computer_act"));
+        assert_eq!(
+            defs.iter()
+                .filter(|d| d.function.name == "computer_observe")
+                .count(),
+            1
+        );
+        assert_eq!(
+            defs.iter()
+                .find(|d| d.function.name == "computer_observe")
+                .unwrap()
+                .function
+                .description,
+            "browser_v2"
+        );
+        assert_eq!(
+            defs.iter()
+                .filter(|d| d.function.name == "computer_act")
+                .count(),
+            1
+        );
+
+        // Subsequent tool_search selection keeps computer_observe and computer_act in defs.
+        assert!(tool_search::select_matches(
+            &reg,
+            &mut defs,
+            &["memory_save"]
+        ));
+        assert!(defs.iter().any(|d| d.function.name == "memory_save"));
+        assert!(defs.iter().any(|d| d.function.name == "computer_observe"));
+        assert!(defs.iter().any(|d| d.function.name == "computer_act"));
+
+        // Re-promoting after schema update refreshes in place without duplicates.
+        ver.store(2, Ordering::Relaxed);
+        assert!(promote_computer_surface_tools(&mut reg, &mut defs));
+        assert_eq!(
+            defs.iter()
+                .filter(|d| d.function.name == "computer_observe")
+                .count(),
+            1
+        );
+        assert_eq!(
+            defs.iter()
+                .find(|d| d.function.name == "computer_observe")
+                .unwrap()
+                .function
+                .parameters,
+            serde_json::json!({"type": "object", "v": 2})
+        );
+        assert!(!promote_computer_surface_tools(&mut reg, &mut defs));
     }
 }

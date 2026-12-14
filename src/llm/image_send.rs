@@ -1,4 +1,4 @@
-//! Ephemeral user-image previews. Never call this for typed tool images or token estimates.
+//! Ephemeral previews. Never rewrite previously recorded observations or use for token estimates.
 //! Previews are created for provider requests. Attachment and history bytes stay untouched.
 
 use crate::core::tool_media::{base64_decode_bounded, base64_decoded_len};
@@ -10,6 +10,40 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
 pub(super) mod batch;
+
+/// Optional detail view for a newly authorized read, before recording any observation.
+/// Never re-encode a crop, an existing evidence image, or an exact original in history.
+pub(crate) fn detail_preview(
+    source: &crate::core::tool_media::ToolImage,
+) -> anyhow::Result<Option<crate::core::tool_media::ToolImage>> {
+    use crate::core::tool_media::{split_data_url, ToolImage};
+    let meta = source.metadata();
+    let target = batch::Size::Detail;
+    if meta.byte_len <= (target.uri_limit() - 32) / 4 * 3
+        || meta.provenance.crop.is_some()
+        || !source.is_available()
+    {
+        return Ok(None);
+    }
+    let size = meta.byte_len.div_ceil(3) * 4 + 32;
+    let _lease = try_image_memory_lease(size)
+        .ok_or_else(|| anyhow::anyhow!("Image detail worker busy. Retry when idle."))?;
+    let Some(preview) = batch::prepare(&source.data_url(), target)? else {
+        anyhow::bail!("Animated detail requires an explicit original read. No large payload sent.");
+    };
+    let sent = preview.for_send();
+    let uri = sent.url.as_str();
+    anyhow::ensure!(
+        uri.len() <= target.uri_limit(),
+        "Image detail exceeds budget"
+    );
+    let (mime, data) = split_data_url(uri)?;
+    let mut provenance = meta.provenance.clone();
+    if provenance.parent_sha256.is_none() {
+        provenance.parent_sha256 = Some(meta.sha256.clone());
+    }
+    Ok(Some(ToolImage::from_base64(data, mime, provenance)?))
+}
 
 const MAX_ENCODED: usize = 8 * 1024 * 1024;
 const MAX_DECODED: usize = 64 * 1024 * 1024;

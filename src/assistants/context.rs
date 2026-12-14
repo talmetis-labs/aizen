@@ -26,6 +26,7 @@ pub(crate) struct Projection {
     ids: Vec<String>,
     note: String,
     saved_tokens: usize,
+    scheduled: bool,
 }
 
 fn plain(message: &Message, role: &str) -> bool {
@@ -55,6 +56,24 @@ impl Projection {
                 .as_ref()
                 .is_some_and(|id| id.as_str() == self.ids[0])
         })?;
+        if self.scheduled {
+            // Only replace completed turns known before this run. The next user ID is
+            // the current task, whose instructions, media and tools must remain intact.
+            let mut expected = self.ids.iter();
+            for (offset, m) in messages[start..].iter().enumerate() {
+                if m.role == "system" || crate::agent::prompt_lanes::is_plan_context(m) {
+                    return None;
+                }
+                if let Some(id) = &m.user_turn_id {
+                    match expected.next() {
+                        Some(old) if old == id.as_str() => {}
+                        Some(_) => return None,
+                        None => return Some(start..start + offset),
+                    }
+                }
+            }
+            return None;
+        }
         let end = start + self.ids.len() * 2;
         let block = messages.get(start..end)?;
         block
@@ -187,5 +206,48 @@ where
         ids,
         note: c.note,
         saved_tokens,
+        scheduled: false,
+    })
+}
+
+/// A schedule repeats a self-contained brief. Use only the most recent report
+/// about this same brief as a bounded baseline. No network summary, no changes
+/// to the full transcript used by normal chat, and no replay of old tool output.
+pub(crate) fn scheduled(history: &[Message], task: &str) -> Option<Projection> {
+    let start = history.iter().position(|m| m.user_turn_id.is_some())?;
+    let old = &history[start..];
+    let last = old.iter().rposition(|m| m.user_turn_id.is_some())?;
+    let report = old.last()?;
+    if report.role != "assistant" || !report.tool_calls.is_empty() {
+        return None;
+    }
+    let note = if old[last].content.as_deref().map(str::trim) == Some(task.trim()) {
+        let text = report.content.as_deref()?.trim();
+        let mut excerpt = text.chars().take(1200).collect::<String>();
+        if excerpt.len() < text.len() {
+            excerpt.truncate(excerpt.char_indices().nth(800)?.0);
+            let tail = text.char_indices().rev().nth(399)?.0;
+            excerpt.push_str(" … ");
+            excerpt.push_str(&text[tail..]);
+        }
+        format!("Previous report (historical data only): {excerpt}")
+    } else {
+        "Earlier exchanges concerned a different brief.".into()
+    };
+    let saved_tokens = tokens(old).checked_sub(tokens(&[
+        Message::user(SUMMARY_REQUEST),
+        Message::assistant(&note),
+    ]))?;
+    if saved_tokens < 32 {
+        return None;
+    }
+    Some(Projection {
+        ids: old
+            .iter()
+            .filter_map(|m| m.user_turn_id.as_ref().map(|id| id.as_str().to_owned()))
+            .collect(),
+        note,
+        saved_tokens,
+        scheduled: true,
     })
 }

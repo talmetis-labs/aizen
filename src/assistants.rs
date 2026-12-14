@@ -78,9 +78,20 @@ pub(crate) enum AssistantCmd {
         #[arg(long = "member", required = true)]
         members: Vec<String>,
     },
+    /// Change only the display name of a local topic. Preserve its session and owner.
+    RenameThread {
+        assistant: String,
+        thread: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        expected_title: Option<String>,
+    },
     DeleteThread {
         assistant: String,
         thread: String,
+        #[arg(long)]
+        expected_title: Option<String>,
     },
     History {
         assistant: String,
@@ -122,6 +133,12 @@ pub(crate) fn active() -> Option<&'static Binding> {
 }
 
 impl Binding {
+    /// Preferences follow this assistant across its private threads. Group
+    /// rooms are separately scoped and do not participate in intent lookup.
+    pub(crate) fn intent_id(&self) -> &str {
+        &self.profile.id
+    }
+
     pub(crate) fn owner(&self) -> String {
         if self.room.is_some() {
             format!("room:{}:{}", self.thread.id, self.profile.id)
@@ -304,6 +321,89 @@ fn binding(profile: Profile, key: &str) -> Result<Binding> {
     })
 }
 
+fn desktop_office() -> PathBuf {
+    let root = config::aizen_home().join("desktop");
+    if option_env!("AIZEN_TEST_MEMORY") == Some("computer-use-test") {
+        root.join("computer-use-test")
+    } else {
+        root
+    }
+}
+
+/// Validate a scheduled assistant in its job's linked checkout.
+/// A path from the caller alone is never sufficient. Require the live board seat,
+/// private conversation, original workspace and the actual Git registration.
+fn check_schedule(thread: &Binding, job_id: &str, cwd: &Path, workspace: &Path) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Board {
+        jobs: Vec<Job>,
+    }
+    #[derive(Deserialize)]
+    struct Job {
+        id: String,
+        #[serde(default)]
+        run: String,
+        stage: String,
+        #[serde(default)]
+        cron_id: String,
+        #[serde(default)]
+        bot_id: String,
+        #[serde(default)]
+        bot_thread: String,
+        #[serde(default)]
+        root: PathBuf,
+        #[serde(default)]
+        write: bool,
+        #[serde(default)]
+        worktree: PathBuf,
+    }
+    ensure!(
+        thread.room.is_none() && thread.profile.channel.is_none(),
+        "automation requires a private desktop bot"
+    );
+    let office = desktop_office();
+    let raw = session_store::read_bounded(&office.join("board.json"), 64 * 1024 * 1024)
+        .map_err(|error| anyhow::anyhow!("cannot verify scheduled work: {error:?}"))?;
+    let board: Board = serde_json::from_slice(&raw)?;
+    let job = board
+        .jobs
+        .iter()
+        .find(|j| j.id == job_id)
+        .context("missing scheduled job")?;
+    ensure!(
+        !job.cron_id.is_empty()
+            && job.run == job_id
+            && matches!(job.stage.as_str(), "starting" | "running")
+            && job.bot_id == thread.profile.id
+            && job.bot_thread == thread.thread.id
+            && job.root.is_absolute()
+            && job.root.canonicalize()? == workspace,
+        "automation identity mismatch"
+    );
+    if !job.write {
+        ensure!(cwd == workspace, "unexpected bot workspace");
+        return Ok(());
+    }
+    let branch = format!("refs/heads/aizen/job/{job_id}");
+    let trees = office.join("worktrees").canonicalize()?;
+    ensure!(
+        cwd != workspace
+            && cwd.parent().and_then(Path::parent) == Some(trees.as_path())
+            && cwd.file_name().and_then(|name| name.to_str()) == Some(job_id)
+            && job.worktree.is_absolute()
+            && job.worktree.canonicalize()? == cwd
+            && cwd.join(".git").is_file()
+            && crate::core::git_ops::worktree_inventory(&job.root)?
+                .iter()
+                .any(|tree| {
+                    tree.branch.as_deref() == Some(branch.as_str())
+                        && fs::canonicalize(&tree.path).ok().as_deref() == Some(cwd)
+                }),
+        "bot job must use its own registered worktree"
+    );
+    Ok(())
+}
+
 pub(crate) fn bind_run(args: &mut AgentArgs) -> Result<Option<RepoTxnLock>> {
     let Some(assistant) = &args.assistant else {
         return Ok(None);
@@ -312,11 +412,22 @@ pub(crate) fn bind_run(args: &mut AgentArgs) -> Result<Option<RepoTxnLock>> {
         profile(assistant)?,
         args.thread.as_deref().context("missing thread")?,
     )?;
-    ensure!(
-        fs::canonicalize(std::env::current_dir()?)? == fs::canonicalize(&thread.profile.workspace)?,
-        "start this assistant from its workspace: {}",
-        thread.profile.workspace.display()
-    );
+    let cwd = fs::canonicalize(std::env::current_dir()?)?;
+    let workspace = fs::canonicalize(&thread.profile.workspace)?;
+    if let Some(job) = std::env::var_os("AIZEN_DESKTOP_ROUTINE_JOB") {
+        check_schedule(
+            &thread,
+            job.to_str().context("invalid job ID")?,
+            &cwd,
+            &workspace,
+        )?;
+    } else {
+        ensure!(
+            cwd == workspace,
+            "start this assistant from its workspace: {}",
+            thread.profile.workspace.display()
+        );
+    }
     if let Some(name) = &thread.profile.persona {
         ensure!(
             crate::persona::load(name).is_some(),
@@ -343,6 +454,62 @@ pub(crate) fn bind_run(args: &mut AgentArgs) -> Result<Option<RepoTxnLock>> {
     args.resume = Some(thread.thread.id.clone());
     args.save_session = true;
     Ok(Some(lock))
+}
+
+// Re-read after acquiring the same lock used by turns. A confirmation from a stale
+// window must not remove or overwrite a topic that has since been renamed.
+fn lock_conversation(
+    assistant: &str,
+    thread: &str,
+    expected: Option<&str>,
+) -> Result<(RepoTxnLock, Binding)> {
+    let bound = binding(profile(assistant)?, thread)?;
+    let key = match &bound.room {
+        Some(room) => format!("room:{}", room.id),
+        None => bound.owner(),
+    };
+    let lock = RepoTxnLock::acquire_exclusive(
+        &crate::core::workspace_txn::store_lock("assistant_turn", &key),
+        Duration::ZERO,
+    )
+    .context("conversation is busy")?;
+    let current = binding(profile(assistant)?, thread)?;
+    ensure!(
+        current.room.is_some() == bound.room.is_some()
+            && expected.is_none_or(|title| title == current.thread.title),
+        "conversation title changed"
+    );
+    Ok((lock, current))
+}
+
+// Scheduled reports keep their private topic even when paused. A CLI invocation
+// must respect the same invariant as the desktop, including after a restart.
+fn check_topic_deletion(assistant: &str, thread: &str) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Store {
+        routines: Vec<Link>,
+    }
+    #[derive(Deserialize)]
+    struct Link {
+        #[serde(default)]
+        bot_id: String,
+        #[serde(default)]
+        bot_thread: String,
+    }
+    let path = desktop_office().join("routines.json");
+    if path.try_exists()? {
+        let bytes = session_store::read_bounded(&path, 64 * 1024 * 1024)
+            .map_err(|why| anyhow::anyhow!("cannot verify automations: {why:?}"))?;
+        let store: Store = serde_json::from_slice(&bytes).context("cannot verify automations")?;
+        ensure!(
+            !store
+                .routines
+                .iter()
+                .any(|row| row.bot_id == assistant && row.bot_thread == thread),
+            "topic linked to an automation"
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn manage(cmd: AssistantCmd) -> Result<()> {
@@ -467,18 +634,35 @@ pub(crate) fn manage(cmd: AssistantCmd) -> Result<()> {
             title,
             members,
         } => json!(rooms::save(Some((&room, revision)), &title, members)?),
-        AssistantCmd::DeleteThread { assistant, thread } => {
-            let bound = binding(profile(&assistant)?, &thread)?;
-            let (lock_key, directory) = match &bound.room {
-                Some(room) => (format!("room:{}", room.id), rooms::directory(&room.id)?),
-                None => (bound.owner(), bound.directory),
+        AssistantCmd::RenameThread {
+            assistant,
+            thread,
+            title,
+            expected_title,
+        } => {
+            let title = label(&title)?;
+            let (_lock, mut bound) =
+                lock_conversation(&assistant, &thread, expected_title.as_deref())?;
+            ensure!(bound.room.is_none(), "use update-room to rename a group");
+            if bound.thread.title != title {
+                bound.thread.title = title;
+                write(&bound.directory.join("thread.json"), &bound.thread)?;
+            }
+            json!(bound.thread)
+        }
+        AssistantCmd::DeleteThread {
+            assistant,
+            thread,
+            expected_title,
+        } => {
+            let (_lock, bound) = lock_conversation(&assistant, &thread, expected_title.as_deref())?;
+            let directory = match &bound.room {
+                Some(room) => rooms::directory(&room.id)?,
+                None => {
+                    check_topic_deletion(&assistant, &thread)?;
+                    bound.directory
+                }
             };
-            let _lock = RepoTxnLock::acquire_exclusive(
-                &crate::core::workspace_txn::store_lock("assistant_turn", &lock_key),
-                Duration::ZERO,
-            )
-            .context("conversation is busy")?;
-            binding(profile(&assistant)?, &thread)?;
             let trash = root().join(".trash");
             fs::create_dir_all(&trash)?;
             fs::rename(directory, trash.join(UserTurnId::new()?.as_str()))?;

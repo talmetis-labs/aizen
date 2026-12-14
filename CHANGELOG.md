@@ -7,6 +7,13 @@ development log lives in that monorepo's history.
 
 ## [Unreleased]
 
+## [0.7.14] — 2026-12-14
+
+- Reduce repeated image payloads and compact older tool exchanges locally when possible. Preserve recent actions, pinned references and user instructions.
+- Improve intent routing and browser tool selection for Computer Use. Prefer structured observations and direct workspace operations when appropriate.
+- Refine Memory retrieval and post-turn learning. Keep feedback attached to the persona selected at the start of the turn.
+- Support private bot topics, title changes, recoverable deletion and scheduled work with verified Desktop jobs and registered worktrees.
+
 ## [0.7.13] — 2026-12-08
 
 - Route requests by intent profile (workspace, focused lookup, or computer surface) and record reusable intent profiles with Mnemos when enabled.

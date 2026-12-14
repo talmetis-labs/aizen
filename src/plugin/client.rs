@@ -14,6 +14,9 @@ pub(crate) mod rich;
 #[path = "client_rich_validation.rs"]
 mod rich_validation;
 
+#[path = "client_topic.rs"]
+mod personal;
+
 pub(crate) const MAX_REQUEST: usize = 256 * 1024;
 pub(crate) const MAX_RESPONSE: usize = 2 * 1024 * 1024;
 
@@ -23,6 +26,7 @@ pub(crate) struct Request {
     pub version: u32,
     pub request_id: String,
     pub workspace: String,
+    topic: Option<personal::Topic>,
     pub action: Action,
 }
 
@@ -860,6 +864,7 @@ async fn rich_request(
         management,
         request_id,
         &mut dispatched,
+        "memory-client",
     )
     .await;
     result.map_err(|error| {
@@ -878,6 +883,7 @@ async fn rich_request_inner(
     management: Option<(&str, &rich::Manage)>,
     request_id: &str,
     dispatched: &mut bool,
+    session: &str,
 ) -> Result<Value> {
     let state = manager::read_state()?;
     let current = binding(workspace, &state)?;
@@ -935,7 +941,7 @@ async fn rich_request_inner(
     }
     let context = super::context::selected(
         Path::new(&current.workspace),
-        "memory-client",
+        session,
         request_id,
         request_id,
     )?
@@ -1160,6 +1166,9 @@ async fn release_update(
 }
 
 async fn dispatch(request: &Request) -> Result<Value> {
+    if let Some(topic) = &request.topic {
+        return personal::execute(request, topic).await;
+    }
     match &request.action {
         Action::Adoption {
             binding: expected,

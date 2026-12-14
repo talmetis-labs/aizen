@@ -33,7 +33,7 @@ struct Receipt {
 }
 
 fn root() -> PathBuf {
-    crate::core::config::aizen_home().join("plugin-state/memory-outbox")
+    crate::core::config::memory_home().join("plugin-state/memory-outbox")
 }
 
 #[derive(Debug, Default, Serialize)]
