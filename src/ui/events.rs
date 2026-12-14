@@ -596,6 +596,16 @@ fn emit_locked(run: &mut Run, kind: &str, fields: Value, always: bool) {
     write_line(&line);
 }
 
+/// Optional background work is not assistant prose. Never send stored text, identifiers,
+/// model response bodies or paths on this channel.
+pub(crate) fn learning(kind: &str, status: &str, added: usize, reinforced: usize, review: usize) {
+    emit(
+        "system",
+        json!({"subtype":"learning","version":1,"kind":kind,"status":status,
+        "added":added,"reinforced":reinforced,"review":review,"parent_tool_use_id":null}),
+    );
+}
+
 fn emit(kind: &str, fields: Value) {
     if !streaming() {
         return;
@@ -624,6 +634,12 @@ pub(crate) fn computer_observation(
     Ok(computer_observation_with_meta(action, args)?.observation)
 }
 
+fn computer_response_budget(action: &str, args: &Value) -> std::time::Duration {
+    // The host bounds a manual handoff at 15 minutes. Reserve time for a fresh readback.
+    let manual = action == "act" && args["action"] == "request_user_takeover";
+    std::time::Duration::from_secs(if manual { 15 * 60 + 45 } else { 45 })
+}
+
 pub(crate) fn computer_observation_with_meta(
     action: &str,
     args: &Value,
@@ -648,7 +664,7 @@ pub(crate) fn computer_observation_with_meta(
         );
         (id, rx)
     };
-    let deadline = Instant::now() + std::time::Duration::from_secs(20);
+    let deadline = Instant::now() + computer_response_budget(action, args);
     let result = loop {
         if approval_interrupted() || Instant::now() >= deadline {
             break Err(anyhow::anyhow!(
@@ -670,6 +686,20 @@ pub(crate) fn computer_observation_with_meta(
         response["request_id"] == id && response["subtype"] == "computer",
         "invalid host reply"
     );
+    build_computer_observation_reply(
+        action,
+        args,
+        response,
+        crate::agent::computer::vision_enabled(),
+    )
+}
+
+fn build_computer_observation_reply(
+    action: &str,
+    args: &Value,
+    response: &Value,
+    vision_enabled: bool,
+) -> anyhow::Result<ComputerReply> {
     let text = response["text"]
         .as_str()
         .filter(|s| s.len() <= 32000)
@@ -681,9 +711,9 @@ pub(crate) fn computer_observation_with_meta(
         .unwrap_or(false);
     let no_image = args.get("no_image").and_then(Value::as_bool) == Some(true);
     let mut observation = crate::agent::tools::ToolObservation::text(text);
-    if (action == "observe" || view_included)
+    if (action == "observe" || action == "open_browser" || view_included)
         && !no_image
-        && crate::agent::computer::vision_enabled()
+        && (vision_enabled || action == "open_browser")
     {
         if let Some(jpeg) = response["jpeg"].as_str() {
             anyhow::ensure!(jpeg.len() <= 384 * 1024, "Preview exceeds image limit");
@@ -692,10 +722,10 @@ pub(crate) fn computer_observation_with_meta(
                 jpeg,
                 "image/jpeg",
                 ImageProvenance::new(
-                    if action == "act" {
-                        "computer_act"
-                    } else {
-                        "computer_observe"
+                    match action {
+                        "act" => "computer_act",
+                        "open_browser" => "computer_open_browser",
+                        _ => "computer_observe",
                     },
                     None,
                 ),
@@ -1275,6 +1305,7 @@ impl CompactCycle {
         post_tokens: usize,
         request_tokens: usize,
         context_window: usize,
+        local: bool,
     ) {
         self.terminal = true;
         emit_compaction(self.fields(
@@ -1282,6 +1313,7 @@ impl CompactCycle {
             json!({
                 "pre_tokens": pre_tokens, "post_tokens": post_tokens,
                 "request_tokens": request_tokens, "context_window": context_window,
+                "method": if local { "local" } else { "model" },
             }),
         ));
     }
@@ -2045,7 +2077,7 @@ mod tests {
     #[tokio::test]
     async fn compact_cycles_have_unique_ids_and_exactly_one_terminal_event() {
         let (_, events) = capture_compaction(async {
-            CompactCycle::start().success(100, 40, 72, 4096);
+            CompactCycle::start().success(100, 40, 72, 4096, false);
             CompactCycle::start().failed();
             CompactCycle::start().cancelled();
             drop(CompactCycle::start()); // Early error/abandoned future cannot leave a live spinner.
@@ -2112,6 +2144,17 @@ mod tests {
         r.deliver_reply(request["request_id"].as_str().unwrap(), "allow".into());
         assert_eq!(rx.try_recv().unwrap(), "allow");
         assert!(r.waiting().is_empty());
+    }
+
+    #[test]
+    fn computer_only_explicit_handoff_extends_response_budget() {
+        let manual = json!({"action":"request_user_takeover"});
+        assert_eq!(computer_response_budget("act", &manual).as_secs(), 945);
+        assert_eq!(computer_response_budget("observe", &manual).as_secs(), 45);
+        assert_eq!(
+            computer_response_budget("act", &json!({"action":"click"})).as_secs(),
+            45
+        );
     }
 
     #[test]
@@ -2551,5 +2594,53 @@ mod tests {
             console::style("→ first").red().bold()
         );
         assert_eq!(plain(&styled), "→ first\n  → second");
+    }
+
+    #[test]
+    fn open_browser_reply_attaches_jpeg_even_before_vision_is_bound() {
+        use image::{codecs::jpeg::JpegEncoder, RgbaImage};
+
+        let img = RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]));
+        let mut jpeg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg, 85)
+            .encode_image(&img)
+            .unwrap();
+        let b64 = crate::core::tool_media::base64_encode(&jpeg);
+
+        let reply_no_view_flag = json!({
+            "ok": true,
+            "text": "Opened https://example.com",
+            "jpeg": b64,
+        });
+        let obs = build_computer_observation_reply(
+            "open_browser",
+            &json!({}),
+            &reply_no_view_flag,
+            false,
+        )
+        .unwrap();
+        assert_eq!(obs.observation.images.len(), 1);
+        assert_eq!(
+            obs.observation.images[0].metadata().provenance.source,
+            "computer_open_browser"
+        );
+
+        let obs_no_image = build_computer_observation_reply(
+            "open_browser",
+            &json!({"no_image": true}),
+            &reply_no_view_flag,
+            true,
+        )
+        .unwrap();
+        assert!(obs_no_image.observation.images.is_empty());
+
+        let obs_observe_no_vision =
+            build_computer_observation_reply("observe", &json!({}), &reply_no_view_flag, false)
+                .unwrap();
+        assert!(obs_observe_no_vision.observation.images.is_empty());
+
+        let obs_act_no_view =
+            build_computer_observation_reply("act", &json!({}), &reply_no_view_flag, true).unwrap();
+        assert!(obs_act_no_view.observation.images.is_empty());
     }
 }

@@ -467,11 +467,24 @@ pub(crate) fn registry_with_task(
             }
         }
         install_tool_search(&mut r);
-    } else if lean {
-        defer_builtins_for_shape(&mut r, crate::core::turn_shape::conversation_shape());
+    } else {
+        if lean {
+            defer_builtins_for_shape(&mut r, crate::core::turn_shape::conversation_shape());
+        }
+        if !crate::agent::computer::bound() {
+            defer_unbound_computer_tools(&mut r);
+        }
     }
     publish_active_tools(&r);
     Ok(r)
+}
+
+fn defer_unbound_computer_tools(r: &mut ToolRegistry) {
+    if r.get("computer_observe").is_some() {
+        r.defer("computer_observe", "builtin");
+        r.defer("computer_act", "builtin");
+        install_tool_search(r);
+    }
 }
 
 fn defer_unrelated(r: &mut ToolRegistry, keep: &[&str]) {
@@ -4778,6 +4791,9 @@ impl Tool for ShellRun {
     fn execute(&self, args: &Value) -> Result<String> {
         let command = str_arg(args, "command")?;
         let browser_url = browser_open_url(command, std::env::consts::OS);
+        if browser_url.is_some() && crate::agent::computer::bound() {
+            bail!("Computer Use already has a target. Navigate in that same window or tab instead of launching an external browser.");
+        }
         let workspace_effect = browser_url.is_none();
         let ctx = crate::core::exec_ctx::current();
         if ctx.as_ref().is_some_and(|ctx| ctx.native_scope().is_some()) {
@@ -10439,5 +10455,47 @@ mod deferral_tests {
             bytes <= CEILING,
             "advertised schema on a coding turn is {bytes} B > {CEILING} B"
         );
+    }
+
+    #[test]
+    fn unbound_computer_tools_are_deferred_without_dropping_open_browser() {
+        struct Stub(&'static str);
+        impl Tool for Stub {
+            fn name(&self) -> &str {
+                self.0
+            }
+            fn description(&self) -> &str {
+                "stub"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            fn execute(&self, _: &serde_json::Value) -> anyhow::Result<String> {
+                Ok(String::new())
+            }
+        }
+
+        let mut r = default_registry_in(&root("unbound-computer"));
+        r.register(Box::new(Stub("computer_observe")));
+        r.register(Box::new(Stub("computer_act")));
+        r.register(Box::new(Stub("computer_open_browser")));
+        defer_builtins_for_shape(&mut r, Some(TurnShape::SmallEdit));
+        defer_unbound_computer_tools(&mut r);
+
+        assert!(!adv(&r, "computer_observe"));
+        assert!(!adv(&r, "computer_act"));
+        assert!(adv(&r, "computer_open_browser"));
+        assert!(r.is_deferred("computer_observe"));
+        assert!(r.is_deferred("computer_act"));
+        let search = r.get("tool_search").expect("tool_search installed");
+        let computer_hits = search
+            .execute(&serde_json::json!({"query": "computer"}))
+            .unwrap();
+        assert!(computer_hits.contains("computer_observe"));
+        assert!(computer_hits.contains("computer_act"));
+        let skill_hits = search
+            .execute(&serde_json::json!({"query": "skill_save"}))
+            .unwrap();
+        assert!(skill_hits.contains("skill_save"));
     }
 }

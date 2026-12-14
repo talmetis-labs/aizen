@@ -46,7 +46,7 @@ pub(crate) struct RecoveryStatus {
 }
 
 pub(crate) fn marker_path() -> PathBuf {
-    crate::core::config::aizen_home()
+    crate::core::config::memory_home()
         .join("plugin-state")
         .join("mnemos-update.json")
 }

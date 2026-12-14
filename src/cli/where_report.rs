@@ -43,7 +43,7 @@ pub(crate) fn memory_where_report() -> String {
     match crate::plugin::manager::status() {
         Ok(status) => format!("Memory: {}\nSelected: {}\nPackages: {}\nData root: {}\nLegacy entries/review/archive are not inspected or adopted automatically.",
             status.state,status.selected.as_deref().unwrap_or("none"),crate::plugin::manager::packages_root().display(),
-            crate::core::config::aizen_home().join("memory-data").display()),
+            crate::core::config::memory_home().join("memory-data").display()),
         Err(_) => "Memory unavailable; inspect provider configuration. Legacy data was not opened.".into(),
     }
 }

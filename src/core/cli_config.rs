@@ -1578,6 +1578,10 @@ pub struct NotifyConfig {
 }
 
 /// `~/.aizen/cli-config.json`.
+fn memory_config_path() -> PathBuf {
+    crate::core::config::memory_home().join("cli-config.json")
+}
+
 pub fn config_path() -> PathBuf {
     aizen_home().join("cli-config.json")
 }
@@ -1591,8 +1595,22 @@ pub fn load() -> CliConfig {
         Ok(s) => s,
         Err(_) => return CliConfig::default(), // missing/unreadable → empty (normal on first run)
     };
-    match serde_json::from_str(&s) {
-        Ok(cfg) => cfg,
+    match serde_json::from_str::<CliConfig>(&s) {
+        Ok(mut cfg) => {
+            if option_env!("AIZEN_TEST_MEMORY").is_some() && memory_config_path() != path {
+                match read_memory_configuration() {
+                    Ok((plugins, policy)) => {
+                        cfg.memory_plugins = Some(plugins);
+                        cfg.memory_auto_learn = policy;
+                    }
+                    Err(_) => {
+                        cfg.memory_plugins = None;
+                        cfg.memory_auto_learn = Some(false);
+                    }
+                }
+            }
+            cfg
+        }
         Err(e) => {
             use std::sync::atomic::{AtomicBool, Ordering};
             static WARNED: AtomicBool = AtomicBool::new(false);
@@ -1631,13 +1649,25 @@ pub(crate) fn save_with_memory_policy(cfg: &CliConfig, policy: Option<bool>) -> 
         return save(cfg);
     };
     let _admission = crate::plugin::manager::Admission::acquire()?;
-    let path = config_path();
+    let path = memory_config_path();
     let lock_path = crate::core::workspace_txn::store_lock("cli_config", "global");
     let _lock = crate::core::repo_lock::RepoTxnLock::acquire_exclusive(
         &lock_path,
         std::time::Duration::ZERO,
     )?;
     let latest = read_config_for_memory(&path)?;
+    if path != config_path() {
+        // Never copy credentials or unrelated Core settings into the provider profile.
+        let mut private = latest;
+        let state = private.memory_plugins.get_or_insert_with(Default::default);
+        state.validate()?;
+        if private.memory_auto_learn.unwrap_or(true) != policy {
+            state.learning_policy_changed()?;
+        }
+        private.memory_auto_learn = Some(policy);
+        save_unlocked(cfg, &config_path())?;
+        return save_unlocked_impl(&private, &path);
+    }
     let mut state = latest.memory_plugins.unwrap_or_default();
     state.validate()?;
     if latest.memory_auto_learn.unwrap_or(true) != policy {
@@ -1652,7 +1682,7 @@ pub(crate) fn save_with_memory_policy(cfg: &CliConfig, policy: Option<bool>) -> 
 /// Read optional Memory state without creating a store, invoking a provider, or hiding corruption.
 pub(crate) fn read_memory_configuration(
 ) -> Result<(crate::plugin::settings::MemoryPlugins, Option<bool>)> {
-    let cfg = read_config_for_memory(&config_path())?;
+    let cfg = read_config_for_memory(&memory_config_path())?;
     let state = cfg.memory_plugins.unwrap_or_default();
     state.validate()?;
     Ok((state, cfg.memory_auto_learn))
@@ -1683,7 +1713,7 @@ pub(crate) fn edit_memory_plugins<T>(
 pub(crate) fn edit_memory_configuration<T>(
     edit: impl FnOnce(&mut crate::plugin::settings::MemoryPlugins, &mut Option<bool>) -> Result<T>,
 ) -> Result<T> {
-    let path = config_path();
+    let path = memory_config_path();
     let lock_path = crate::core::workspace_txn::store_lock("cli_config", "global");
     let _lock = crate::core::repo_lock::RepoTxnLock::acquire_exclusive(
         &lock_path,
@@ -1703,7 +1733,7 @@ pub(crate) fn edit_memory_configuration<T>(
 pub(crate) fn edit_memory_plugins_checked<T>(
     edit: impl FnOnce(&mut crate::plugin::settings::MemoryPlugins) -> Result<T>,
 ) -> Result<T> {
-    let path = config_path();
+    let path = memory_config_path();
     let lock_path = crate::core::workspace_txn::store_lock("cli_config", "global");
     let _lock = crate::core::repo_lock::RepoTxnLock::acquire_exclusive(
         &lock_path,

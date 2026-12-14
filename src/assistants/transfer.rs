@@ -82,7 +82,7 @@ pub(crate) fn visible(path: &Path) -> Result<Vec<Line>> {
         })
         .collect())
 }
-fn turn_lock(bot: &str, thread: &str) -> Result<RepoTxnLock> {
+pub(crate) fn turn_lock(bot: &str, thread: &str) -> Result<RepoTxnLock> {
     RepoTxnLock::acquire_exclusive(
         &crate::core::workspace_txn::store_lock(
             "assistant_turn",

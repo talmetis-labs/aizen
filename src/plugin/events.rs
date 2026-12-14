@@ -162,7 +162,7 @@ fn retain_snapshot_boundary(
 fn clean_user_text(turn: &[crate::core::types::Message]) -> String {
     turn.first()
         .and_then(crate::core::memory_context::clean_content)
-        .map(|text| crate::agent::chat_input::routing_text(text).into_owned())
+        .map(|text| crate::agent::chat_input::learning_text(text).into_owned())
         .unwrap_or_default()
         .trim()
         .to_owned()
@@ -238,7 +238,7 @@ impl CompletedTurn {
             biased;
             _ = self.cancel.cancelled() => anyhow::bail!("turn cancelled during Memory model request; no retry"),
             result = tokio::time::timeout(timeout, future) => {
-                result.context("same-turn Memory model request timed out; no retry")?
+                result.map_err(|_| crate::llm::client::LearningUnavailable::Timeout)?
             },
         };
         learning_live(&self.execution, &self.cancel)?;
@@ -249,7 +249,8 @@ impl CompletedTurn {
 pub(crate) async fn dispatch(event: CompletedTurn) -> Result<()> {
     learning_live(&event.execution, &event.cancel)?;
     super::outbox::claim(&event.context, &event.params)?;
-    let result = dispatch_inner(&event).await;
+    let mut status = "ok";
+    let result = dispatch_inner(&event, &mut status).await;
     match result {
         Ok(receipt) => {
             receipt.validate()?;
@@ -259,6 +260,19 @@ pub(crate) async fn dispatch(event: CompletedTurn) -> Result<()> {
                 "Memory learning result binding mismatch"
             );
             super::outbox::finish(&event.params, Some(receipt.clone()), None)?;
+            if status != "ok"
+                || !receipt.added.is_empty()
+                || !receipt.reinforced.is_empty()
+                || !receipt.review.is_empty()
+            {
+                crate::ui::events::learning(
+                    "memory",
+                    status,
+                    receipt.added.len(),
+                    receipt.reinforced.len(),
+                    receipt.review.len(),
+                );
+            }
             super::snapshots::adopt_candidates(
                 event.notes_owner.as_ref(),
                 &event.context,
@@ -325,7 +339,10 @@ fn sanitize_completion_used(raw: &str, injected_handles: &[String], has_evidence
     serde_json::to_string(&value).unwrap_or_else(|_| raw.to_owned())
 }
 
-async fn dispatch_inner(event: &CompletedTurn) -> Result<api::ProcessTurnResult> {
+async fn dispatch_inner(
+    event: &CompletedTurn,
+    status: &mut &'static str,
+) -> Result<api::ProcessTurnResult> {
     learning_live(&event.execution, &event.cancel)?;
     let Some(model) = &event.model else {
         return offline(event).await;
@@ -389,7 +406,9 @@ async fn dispatch_inner(event: &CompletedTurn) -> Result<api::ProcessTurnResult>
         let remaining = job
             .expires_unix_secs
             .saturating_sub(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs());
-        let mut timeout = Duration::from_secs(remaining).min(Duration::from_secs(60));
+        // The activation lease protects the selected grant during HTTP. Bound
+        // contention with other turns without extending a job or turn deadline.
+        let mut timeout = Duration::from_secs(remaining).min(Duration::from_secs(12));
         if let Some(deadline) = event.execution.deadline() {
             timeout = timeout.min(deadline.saturating_duration_since(std::time::Instant::now()));
         }
@@ -409,7 +428,29 @@ async fn dispatch_inner(event: &CompletedTurn) -> Result<api::ProcessTurnResult>
                     job.max_output_tokens,
                 ),
             )
-            .await?
+            .await
+    };
+    let completion = match completion {
+        Ok(text) => text,
+        Err(error) => {
+            use crate::llm::client::LearningUnavailable;
+            let Some(reason) = error.downcast_ref::<LearningUnavailable>() else {
+                return Err(error);
+            };
+            if id != "mnemos" {
+                return Err(error);
+            }
+            // Preparation is settled and the HTTP admission has been dropped.
+            // No CompleteJob has been sent. Use the original operation/hash and
+            // the original non-HostLlm context exactly once. Runtime rechecks
+            // selection, pins, grants and automatic learning under its own lock.
+            learning_live(&event.execution, &event.cancel)?;
+            *status = match reason {
+                LearningUnavailable::Http(429) => "local_rate_limit",
+                _ => "local_unavailable",
+            };
+            return offline(event).await;
+        }
     };
     let completion =
         sanitize_completion_used(&completion, &job.injected_handles, job.evidence.is_some());
@@ -973,5 +1014,12 @@ mod tests {
         ];
         let params = completed_turn_params(&context, &turn, None).unwrap();
         assert_eq!(params.user_text, "nhớ rằng tôi dùng pnpm");
+        assert!(!params.transcript.contains("editorFiles"));
+        let mixed = "Remember short answers.\n\n[Aizen Desktop: a]\n\n[Aizen Workspace Map: [x]]\n\n[Earlier conversation in Aizen, quoted excerpts only.]\n[\"other-chat\"]";
+        let turn = [crate::core::types::Message::user(mixed)];
+        let cleaned = completed_turn_params(&context, &turn, None).unwrap();
+        assert_eq!(cleaned.user_text, "Remember short answers.");
+        assert_eq!(cleaned.transcript.trim(), "User: Remember short answers.");
+        assert!(turn[0].content.as_ref().unwrap().contains("other-chat"));
     }
 }

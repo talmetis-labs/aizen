@@ -34,7 +34,7 @@ pub(super) fn root(home: &Path) -> PathBuf {
     home.join("plugin-state").join("adoption")
 }
 pub(super) fn current_root() -> PathBuf {
-    root(&crate::core::config::aizen_home())
+    root(&crate::core::config::memory_home())
 }
 pub(super) fn directory(id: &str) -> Result<PathBuf> {
     operation_id_valid(id)?;
@@ -72,7 +72,7 @@ fn load_in(home: &Path, id: &str) -> Result<Record> {
     Ok(record)
 }
 pub(super) fn load(id: &str) -> Result<Record> {
-    load_in(&crate::core::config::aizen_home(), id)
+    load_in(&crate::core::config::memory_home(), id)
 }
 pub(super) fn save(record: &Record) -> Result<()> {
     let directory = directory(&record.operation.operation_id)?;
@@ -114,7 +114,7 @@ pub(super) fn ids_in(home: &Path) -> Result<Vec<String>> {
 }
 pub(super) fn create_id() -> Result<String> {
     ensure!(
-        ids_in(&crate::core::config::aizen_home())?.len() < MAX_HISTORY,
+        ids_in(&crate::core::config::memory_home())?.len() < MAX_HISTORY,
         "adoption history is full"
     );
     let mut random = [0u8; 16];
@@ -215,7 +215,7 @@ pub(super) fn validate_paths(source: &Path, envelope: &Path) -> Result<()> {
         !paths_overlap(source, envelope),
         "adoption source and destination overlap"
     );
-    let home = planned_directory(&crate::core::config::aizen_home())?;
+    let home = planned_directory(&crate::core::config::memory_home())?;
     ensure!(
         !path_within(&home, source)
             && !path_within(&planned_directory(&crate::core::config::home_dir())?, source),

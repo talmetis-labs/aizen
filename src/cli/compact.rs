@@ -36,30 +36,41 @@ struct CompactResult {
     slug: String,
     before: usize,
     after: usize,
-    receipt: SessionSaveReceipt,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    receipt: Option<SessionSaveReceipt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    method: Option<&'static str>,
 }
 
 pub(crate) async fn run(args: CompactArgs) -> Result<()> {
-    let result = compact_saved_with(&args.slug, |mut history, saved_model| async move {
-        let (base, key, model) = resolve_endpoint_with_model_fallback(
-            args.base_url,
-            args.api_key,
-            args.model,
-            saved_model,
-        )?;
-        let http = http_client()?;
-        // Same role routing and bounded summary operation as `/compact`.
-        let counts =
-            crate::repl::postturn::compact_history(&mut history, &http, &base, &key, &model)
-                .await
-                // Provider error bodies may echo request credentials. Never print them from this
-                // automation surface; the unchanged session is the only durable result of a failure.
-                .map_err(|error| anyhow::anyhow!(compact_failure_message(&error)))?;
-        Ok((history, counts))
-    })
+    let result = compact_saved_with_policy(
+        &args.slug,
+        crate::agent::compact::automatic::local_only(),
+        |mut history, saved_model| async move {
+            let (base, key, model) = resolve_endpoint_with_model_fallback(
+                args.base_url,
+                args.api_key,
+                args.model,
+                saved_model,
+            )?;
+            let http = http_client()?;
+            // Same role routing and bounded summary operation as `/compact`.
+            let counts =
+                crate::repl::postturn::compact_history(&mut history, &http, &base, &key, &model)
+                    .await
+                    // Provider error bodies may echo request credentials. Never print them from this
+                    // automation surface; the unchanged session is the only durable result of a failure.
+                    .map_err(|error| anyhow::anyhow!(compact_failure_message(&error)))?;
+            Ok((history, counts))
+        },
+    )
     .await?;
     match args.output_format {
         OutputFormat::Json => println!("{}", serde_json::to_string(&result)?),
+        OutputFormat::Text if result.method == Some("unchanged") => println!(
+            "No safe reduction available for {} (~{} tokens).",
+            result.slug, result.before
+        ),
         OutputFormat::Text => println!(
             "Compacted {}: ~{} -> ~{} tokens",
             result.slug, result.before, result.after
@@ -91,30 +102,59 @@ fn compact_failure_message(error: &anyhow::Error) -> &'static str {
 
 /// The closure owns a private copy. Failure (even after mutation), a short history, or a stale
 /// revision cannot write any session bytes. Metadata/design come from disk, never today's cwd.
+#[cfg(test)]
 async fn compact_saved_with<F, Fut>(slug: &str, compact: F) -> Result<CompactResult>
 where
     F: FnOnce(Vec<Message>, Option<String>) -> Fut,
     Fut: Future<Output = Result<(Vec<Message>, (usize, usize))>>,
 {
+    compact_saved_with_policy(slug, false, compact).await
+}
+
+async fn compact_saved_with_policy<F, Fut>(
+    slug: &str,
+    local_only: bool,
+    compact: F,
+) -> Result<CompactResult>
+where
+    F: FnOnce(Vec<Message>, Option<String>) -> Fut,
+    Fut: Future<Output = Result<(Vec<Message>, (usize, usize))>>,
+{
     let ((history, meta, design), revision) = read_session_for_edit(slug)?;
-    anyhow::ensure!(
-        crate::agent::compact::plan_compact_cut_at(
-            &history,
-            crate::COMPACT_KEEP_TURNS,
-            crate::agent::compact::KEEP_STEPS
-        )
-        .is_some(),
-        "conversation too short to compact"
-    );
     let meta = meta.unwrap_or_default();
-    let (history, (before, after)) = compact(history, meta.model.clone()).await?;
+    let (history, (before, after)) = if local_only {
+        // Deliberately run before resolving credentials or opening the model client.
+        let Some(result) = crate::agent::compact::automatic::local(&history) else {
+            let tokens = crate::agent::compact::approx_tokens(&history);
+            return Ok(CompactResult {
+                slug: slug.to_owned(),
+                before: tokens,
+                after: tokens,
+                receipt: None,
+                method: Some("unchanged"),
+            });
+        };
+        (result.history, (result.before, result.after))
+    } else {
+        anyhow::ensure!(
+            crate::agent::compact::plan_compact_cut_at(
+                &history,
+                crate::COMPACT_KEEP_TURNS,
+                crate::agent::compact::KEEP_STEPS
+            )
+            .is_some(),
+            "conversation too short to compact"
+        );
+        compact(history, meta.model.clone()).await?
+    };
     let (_, receipt) =
         write_session_if_unchanged_with_receipt(&history, slug, meta, design.as_ref(), &revision)?;
     Ok(CompactResult {
         slug: slug.to_string(),
         before,
         after,
-        receipt,
+        receipt: Some(receipt),
+        method: local_only.then_some("local"),
     })
 }
 
@@ -416,6 +456,39 @@ mod tests {
             }
             assert!(block_on(compact_saved_with("missing", fake_compact)).is_err());
             assert!(!sessions_dir().join("missing.json").exists());
+        });
+    }
+
+    #[test]
+    fn offline_compact_skips_endpoint_and_repeat_keeps_exact_envelope_and_delta() {
+        with_pool(|| {
+            let h = vec![
+                Message::user("keep"),
+                Message::assistant("details".repeat(1800)),
+                Message::user("latest"),
+            ];
+            write_session(&h, "saved", SessionMeta::default()).unwrap();
+            let run = || {
+                block_on(compact_saved_with_policy("saved", true, |_, _| async {
+                    panic!("local compact must not open a model connection")
+                }))
+                .unwrap()
+            };
+            let result = run();
+            assert!(result.after < result.before);
+            assert_eq!(result.method, Some("local"));
+            let saved = bytes("saved", "json");
+            let generation = result.receipt.unwrap().generation.parse::<u64>().unwrap();
+            let delta =
+                json!({"role":"assistant","content":"new reply","_session_generation":generation})
+                    .to_string();
+            std::fs::write(sessions_dir().join("saved.jsonl"), &delta).unwrap();
+            let repeated = run();
+            assert_eq!(repeated.method, Some("unchanged"));
+            assert_eq!(repeated.before, repeated.after);
+            assert!(repeated.receipt.is_none());
+            assert_eq!(saved, bytes("saved", "json"));
+            assert_eq!(delta.as_bytes(), bytes("saved", "jsonl"));
         });
     }
 

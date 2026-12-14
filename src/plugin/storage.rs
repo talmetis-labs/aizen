@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 pub(crate) fn default_root(id: &str) -> Result<PathBuf> {
     super::manifest::validate_id(id)?;
-    Ok(crate::core::config::aizen_home()
+    Ok(crate::core::config::memory_home()
         .join("memory-data")
         .join(id))
 }
@@ -29,9 +29,18 @@ pub(crate) fn validate(
         id,
         state,
         workspace,
-        &crate::core::config::aizen_home(),
+        &crate::core::config::memory_home(),
         &crate::core::config::home_dir(),
     )?;
+    if crate::core::config::memory_home() != crate::core::config::aizen_home() {
+        ensure!(
+            !paths_overlap(
+                &root,
+                &planned_directory(&crate::core::config::aizen_home())?
+            ),
+            "Test Memory cannot use the primary Core profile"
+        );
+    }
     let config =
         crate::core::cli_config::read_config_for_memory(&crate::core::cli_config::config_path())?;
     let mut model_roots = crate::retrieval::embed::host_hf_roots();

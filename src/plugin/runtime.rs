@@ -679,7 +679,7 @@ async fn run(
     install::ensure_private_root(&data)?;
     context.data_root = std::fs::canonicalize(&data)?.to_string_lossy().into_owned();
     context.validate()?;
-    let temp_parent = crate::core::config::aizen_home().join("plugin-temp");
+    let temp_parent = crate::core::config::memory_home().join("plugin-temp");
     install::ensure_private_root(&temp_parent)?;
     let private_temp = temp_parent.join(format!(
         "transaction-{}-{}",

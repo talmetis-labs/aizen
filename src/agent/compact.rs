@@ -12,6 +12,9 @@
 //! for any endpoint, can be driven non-streaming/quiet from the loop, and is unit-testable with a
 //! fake summarizer.
 
+pub(crate) mod automatic;
+mod extract;
+
 use crate::agent::design::DesignContext;
 use crate::core::types::Message;
 use anyhow::{anyhow, Context, Result};
@@ -119,6 +122,14 @@ pub fn truncate_chars(s: &str, max: usize) -> String {
 /// Render conversation messages into a compact transcript for summarization. Tool payloads are
 /// truncated so the summary call stays cheap.
 pub fn render_transcript(msgs: &[Message]) -> String {
+    render_transcript_for(msgs, false)
+}
+
+pub(crate) fn learning_transcript(msgs: &[Message]) -> String {
+    render_transcript_for(msgs, true)
+}
+
+fn render_transcript_for(msgs: &[Message], learning: bool) -> String {
     let mut out = String::new();
     let mut visual_budget = crate::llm::media::VisualDescriptorBudget::default();
     for m in msgs {
@@ -131,6 +142,10 @@ pub fn render_transcript(msgs: &[Message]) -> String {
             .unwrap_or("")
             .trim();
         match m.role.as_str() {
+            "user" if learning => {
+                let task = super::chat_input::learning_text(body);
+                out.push_str(&format!("User: {task}\n"));
+            }
             "user" => out.push_str(&format!("User: {body}\n")),
             "assistant" if !m.tool_calls.is_empty() => {
                 if !body.is_empty() {
@@ -517,7 +532,7 @@ pub fn touchpoints_preamble(tp: &Touchpoints) -> String {
 
 /// Rough size in tokens — for the before/after trace only. Delegates to the shared estimator so
 /// compaction traces agree with the loop guards and the HUD.
-fn approx_tokens(history: &[Message]) -> usize {
+pub(crate) fn approx_tokens(history: &[Message]) -> usize {
     history.iter().map(super::estimate_message_tokens).sum()
 }
 
@@ -675,6 +690,7 @@ mod tests {
                 dormant,
                 pinned: false,
                 runtime_pinned: false,
+                runtime_reference_delivered: false,
             });
         message
     }

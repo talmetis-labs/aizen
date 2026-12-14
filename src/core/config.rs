@@ -82,6 +82,25 @@ pub fn aizen_home() -> PathBuf {
     resolve_default_home(Path::new(&home))
 }
 
+/// Keep only native memory provider state in a private Test profile. Explicit bot
+/// and sandbox homes already have their own independent plugin installation.
+pub(crate) fn memory_home() -> PathBuf {
+    let base = aizen_home();
+    if option_env!("AIZEN_TEST_MEMORY") == Some("computer-use-test") {
+        let user = home_dir();
+        let default = resolve_default_home(&user);
+        if base == default
+            || base
+                .canonicalize()
+                .ok()
+                .is_some_and(|p| Some(p) == default.canonicalize().ok())
+        {
+            return user.join(".aizen-computer-use-test-memory");
+        }
+    }
+    base
+}
+
 fn resolve_default_home(base: &Path) -> PathBuf {
     base.join(".aizen")
 }

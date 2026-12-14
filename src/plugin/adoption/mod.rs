@@ -24,7 +24,7 @@ fn display(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 fn managed_parent() -> PathBuf {
-    crate::core::config::aizen_home()
+    crate::core::config::memory_home()
         .join("memory-migrations")
         .join("mnemos")
 }
@@ -107,7 +107,7 @@ pub(crate) async fn dispatch(request: &Request, workspace: &str, generation: u64
             offset,
             limit,
         } => {
-            let ids = store::ids_in(&crate::core::config::aizen_home())?;
+            let ids = store::ids_in(&crate::core::config::memory_home())?;
             let mut operations = Vec::new();
             let mut bytes = 0;
             for id in ids.iter().skip(*offset).take(*limit) {
@@ -287,7 +287,7 @@ async fn execute(work: Work, workspace: PathBuf, generation: u64) -> Result<View
                 )?;
                 for broad in [
                     planned_directory(&crate::core::config::home_dir())?,
-                    planned_directory(&crate::core::config::aizen_home())?,
+                    planned_directory(&crate::core::config::memory_home())?,
                     planned_directory(&workspace)?,
                 ] {
                     ensure!(!crate::sandbox::request::path_within(&broad, &parent),
@@ -367,7 +367,7 @@ async fn execute(work: Work, workspace: PathBuf, generation: u64) -> Result<View
                 registered_storage(
                     Path::new(&record.operation.data_root),
                     "mnemos",
-                    &crate::core::config::aizen_home(),
+                    &crate::core::config::memory_home(),
                 )?;
                 return Ok(View::Operation {
                     operation: Box::new(record.operation),
