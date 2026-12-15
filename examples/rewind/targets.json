@@ -1,0 +1,22 @@
+[
+  [
+    "82f97e55ff957e7c72adbe3a476fa282e377043b",
+    "src/agent/builtin.rs"
+  ],
+  [
+    "280fdd8b32112c99d37e5ce14377350fa0693130",
+    "src/agent/chat_input.rs"
+  ],
+  [
+    "230571afe3b743b6593c3fae3a7edcd517b35077",
+    "src/agent/process.rs"
+  ],
+  [
+    "230571afe3b743b6593c3fae3a7edcd517b35077",
+    "src/agent/verify_gate.rs"
+  ],
+  [
+    "20a80644dc3e63b29e192905b2151a13557b230a",
+    "src/agent/lsp/server.rs"
+  ]
+]

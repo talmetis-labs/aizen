@@ -1,0 +1,93 @@
+{"event": "snapshot", "t": 0.031, "rev": "ea4347394ac83cb7f4017da218cc39a5353c1e9a", "files": 431, "parts": 431, "bytes": 13446809, "sha256": "c16c883f0458908830100a80658cd8fa6f8398732488c13418898cd3686eed9f", "mode": "full", "version": "aizen 0.7.13"}
+{"event": "request", "t": 0.25, "model": "subq-savant-1.4", "wire_bytes": 14269372}
+{"event": "response", "t": 21.297, "http": 200}
+{"event": "delta", "t": 448.765, "text": "{\"cases\":[{\"id\":\"01\",\"file\":\"src/agent/builtin.rs\",\"quote\":\"\\\"windows\\\" if launcher.eq_ignore_ascii"}
+{"event": "delta", "t": 448.781, "text": "_case(\\"}
+{"event": "delta", "t": 448.781, "text": "\"start\\\") => value\","}
+{"event": "delta", "t": 448.781, "text": "\"support_file"}
+{"event": "delta", "t": 448.781, "text": "\":\"src/agent/mod.rs"}
+{"event": "delta", "t": 448.781, "text": "\",\"support_symbol\":\"turn"}
+{"event": "delta", "t": 448.781, "text": "_made_edits\","}
+{"event": "delta", "t": 448.781, "text": "\"cause\":\"A"}
+{"event": "delta", "t": 448.781, "text": " PowerShell Start-"}
+{"event": "delta", "t": 448.781, "text": "Process browser open"}
+{"event": "delta", "t": 448.781, "text": " isn't recognized"}
+{"event": "delta", "t": 448.781, "text": ", so"}
+{"event": "delta", "t": 448.781, "text": " shell_run reports a"}
+{"event": "delta", "t": 448.781, "text": " workspace mutation and arms"}
+{"event": "delta", "t": 448.781, "text": " the Cargo"}
+{"event": "delta", "t": 448.781, "text": " verify build.\",\"fix\":"}
+{"event": "delta", "t": 448.781, "text": "\"Treat PowerShell Start-Process ("}
+{"event": "delta", "t": 448.781, "text": "and similar open"}
+{"event": "delta", "t": 448.812, "text": "ers) as an external"}
+{"event": "delta", "t": 448.812, "text": " browser action, not a workspace"}
+{"event": "delta", "t": 448.812, "text": " edit.\"},{\"id"}
+{"event": "delta", "t": 448.953, "text": "\":\"02\",\"file\":\"src/agent/chat_input.rs\",\"quote\":\"if request_language::is_short_question(&"}
+{"event": "delta", "t": 448.953, "text": "text) {\","}
+{"event": "delta", "t": 449.0, "text": "\"support_file\":\"src/agent"}
+{"event": "delta", "t": 449.0, "text": "/builtin.rs"}
+{"event": "delta", "t": 449.015, "text": "\",\"support_symbol\":\"focus"}
+{"event": "delta", "t": 449.031, "text": "_turn\",\"cause\":\"Short"}
+{"event": "delta", "t": 449.062, "text": " questions get"}
+{"event": "delta", "t": 449.093, "text": " an empty focused tool"}
+{"event": "delta", "t": 449.109, "text": " list, so"}
+{"event": "delta", "t": 449.156, "text": " memory_search is deferred and"}
+{"event": "delta", "t": 449.343, "text": " the saved preference cannot be looked up.\",\"fix\":\"Keep memory_search available for short questions; focus only file"}
+{"event": "delta", "t": 449.343, "text": " and web tools.\"},{\"id"}
+{"event": "delta", "t": 449.375, "text": "\":\"03\",\"file\":\"src"}
+{"event": "delta", "t": 449.39, "text": "/agent/process.rs\","}
+{"event": "delta", "t": 449.422, "text": "\"quote\":\"let settle_de"}
+{"event": "delta", "t": 449.437, "text": "adline = Instant"}
+{"event": "delta", "t": 449.453, "text": "::now()"}
+{"event": "delta", "t": 449.484, "text": " + TREE_SET"}
+{"event": "delta", "t": 449.5, "text": "TLE_WINDOW;"}
+{"event": "delta", "t": 449.515, "text": "\",\"support_file\":\"src"}
+{"event": "delta", "t": 449.547, "text": "/core/proct"}
+{"event": "delta", "t": 449.578, "text": "ree.rs"}
+{"event": "delta", "t": 449.593, "text": "\",\"support_symbol\":\"known"}
+{"event": "delta", "t": 449.625, "text": "_quiescent\",\"cause"}
+{"event": "delta", "t": 449.656, "text": "\":"}
+{"event": "delta", "t": 449.687, "text": "\"Wrapper exit"}
+{"event": "delta", "t": 449.734, "text": " publishes done"}
+{"event": "delta", "t": 449.75, "text": "; when the settle window"}
+{"event": "delta", "t": 449.765, "text": " expires the"}
+{"event": "delta", "t": 449.812, "text": " charge is failed while the long"}
+{"event": "delta", "t": 449.828, "text": "-lived child still runs"}
+{"event": "delta", "t": 449.859, "text": ", blocking later"}
+{"event": "delta", "t": 449.875, "text": " work.\",\"fix\":\"Keep"}
+{"event": "delta", "t": 449.89, "text": " waiting for the contained"}
+{"event": "delta", "t": 449.922, "text": " tree instead of failing"}
+{"event": "delta", "t": 449.937, "text": " the charge after the"}
+{"event": "delta", "t": 449.953, "text": " settle window.\"},{"}
+{"event": "delta", "t": 449.984, "text": "\"id\":\"04\",\"file\":"}
+{"event": "delta", "t": 450.0, "text": "\"src/agent/verify_g"}
+{"event": "delta", "t": 450.031, "text": "ate.rs"}
+{"event": "delta", "t": 450.062, "text": "\",\"quote\":\"dir ="}
+{"event": "delta", "t": 450.078, "text": " dir.parent()"}
+{"event": "delta", "t": 450.14, "text": "?;\","}
+{"event": "delta", "t": 450.156, "text": "\"support_file\":\"src/core/config"}
+{"event": "delta", "t": 450.218, "text": ".rs\",\"support_symbol\":\"project_root\",\"cause\":\"The verify"}
+{"event": "delta", "t": 450.234, "text": " root climbs past"}
+{"event": "delta", "t": 450.25, "text": " the opened"}
+{"event": "delta", "t": 450.265, "text": " checkout to any ancestor manifest"}
+{"event": "delta", "t": 450.297, "text": ", so"}
+{"event": "delta", "t": 450.406, "text": " an unrelated parent"}
+{"event": "delta", "t": 450.406, "text": " project is checked."}
+{"event": "delta", "t": 450.406, "text": "\",\"fix\":\"Stop"}
+{"event": "delta", "t": 450.406, "text": " the manifest climb"}
+{"event": "delta", "t": 450.406, "text": " at the bound workspace"}
+{"event": "delta", "t": 450.422, "text": " root before"}
+{"event": "delta", "t": 450.453, "text": " selecting a verify"}
+{"event": "delta", "t": 450.531, "text": " directory.\"},{"}
+{"event": "delta", "t": 450.547, "text": "\"id\":\"05\",\"file\":"}
+{"event": "delta", "t": 450.593, "text": "\"src/agent/lsp/server"}
+{"event": "delta", "t": 450.672, "text": ".rs\",\"quote\":\"let"}
+{"event": "delta", "t": 450.828, "text": " params = InitializeParams {\",\"support_file\":\"src/agent/lsp/discovery.rs\",\"support_symbol\":\"detect\",\"cause\":\"Initialize"}
+{"event": "delta", "t": 450.828, "text": "Params sends only workspace folders"}
+{"event": "delta", "t": 450.859, "text": ", so"}
+{"event": "delta", "t": 450.875, "text": " tsserver has no root"}
+{"event": "delta", "t": 450.968, "text": "Uri to resolve the workspace TypeScript install from.\",\"fix\":\"Set"}
+{"event": "delta", "t": 451.109, "text": " rootUri (and rootPath) on initialize to the resolved project directory.\"}]"}
+{"event": "delta", "t": 451.172, "text": "}"}
+{"event": "usage", "t": 451.218, "wire_bytes": 14269372, "prompt_tokens": 3862995, "completion_tokens": 22135}
+{"event": "complete", "t": 451.265, "sha256": "54ed372393cb848740a9bf21234d8a7882fd6bceb65133db48c77a5c81be9a19"}

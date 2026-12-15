@@ -21,6 +21,8 @@ code, runs your shell, verifies its own work, and can recall user/project facts 
 **English** · [Tiếng Việt](README.vi.md) · [简体中文](README.zh-CN.md)
 </div>
 
+**[Aizen Rewind](examples/rewind)** uses SubQ Savant 1.4 to locate five historical bugs in one 3,862,995-token request, then checks the predictions against later Git patches.
+
 https://github.com/user-attachments/assets/45bbdfc8-09a3-4995-870f-eb92452743c9
 
 ## Install

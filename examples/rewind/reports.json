@@ -1,0 +1,27 @@
+[
+  [
+    "01",
+    "The browser",
+    "On Windows I asked to open YouTube. A PowerShell Start-Process wrapper opened the page, then the assistant inexplicably ran a Cargo build. I had edited nothing."
+  ],
+  [
+    "02",
+    "The forgotten answer",
+    "A saved preference exists. In a fresh chat with automatic recall off I asked a short question about my usual invoice currency. The assistant had no way to look it up, though longer messages work."
+  ],
+  [
+    "03",
+    "The ghost job",
+    "My Windows background job launched a long-lived child and exited. The child was still working, but after a short wait the job appeared finished and further work stalled."
+  ],
+  [
+    "04",
+    "The wrong project",
+    "I opened a nested checkout without its own build files and edited a note. The assistant ran verification for the unrelated project one directory above the checkout."
+  ],
+  [
+    "05",
+    "The missing workspace",
+    "Our TypeScript language server starts, but cannot discover the workspace TypeScript install during initialization. It needs a project directory before processing the workspace folders."
+  ]
+]

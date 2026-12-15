@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Rewind · Aizen Core</title>
+  <link rel="stylesheet" href="./design.css" />
+  <body>
+    <main>
+      <header>
+        <button id="home" aria-label="Start replay">
+          <span class="rew">◀◀</span> Aizen <i>Rewind</i>
+        </button>
+        <span class="project">CORE &nbsp; / &nbsp; v0.7.7</span>
+        <span class="right"
+          ><b class="dot"></b> RECORDED RUN &nbsp;·&nbsp; SAVANT 1.4</span
+        >
+      </header>
+      <section id="stage">
+        <canvas width="1600" height="900" aria-hidden="true"></canvas>
+        <div id="work"></div>
+      </section>
+      <nav aria-label="Replay controls">
+        <button id="play" aria-label="Play or pause">Ⅱ</button>
+        <div id="chapters"></div>
+        <span id="clock"></span>
+      </nav>
+      <div id="progress"></div>
+    </main>
+    <script src="report.js"></script>
+    <script src="replay.js"></script>
+  </body>
+</html>

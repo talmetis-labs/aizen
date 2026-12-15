@@ -1,0 +1,469 @@
+{"event": "snapshot", "t": 0.031, "rev": "ea4347394ac83cb7f4017da218cc39a5353c1e9a", "files": 25, "parts": 55, "bytes": 124737, "sha256": "d3fb82e415148dfbeffcb503ab6c6456710b785676e07971197f783d6e0af310", "mode": "short", "version": "aizen 0.7.13"}
+{"event": "request", "t": 0.062, "model": "subq-savant-1.4", "wire_bytes": 132559}
+{"event": "response", "t": 2.219, "http": 200}
+{"event": "delta", "t": 307.297, "text": "{\""}
+{"event": "delta", "t": 307.312, "text": "cases"}
+{"event": "delta", "t": 307.328, "text": "\":["}
+{"event": "delta", "t": 307.344, "text": "{\""}
+{"event": "delta", "t": 307.359, "text": "id"}
+{"event": "delta", "t": 307.375, "text": "\":\""}
+{"event": "delta", "t": 307.391, "text": "01"}
+{"event": "delta", "t": 307.391, "text": "\",\""}
+{"event": "delta", "t": 307.406, "text": "file"}
+{"event": "delta", "t": 307.422, "text": "\":\""}
+{"event": "delta", "t": 307.437, "text": "src"}
+{"event": "delta", "t": 307.453, "text": "/"}
+{"event": "delta", "t": 307.469, "text": "agent"}
+{"event": "delta", "t": 307.484, "text": "/b"}
+{"event": "delta", "t": 307.516, "text": "uilt"}
+{"event": "delta", "t": 307.516, "text": "in"}
+{"event": "delta", "t": 307.531, "text": ".rs"}
+{"event": "delta", "t": 307.547, "text": "\",\""}
+{"event": "delta", "t": 307.562, "text": "quote"}
+{"event": "delta", "t": 307.578, "text": "\":\""}
+{"event": "delta", "t": 307.594, "text": "vec"}
+{"event": "delta", "t": 307.609, "text": "!"}
+{"event": "delta", "t": 307.625, "text": "[\\"}
+{"event": "delta", "t": 307.641, "text": "\""}
+{"event": "delta", "t": 307.656, "text": "url"}
+{"event": "delta", "t": 307.656, "text": ".dll"}
+{"event": "delta", "t": 307.687, "text": ","}
+{"event": "delta", "t": 307.687, "text": "File"}
+{"event": "delta", "t": 307.75, "text": "Protocol"}
+{"event": "delta", "t": 307.766, "text": "Handler"}
+{"event": "delta", "t": 307.781, "text": "\\"}
+{"event": "delta", "t": 307.797, "text": "\"."}
+{"event": "delta", "t": 307.828, "text": "to"}
+{"event": "delta", "t": 307.828, "text": "_"}
+{"event": "delta", "t": 307.859, "text": "owned"}
+{"event": "delta", "t": 307.859, "text": "(),"}
+{"event": "delta", "t": 307.875, "text": " url"}
+{"event": "delta", "t": 307.891, "text": "."}
+{"event": "delta", "t": 307.906, "text": "into"}
+{"event": "delta", "t": 307.922, "text": "()"}
+{"event": "delta", "t": 307.937, "text": "],"}
+{"event": "delta", "t": 307.953, "text": "\",\""}
+{"event": "delta", "t": 307.969, "text": "support"}
+{"event": "delta", "t": 307.984, "text": "_file"}
+{"event": "delta", "t": 308.0, "text": "\":\""}
+{"event": "delta", "t": 308.016, "text": "src"}
+{"event": "delta", "t": 308.031, "text": "/"}
+{"event": "delta", "t": 308.047, "text": "agent"}
+{"event": "delta", "t": 308.062, "text": "/"}
+{"event": "delta", "t": 308.078, "text": "verify"}
+{"event": "delta", "t": 308.078, "text": "_g"}
+{"event": "delta", "t": 308.094, "text": "ate"}
+{"event": "delta", "t": 308.109, "text": ".rs"}
+{"event": "delta", "t": 308.125, "text": "\",\""}
+{"event": "delta", "t": 308.141, "text": "support"}
+{"event": "delta", "t": 308.156, "text": "_symbol"}
+{"event": "delta", "t": 308.172, "text": "\":\""}
+{"event": "delta", "t": 308.187, "text": "plan"}
+{"event": "delta", "t": 308.203, "text": "_l"}
+{"event": "delta", "t": 308.375, "text": "adder"}
+{"event": "delta", "t": 308.375, "text": "\",\""}
+{"event": "delta", "t": 308.375, "text": "cause"}
+{"event": "delta", "t": 308.375, "text": "\":\""}
+{"event": "delta", "t": 308.375, "text": "A"}
+{"event": "delta", "t": 308.375, "text": " PowerShell"}
+{"event": "delta", "t": 308.375, "text": " Start"}
+{"event": "delta", "t": 308.375, "text": "-"}
+{"event": "delta", "t": 308.375, "text": "Process"}
+{"event": "delta", "t": 308.375, "text": " URL"}
+{"event": "delta", "t": 308.375, "text": " open"}
+{"event": "delta", "t": 308.391, "text": " bypass"}
+{"event": "delta", "t": 308.391, "text": "es"}
+{"event": "delta", "t": 308.422, "text": " the"}
+{"event": "delta", "t": 308.422, "text": " direct"}
+{"event": "delta", "t": 308.437, "text": " Windows"}
+{"event": "delta", "t": 308.453, "text": " browser"}
+{"event": "delta", "t": 308.484, "text": " path"}
+{"event": "delta", "t": 308.484, "text": " and"}
+{"event": "delta", "t": 308.5, "text": " is"}
+{"event": "delta", "t": 308.531, "text": " treated"}
+{"event": "delta", "t": 308.531, "text": " as"}
+{"event": "delta", "t": 308.547, "text": " workspace"}
+{"event": "delta", "t": 308.547, "text": " work"}
+{"event": "delta", "t": 308.562, "text": "."}
+{"event": "delta", "t": 308.625, "text": "\",\""}
+{"event": "delta", "t": 308.641, "text": "fix"}
+{"event": "delta", "t": 308.719, "text": "\":\""}
+{"event": "delta", "t": 308.734, "text": "Recogn"}
+{"event": "delta", "t": 308.75, "text": "ize"}
+{"event": "delta", "t": 308.766, "text": " Start"}
+{"event": "delta", "t": 308.797, "text": "-"}
+{"event": "delta", "t": 308.797, "text": "Process"}
+{"event": "delta", "t": 308.812, "text": " URL"}
+{"event": "delta", "t": 308.828, "text": " opens"}
+{"event": "delta", "t": 308.906, "text": " as"}
+{"event": "delta", "t": 308.906, "text": " external"}
+{"event": "delta", "t": 308.922, "text": " and"}
+{"event": "delta", "t": 308.969, "text": " skip"}
+{"event": "delta", "t": 308.984, "text": " the"}
+{"event": "delta", "t": 309.0, "text": " verify"}
+{"event": "delta", "t": 309.016, "text": " gate"}
+{"event": "delta", "t": 309.078, "text": ".\""}
+{"event": "delta", "t": 309.344, "text": "},{\""}
+{"event": "delta", "t": 309.359, "text": "id"}
+{"event": "delta", "t": 309.359, "text": "\":\""}
+{"event": "delta", "t": 309.375, "text": "02"}
+{"event": "delta", "t": 309.391, "text": "\",\""}
+{"event": "delta", "t": 309.406, "text": "file"}
+{"event": "delta", "t": 309.422, "text": "\":\""}
+{"event": "delta", "t": 309.437, "text": "src"}
+{"event": "delta", "t": 309.453, "text": "/"}
+{"event": "delta", "t": 309.469, "text": "agent"}
+{"event": "delta", "t": 309.531, "text": "/b"}
+{"event": "delta", "t": 309.547, "text": "uilt"}
+{"event": "delta", "t": 309.562, "text": "in"}
+{"event": "delta", "t": 309.578, "text": ".rs"}
+{"event": "delta", "t": 309.594, "text": "\",\""}
+{"event": "delta", "t": 309.609, "text": "quote"}
+{"event": "delta", "t": 309.625, "text": "\":\""}
+{"event": "delta", "t": 309.641, "text": "\\\""}
+{"event": "delta", "t": 309.656, "text": "memory"}
+{"event": "delta", "t": 309.672, "text": "_"}
+{"event": "delta", "t": 309.687, "text": "ask"}
+{"event": "delta", "t": 309.687, "text": "\\\","}
+{"event": "delta", "t": 309.703, "text": "\",\""}
+{"event": "delta", "t": 309.719, "text": "support"}
+{"event": "delta", "t": 309.734, "text": "_file"}
+{"event": "delta", "t": 309.75, "text": "\":\""}
+{"event": "delta", "t": 309.766, "text": "src"}
+{"event": "delta", "t": 309.781, "text": "/ui"}
+{"event": "delta", "t": 309.797, "text": "/config"}
+{"event": "delta", "t": 309.812, "text": "_"}
+{"event": "delta", "t": 309.828, "text": "ui"}
+{"event": "delta", "t": 309.844, "text": "/m"}
+{"event": "delta", "t": 309.859, "text": "emory"}
+{"event": "delta", "t": 309.875, "text": ".rs"}
+{"event": "delta", "t": 309.891, "text": "\",\""}
+{"event": "delta", "t": 309.906, "text": "support"}
+{"event": "delta", "t": 309.906, "text": "_symbol"}
+{"event": "delta", "t": 309.922, "text": "\":\""}
+{"event": "delta", "t": 309.953, "text": "effective"}
+{"event": "delta", "t": 309.953, "text": "_settings"}
+{"event": "delta", "t": 309.969, "text": "\",\""}
+{"event": "delta", "t": 309.984, "text": "cause"}
+{"event": "delta", "t": 310.0, "text": "\":\""}
+{"event": "delta", "t": 310.016, "text": "Short"}
+{"event": "delta", "t": 310.031, "text": " questions"}
+{"event": "delta", "t": 310.047, "text": " do"}
+{"event": "delta", "t": 310.062, "text": " not"}
+{"event": "delta", "t": 310.078, "text": " trigger"}
+{"event": "delta", "t": 310.094, "text": " tool"}
+{"event": "delta", "t": 310.109, "text": " discovery"}
+{"event": "delta", "t": 310.125, "text": ","}
+{"event": "delta", "t": 310.141, "text": " and"}
+{"event": "delta", "t": 310.141, "text": " deferred"}
+{"event": "delta", "t": 310.156, "text": " memory"}
+{"event": "delta", "t": 310.172, "text": "_"}
+{"event": "delta", "t": 310.187, "text": "ask"}
+{"event": "delta", "t": 310.203, "text": " is"}
+{"event": "delta", "t": 310.219, "text": " the"}
+{"event": "delta", "t": 310.297, "text": " only"}
+{"event": "delta", "t": 310.312, "text": " lookup"}
+{"event": "delta", "t": 310.312, "text": " when"}
+{"event": "delta", "t": 310.359, "text": " recall"}
+{"event": "delta", "t": 310.359, "text": " is"}
+{"event": "delta", "t": 310.375, "text": " off"}
+{"event": "delta", "t": 310.375, "text": "."}
+{"event": "delta", "t": 310.422, "text": "\",\""}
+{"event": "delta", "t": 310.422, "text": "fix"}
+{"event": "delta", "t": 310.469, "text": "\":\""}
+{"event": "delta", "t": 310.5, "text": "Ex"}
+{"event": "delta", "t": 310.516, "text": "pose"}
+{"event": "delta", "t": 310.531, "text": " memory"}
+{"event": "delta", "t": 310.547, "text": "_"}
+{"event": "delta", "t": 310.547, "text": "ask"}
+{"event": "delta", "t": 310.562, "text": " in"}
+{"event": "delta", "t": 310.578, "text": " the"}
+{"event": "delta", "t": 310.609, "text": " base"}
+{"event": "delta", "t": 310.625, "text": " tool"}
+{"event": "delta", "t": 310.625, "text": " set"}
+{"event": "delta", "t": 310.656, "text": " when"}
+{"event": "delta", "t": 310.656, "text": " automatic"}
+{"event": "delta", "t": 310.672, "text": " recall"}
+{"event": "delta", "t": 310.687, "text": " is"}
+{"event": "delta", "t": 310.703, "text": " disabled"}
+{"event": "delta", "t": 310.719, "text": ".\""}
+{"event": "delta", "t": 310.734, "text": "},{\""}
+{"event": "delta", "t": 310.75, "text": "id"}
+{"event": "delta", "t": 310.766, "text": "\":\""}
+{"event": "delta", "t": 310.781, "text": "03"}
+{"event": "delta", "t": 310.797, "text": "\",\""}
+{"event": "delta", "t": 310.812, "text": "file"}
+{"event": "delta", "t": 310.828, "text": "\":\""}
+{"event": "delta", "t": 310.828, "text": "src"}
+{"event": "delta", "t": 310.859, "text": "/"}
+{"event": "delta", "t": 310.859, "text": "agent"}
+{"event": "delta", "t": 310.875, "text": "/"}
+{"event": "delta", "t": 310.891, "text": "process"}
+{"event": "delta", "t": 310.906, "text": ".rs"}
+{"event": "delta", "t": 310.922, "text": "\",\""}
+{"event": "delta", "t": 310.937, "text": "quote"}
+{"event": "delta", "t": 310.953, "text": "\":\""}
+{"event": "delta", "t": 310.984, "text": "const"}
+{"event": "delta", "t": 311.0, "text": " T"}
+{"event": "delta", "t": 311.016, "text": "REE"}
+{"event": "delta", "t": 311.031, "text": "_SET"}
+{"event": "delta", "t": 311.047, "text": "T"}
+{"event": "delta", "t": 311.062, "text": "LE"}
+{"event": "delta", "t": 311.078, "text": "_W"}
+{"event": "delta", "t": 311.094, "text": "IND"}
+{"event": "delta", "t": 311.125, "text": "OW"}
+{"event": "delta", "t": 311.187, "text": ":"}
+{"event": "delta", "t": 311.187, "text": " Duration"}
+{"event": "delta", "t": 311.187, "text": " ="}
+{"event": "delta", "t": 311.187, "text": " Duration"}
+{"event": "delta", "t": 311.203, "text": "::"}
+{"event": "delta", "t": 311.203, "text": "from"}
+{"event": "delta", "t": 311.219, "text": "_"}
+{"event": "delta", "t": 311.281, "text": "sec"}
+{"event": "delta", "t": 311.297, "text": "s"}
+{"event": "delta", "t": 311.328, "text": "("}
+{"event": "delta", "t": 311.328, "text": "30"}
+{"event": "delta", "t": 311.344, "text": ");"}
+{"event": "delta", "t": 311.359, "text": "\",\""}
+{"event": "delta", "t": 311.375, "text": "support"}
+{"event": "delta", "t": 311.391, "text": "_file"}
+{"event": "delta", "t": 311.406, "text": "\":\""}
+{"event": "delta", "t": 311.422, "text": "src"}
+{"event": "delta", "t": 311.437, "text": "/core"}
+{"event": "delta", "t": 311.453, "text": "/pro"}
+{"event": "delta", "t": 311.469, "text": "ct"}
+{"event": "delta", "t": 311.469, "text": "ree"}
+{"event": "delta", "t": 311.484, "text": ".rs"}
+{"event": "delta", "t": 311.5, "text": "\",\""}
+{"event": "delta", "t": 311.516, "text": "support"}
+{"event": "delta", "t": 311.531, "text": "_symbol"}
+{"event": "delta", "t": 311.547, "text": "\":\""}
+{"event": "delta", "t": 311.562, "text": "termin"}
+{"event": "delta", "t": 311.594, "text": "ate"}
+{"event": "delta", "t": 311.609, "text": "_tree"}
+{"event": "delta", "t": 311.625, "text": "\",\""}
+{"event": "delta", "t": 311.641, "text": "cause"}
+{"event": "delta", "t": 311.656, "text": "\":\""}
+{"event": "delta", "t": 311.672, "text": "The"}
+{"event": "delta", "t": 311.687, "text": " monitor"}
+{"event": "delta", "t": 311.703, "text": " waits"}
+{"event": "delta", "t": 311.719, "text": " only"}
+{"event": "delta", "t": 311.734, "text": " the"}
+{"event": "delta", "t": 311.75, "text": " settle"}
+{"event": "delta", "t": 311.766, "text": " window"}
+{"event": "delta", "t": 311.766, "text": " after"}
+{"event": "delta", "t": 311.781, "text": " the"}
+{"event": "delta", "t": 311.797, "text": " wrapper"}
+{"event": "delta", "t": 311.875, "text": " exits"}
+{"event": "delta", "t": 311.891, "text": ","}
+{"event": "delta", "t": 311.906, "text": " then"}
+{"event": "delta", "t": 311.922, "text": " treats"}
+{"event": "delta", "t": 311.937, "text": " a"}
+{"event": "delta", "t": 311.937, "text": " still"}
+{"event": "delta", "t": 311.953, "text": "-running"}
+{"event": "delta", "t": 311.969, "text": " child"}
+{"event": "delta", "t": 311.984, "text": " as"}
+{"event": "delta", "t": 312.0, "text": " finished"}
+{"event": "delta", "t": 312.016, "text": "."}
+{"event": "delta", "t": 312.031, "text": "\",\""}
+{"event": "delta", "t": 312.047, "text": "fix"}
+{"event": "delta", "t": 312.062, "text": "\":\""}
+{"event": "delta", "t": 312.078, "text": "Keep"}
+{"event": "delta", "t": 312.094, "text": " the"}
+{"event": "delta", "t": 312.109, "text": " job"}
+{"event": "delta", "t": 312.109, "text": " owned"}
+{"event": "delta", "t": 312.125, "text": " until"}
+{"event": "delta", "t": 312.141, "text": " its"}
+{"event": "delta", "t": 312.187, "text": " containment"}
+{"event": "delta", "t": 312.187, "text": " is"}
+{"event": "delta", "t": 312.187, "text": " prov"}
+{"event": "delta", "t": 312.219, "text": "ably"}
+{"event": "delta", "t": 312.219, "text": " empty"}
+{"event": "delta", "t": 312.234, "text": ";"}
+{"event": "delta", "t": 312.25, "text": " do"}
+{"event": "delta", "t": 312.266, "text": " not"}
+{"event": "delta", "t": 312.281, "text": " mark"}
+{"event": "delta", "t": 312.297, "text": " it"}
+{"event": "delta", "t": 312.297, "text": " finished"}
+{"event": "delta", "t": 312.312, "text": " on"}
+{"event": "delta", "t": 312.328, "text": " wrapper"}
+{"event": "delta", "t": 312.344, "text": " exit"}
+{"event": "delta", "t": 312.359, "text": ".\""}
+{"event": "delta", "t": 312.375, "text": "},{\""}
+{"event": "delta", "t": 312.391, "text": "id"}
+{"event": "delta", "t": 312.406, "text": "\":\""}
+{"event": "delta", "t": 312.422, "text": "04"}
+{"event": "delta", "t": 312.437, "text": "\",\""}
+{"event": "delta", "t": 312.469, "text": "file"}
+{"event": "delta", "t": 312.5, "text": "\":\""}
+{"event": "delta", "t": 312.5, "text": "src"}
+{"event": "delta", "t": 312.5, "text": "/"}
+{"event": "delta", "t": 312.516, "text": "agent"}
+{"event": "delta", "t": 312.516, "text": "/mod"}
+{"event": "delta", "t": 312.812, "text": ".rs"}
+{"event": "delta", "t": 312.953, "text": "\",\""}
+{"event": "delta", "t": 312.969, "text": "quote"}
+{"event": "delta", "t": 313.062, "text": "\":"}
+{"event": "delta", "t": 313.078, "text": "\"."}
+{"event": "delta", "t": 313.359, "text": "and"}
+{"event": "delta", "t": 313.547, "text": "_t"}
+{"event": "delta", "t": 313.609, "text": "hen"}
+{"event": "delta", "t": 313.625, "text": "("}
+{"event": "delta", "t": 313.641, "text": "verify"}
+{"event": "delta", "t": 313.656, "text": "_g"}
+{"event": "delta", "t": 313.672, "text": "ate"}
+{"event": "delta", "t": 313.687, "text": "::"}
+{"event": "delta", "t": 313.703, "text": "verify"}
+{"event": "delta", "t": 313.719, "text": "_root"}
+{"event": "delta", "t": 313.875, "text": ")"}
+{"event": "delta", "t": 313.875, "text": "\",\""}
+{"event": "delta", "t": 313.875, "text": "support"}
+{"event": "delta", "t": 313.875, "text": "_file"}
+{"event": "delta", "t": 313.875, "text": "\":\""}
+{"event": "delta", "t": 313.875, "text": "src"}
+{"event": "delta", "t": 313.875, "text": "/"}
+{"event": "delta", "t": 313.875, "text": "agent"}
+{"event": "delta", "t": 313.891, "text": "/"}
+{"event": "delta", "t": 313.906, "text": "verify"}
+{"event": "delta", "t": 313.922, "text": "_g"}
+{"event": "delta", "t": 314.0, "text": "ate"}
+{"event": "delta", "t": 314.0, "text": ".rs"}
+{"event": "delta", "t": 314.0, "text": "\",\""}
+{"event": "delta", "t": 314.0, "text": "support"}
+{"event": "delta", "t": 314.0, "text": "_symbol"}
+{"event": "delta", "t": 314.0, "text": "\":\""}
+{"event": "delta", "t": 314.016, "text": "plan"}
+{"event": "delta", "t": 314.031, "text": "_l"}
+{"event": "delta", "t": 314.109, "text": "adder"}
+{"event": "delta", "t": 314.109, "text": "\",\""}
+{"event": "delta", "t": 314.109, "text": "cause"}
+{"event": "delta", "t": 314.109, "text": "\":\""}
+{"event": "delta", "t": 314.109, "text": "verify"}
+{"event": "delta", "t": 314.125, "text": "_root"}
+{"event": "delta", "t": 314.141, "text": " climbs"}
+{"event": "delta", "t": 314.156, "text": " from"}
+{"event": "delta", "t": 314.172, "text": " the"}
+{"event": "delta", "t": 314.25, "text": " nested"}
+{"event": "delta", "t": 314.25, "text": " checkout"}
+{"event": "delta", "t": 314.25, "text": " to"}
+{"event": "delta", "t": 314.281, "text": " an"}
+{"event": "delta", "t": 314.297, "text": " unrelated"}
+{"event": "delta", "t": 314.359, "text": " ancestor"}
+{"event": "delta", "t": 314.359, "text": " manifest"}
+{"event": "delta", "t": 314.359, "text": ","}
+{"event": "delta", "t": 314.359, "text": " so"}
+{"event": "delta", "t": 314.406, "text": " the"}
+{"event": "delta", "t": 314.484, "text": " wrong"}
+{"event": "delta", "t": 314.484, "text": " project"}
+{"event": "delta", "t": 314.484, "text": " is"}
+{"event": "delta", "t": 314.531, "text": " verified"}
+{"event": "delta", "t": 314.609, "text": "."}
+{"event": "delta", "t": 314.609, "text": "\",\""}
+{"event": "delta", "t": 314.609, "text": "fix"}
+{"event": "delta", "t": 314.609, "text": "\":\""}
+{"event": "delta", "t": 314.609, "text": "Bound"}
+{"event": "delta", "t": 314.625, "text": " root"}
+{"event": "delta", "t": 314.641, "text": " discovery"}
+{"event": "delta", "t": 314.656, "text": " to"}
+{"event": "delta", "t": 314.719, "text": " the"}
+{"event": "delta", "t": 314.719, "text": " edited"}
+{"event": "delta", "t": 314.719, "text": " checkout"}
+{"event": "delta", "t": 314.719, "text": " or"}
+{"event": "delta", "t": 314.719, "text": " the"}
+{"event": "delta", "t": 314.734, "text": " run"}
+{"event": "delta", "t": 314.75, "text": "'s"}
+{"event": "delta", "t": 314.766, "text": " own"}
+{"event": "delta", "t": 314.859, "text": " root"}
+{"event": "delta", "t": 314.859, "text": ".\""}
+{"event": "delta", "t": 314.859, "text": "},{\""}
+{"event": "delta", "t": 314.859, "text": "id"}
+{"event": "delta", "t": 314.859, "text": "\":\""}
+{"event": "delta", "t": 314.875, "text": "05"}
+{"event": "delta", "t": 314.875, "text": "\",\""}
+{"event": "delta", "t": 314.891, "text": "file"}
+{"event": "delta", "t": 314.906, "text": "\":\""}
+{"event": "delta", "t": 315.0, "text": "src"}
+{"event": "delta", "t": 315.0, "text": "/"}
+{"event": "delta", "t": 315.0, "text": "agent"}
+{"event": "delta", "t": 315.0, "text": "/l"}
+{"event": "delta", "t": 315.0, "text": "sp"}
+{"event": "delta", "t": 315.0, "text": "/mod"}
+{"event": "delta", "t": 315.0, "text": ".rs"}
+{"event": "delta", "t": 315.016, "text": "\",\""}
+{"event": "delta", "t": 315.031, "text": "quote"}
+{"event": "delta", "t": 315.062, "text": "\":"}
+{"event": "delta", "t": 315.141, "text": "\"."}
+{"event": "delta", "t": 315.141, "text": "map"}
+{"event": "delta", "t": 315.141, "text": "(|"}
+{"event": "delta", "t": 315.141, "text": "("}
+{"event": "delta", "t": 315.141, "text": "spec"}
+{"event": "delta", "t": 315.141, "text": ","}
+{"event": "delta", "t": 315.156, "text": " _"}
+{"event": "delta", "t": 315.156, "text": ")|"}
+{"event": "delta", "t": 315.172, "text": " spec"}
+{"event": "delta", "t": 315.187, "text": ".lang"}
+{"event": "delta", "t": 315.312, "text": ");"}
+{"event": "delta", "t": 315.312, "text": "\",\""}
+{"event": "delta", "t": 315.312, "text": "support"}
+{"event": "delta", "t": 315.312, "text": "_file"}
+{"event": "delta", "t": 315.312, "text": "\":\""}
+{"event": "delta", "t": 315.312, "text": "src"}
+{"event": "delta", "t": 315.312, "text": "/"}
+{"event": "delta", "t": 315.312, "text": "agent"}
+{"event": "delta", "t": 315.328, "text": "/l"}
+{"event": "delta", "t": 315.328, "text": "sp"}
+{"event": "delta", "t": 315.344, "text": "/dis"}
+{"event": "delta", "t": 315.359, "text": "covery"}
+{"event": "delta", "t": 315.484, "text": ".rs"}
+{"event": "delta", "t": 315.484, "text": "\",\""}
+{"event": "delta", "t": 315.484, "text": "support"}
+{"event": "delta", "t": 315.484, "text": "_symbol"}
+{"event": "delta", "t": 315.484, "text": "\":\""}
+{"event": "delta", "t": 315.484, "text": "det"}
+{"event": "delta", "t": 315.625, "text": "ect"}
+{"event": "delta", "t": 315.625, "text": "\",\""}
+{"event": "delta", "t": 315.625, "text": "cause"}
+{"event": "delta", "t": 315.625, "text": "\":\""}
+{"event": "delta", "t": 315.625, "text": "det"}
+{"event": "delta", "t": 315.641, "text": "ect"}
+{"event": "delta", "t": 315.656, "text": " returns"}
+{"event": "delta", "t": 315.656, "text": " the"}
+{"event": "delta", "t": 315.672, "text": " project"}
+{"event": "delta", "t": 315.766, "text": " root"}
+{"event": "delta", "t": 315.766, "text": ","}
+{"event": "delta", "t": 315.766, "text": " but"}
+{"event": "delta", "t": 315.766, "text": " detection"}
+{"event": "delta", "t": 315.766, "text": " keeps"}
+{"event": "delta", "t": 315.766, "text": " only"}
+{"event": "delta", "t": 315.781, "text": " the"}
+{"event": "delta", "t": 315.797, "text": " language"}
+{"event": "delta", "t": 315.906, "text": ","}
+{"event": "delta", "t": 315.906, "text": " so"}
+{"event": "delta", "t": 315.906, "text": " initialization"}
+{"event": "delta", "t": 315.906, "text": " has"}
+{"event": "delta", "t": 315.922, "text": " no"}
+{"event": "delta", "t": 315.937, "text": " project"}
+{"event": "delta", "t": 315.937, "text": " directory"}
+{"event": "delta", "t": 316.047, "text": "."}
+{"event": "delta", "t": 316.047, "text": "\",\""}
+{"event": "delta", "t": 316.047, "text": "fix"}
+{"event": "delta", "t": 316.047, "text": "\":\""}
+{"event": "delta", "t": 316.047, "text": "Ret"}
+{"event": "delta", "t": 316.047, "text": "ain"}
+{"event": "delta", "t": 316.047, "text": " the"}
+{"event": "delta", "t": 316.062, "text": " resolved"}
+{"event": "delta", "t": 316.094, "text": " root"}
+{"event": "delta", "t": 316.094, "text": " and"}
+{"event": "delta", "t": 316.187, "text": " pass"}
+{"event": "delta", "t": 316.187, "text": " it"}
+{"event": "delta", "t": 316.187, "text": " to"}
+{"event": "delta", "t": 316.187, "text": " server"}
+{"event": "delta", "t": 316.187, "text": " initialization"}
+{"event": "delta", "t": 316.187, "text": " before"}
+{"event": "delta", "t": 316.187, "text": " workspace"}
+{"event": "delta", "t": 316.219, "text": " folders"}
+{"event": "delta", "t": 316.234, "text": ".\""}
+{"event": "delta", "t": 316.328, "text": "}]"}
+{"event": "delta", "t": 316.328, "text": "}"}
+{"event": "usage", "t": 316.328, "wire_bytes": 132559, "prompt_tokens": 34959, "completion_tokens": 15980}
+{"event": "complete", "t": 316.828, "sha256": "84c364c3440ce29725d2498b96fa4f2c83f404ac95362bc4cc17f24f54dd09a9"}
