@@ -2,6 +2,8 @@
 
 A user asked Aizen to open YouTube. The browser opened, then the coding agent started a Rust build. Could Aizen find its own bug if we rewound the repository to before the fix?
 
+**[Download the interactive Windows check](https://raw.githubusercontent.com/talmetis-labs/aizen/demo/rewind/examples/rewind/try.html)** · Save the link as `try.html` and open it in a browser, or open [the file](./try.html) from a clone. Append ` ; cargo test` to the YouTube example and remove it. Both versions of the Rust classifier run locally as WebAssembly. [Rebuild and verify](./proof/README.md).
+
 After cloning, open [index.html](./index.html) in a browser to watch the recorded run. The interactive viewer works offline. Use the chapter buttons to pause on a section, then select any report on the scorecard to open its source and the later patch. The recorded run uses Aizen CLI 0.7.13 to analyze Core 0.7.7.
 
 ![Recorded prediction and the subsequent Git patch](evidence/browser.png)

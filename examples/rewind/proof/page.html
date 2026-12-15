@@ -1,0 +1,56 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Aizen Rewind · Test the Windows fix</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0b0c0e;color:#f8f7f4;--dim:#a9abb4;--line:#313238;--ok:#69f4ce;--hot:#ff896f;--mono:'Cascadia Mono',Consolas,monospace;font:16px 'Segoe UI',Arial,sans-serif}button,textarea{font:inherit;color:inherit}button,a{cursor:pointer}a{color:inherit;text-underline-offset:4px}button{border:0;background:none}button:hover,a:hover{color:#fff}button:focus-visible,a:focus-visible{outline:2px solid var(--ok)}header,footer,.row,.chips,.pill,.label{display:flex;align-items:center}header,footer,.row{justify-content:space-between}header{height:72px;border-bottom:1px solid var(--line);padding:0 4.5%;font-size:22px;letter-spacing:-.7px}header span{font-weight:400;color:#bfc0c5}header button{font-size:16px;letter-spacing:0}.brand{display:flex;align-items:center;gap:7px;font-weight:650}.brand svg{margin-right:5px}main{max-width:1072px;width:90%;margin:auto;padding:34px 0 23px}.label{color:var(--dim);font:14px var(--mono);letter-spacing:1.2px;gap:9px;text-transform:uppercase}.led{width:8px;height:8px;display:inline-block;border-radius:10px;background:var(--ok);box-shadow:0 0 12px #58f6c377}
+h1{font-size:clamp(30px,4.3vw,58px);letter-spacing:-.053em;font-weight:550;margin:9px 0 21px;line-height:1.12}.chips{gap:7px;flex-wrap:wrap}.chips button{font-weight:500;border:1px solid var(--line);border-radius:20px;padding:7px 15px;color:#b5b6c0;font-size:15px}.chips button:hover{border-color:#aaa;color:white}.chips button[aria-pressed=true]{background:#f5f4ef;color:#111;border-color:transparent}
+.field{display:flex;align-items:center;margin-top:14px;border:1px solid #54565b;border-radius:12px;background:#16171b;gap:15px;padding:0 20px;height:73px;font:clamp(15px,1.92vw,26px) var(--mono)}.field:focus-within{border-color:#d7d9e0}.field span{color:#a3a7b0}textarea{min-width:0;flex:1;resize:none;line-height:1.25;overflow-wrap:anywhere;background:none;border:0;outline:none;caret-color:#fff;letter-spacing:-.045em}textarea::selection{color:white;background:#324f92}
+.flow{display:block;width:100%;height:75px;overflow:visible}.flow path{fill:none;stroke-width:1.6;stroke:var(--tone);vector-effect:non-scaling-stroke}.wire path:first-child{opacity:.45}.wire path+path{stroke-width:2.7;stroke-dasharray:14 86;animation:run 1.55s linear infinite}.wire{transition:color .2s}.wire circle{fill:var(--tone)}@keyframes run{from{stroke-dashoffset:105}to{stroke-dashoffset:5}}
+.results{display:grid;grid-template-columns:1fr 1fr;gap:20px}article{overflow:hidden;position:relative;isolation:isolate;padding:21px 26px 24px;background:linear-gradient(115deg,color-mix(in srgb,var(--tone) 8%,#101115),#101115);border:1px solid color-mix(in srgb,var(--tone) 35%,#131418);border-radius:16px;transition:background .15s}article b{font:500 16px var(--mono);text-transform:uppercase;letter-spacing:.8px}article a{font:14px var(--mono);text-decoration:none;color:#c5c5cc}article strong{display:block;letter-spacing:-.07em;font-size:clamp(58px,7.1vw,100px);line-height:.98;margin:13px 0 12px;color:var(--tone);font-weight:600}article p{margin:0;font:17px var(--mono);color:#e1e1e4}article svg{position:absolute;right:22px;top:58px;width:105px;stroke:var(--tone);stroke-width:1.15;fill:none;opacity:.86;z-index:-1}article[flag="1"] .browser,article[flag="0"] .folder,article[flag="-1"] svg{display:none}
+footer{padding-top:18px;color:var(--dim);font-size:15px;gap:12px;flex-wrap:wrap}footer button{color:#f3f4f7;font-weight:600;padding:4px 0}dialog{width:min(880px,95%);border:1px solid #55575e;border-radius:20px;color:inherit;background:#15161a;padding:32px 38px;box-shadow:0 30px 130px #0009}dialog::backdrop{background:#07070bc9;backdrop-filter:blur(6px)}dialog[open]{animation:pop .23s ease-out}dialog button{color:white;font-size:28px}h2{font-size:33px;font-weight:550;letter-spacing:-1.2px;margin:8px 0 16px}blockquote{margin:14px 0 19px;font-size:23px;line-height:1.35;letter-spacing:-.5px}code{font:17px var(--mono);overflow-wrap:anywhere}pre{padding:10px 14px;background:#08090c;white-space:pre-wrap;border-radius:7px;margin:8px 0 16px}.add{color:var(--ok)}.del{color:var(--hot)}dialog p{color:#c3c3cc;font-size:16px;line-height:1.5;margin:12px 0}dialog a{font-size:16px}dialog .row{gap:10px}dialog .label{font-size:13px} @keyframes pop{from{transform:translateY(9px);opacity:.4}}
+@media(max-width:735px){header{height:56px;font-size:17px}header button{font-size:14px}main{padding:25px 0}.label{font-size:11px}.field{height:60px;gap:7px;padding:0 9px}.field span{display:none}textarea{font-size:16px;height:66px}.field{height:84px}.chips{display:grid;grid-template-columns:1fr 1fr}.chips button{font-size:13px;padding:7px 10px}.flow{height:55px}.results{gap:8px}article{padding:14px 10px;border-radius:10px}article svg{display:none}article strong{font-size:47px}article b{font-size:12px}article p{font-size:clamp(10px,2.8vw,15px);letter-spacing:-.03em}article .row{align-items:start;gap:7px;flex-direction:column}article a{font-size:12px}dialog{padding:17px}h2{font-size:24px}blockquote{font-size:18px}code{font-size:14px}footer{font-size:14px}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+<header><div class="brand"><svg width="26" height="26" viewBox="0 0 26 26" fill="currentColor"><path d="M1 13 12 4v18zM13 13 24 4v18z"/></svg>Aizen <span>Rewind</span></div><button id="show">Savant’s diagnosis ↗</button></header>
+<main>
+<div class="label"><i class="led"></i> Windows router · Rust / WebAssembly</div>
+<h1>Does this count as a project edit?</h1>
+<div class="chips"></div>
+<label class="field"><span>PS &gt;</span><textarea rows="1" aria-label="Command to classify" spellcheck="false" autocomplete="off" maxlength="4096" placeholder="Type a command to compare both versions"></textarea></label>
+<svg class="flow" viewBox="0 0 1000 76" preserveAspectRatio="none" aria-hidden="true"></svg>
+<div class="results" aria-live="polite"></div>
+<footer><span>Try your own command. Nothing is executed or sent.</span><button id="how">How this works ↗</button></footer>
+</main>
+<dialog id="detail"><div class="row"><div class="label">Aizen CLI · Savant 1.4 · recorded answer</div><button aria-label="Close">×</button></div>
+<h2>431 Rust files in one request</h2><blockquote id="cause"></blockquote>
+<a id="orig" class="del" target="_blank" rel="noopener">Savant’s source quote · builtin.rs:5168 ↗</a><pre><code class="del" id="quoted"></code></pre>
+<a id="patch" target="_blank" rel="noopener" class="add">Later Git fix · 82f97e5 ↗</a><pre><code class="add" id="added"></code></pre>
+<p id="method">The input runs through two versions of Aizen’s Rust classifier, compiled for the browser with Windows selected. “Yes” means a possible workspace change, which can trigger verification. This test never opens a URL or starts a build.</p>
+<p>3,862,995 input tokens. Savant diagnosed the bug. The patch came from Git.</p>
+<a href="https://github.com/talmetis-labs/aizen/tree/demo/rewind/examples/rewind" target="_blank" rel="noopener">Inspect the run and reproduce the test ↗</a></dialog>
+<script>
+const sample=RECORD_HERE,$=s=>document.querySelector(s),repo="https://github.com/talmetis-labs/aizen",old='ea4347394ac83cb7f4017da218cc39a5353c1e9a',rev=[old,sample.commit],cmd=$('textarea'),yt="Start-Process 'https://www.youtube.com'",options={'Open YouTube':yt,'Add a build':yt+' ; cargo test','Cargo test':'cargo test','Classic Windows':'start "" "https://www.youtube.com"'}
+$('#cause').textContent='“'+sample.cause+'”';$('#orig').href=repo+'/blob/'+old+'/'+sample.file+'#L'+sample.lines[0];$('#quoted').textContent=sample.quote;$('#added').textContent=sample.patch;$('#patch').href=repo+'/commit/'+sample.commit
+$('#show').onclick=$('#how').onclick=()=>$('#detail').showModal()
+$('dialog button').onclick=()=>$('dialog').close()
+for(let [name,v] of Object.entries(options)){let a=document.createElement('button');a.textContent=name;a.onclick=()=>{cmd.value=v;update();cmd.focus();cmd.setSelectionRange(v.length,v.length)};$('.chips').append(a)}
+for(let i=0;i<2;i++){
+ let x=i?755:245,d='M500 0V10 C500 52 '+x+' 20 '+x+' 64V76'
+ $('.flow').insertAdjacentHTML('beforeend','<g class="wire"><path d="'+d+'"/><path d="'+d+'" pathLength="100"/><circle cx="'+x+'" cy="74" r="3"/></g>')
+ $('.results').insertAdjacentHTML('beforeend','<article><div class="row"><b>'+(i?'After fix':'Before')+'</b><a target="_blank" rel="noopener" href="'+repo+'/blob/'+rev[i]+'/src/agent/builtin.rs#L5163">'+rev[i].slice(0,7)+' ↗</a></div><strong></strong><p></p><svg class="folder" viewBox="0 0 64 64"><path d="M4 48V14Q4 11 8 11H23L30 18H54Q59 18 59 22V48Q59 53 54 53H9Q4 53 4 48ZM4 26H59"/><path d="m15 34 6 5-6 5M26 44H38"/></svg><svg class="browser" viewBox="0 0 64 64"><circle cx="32" cy="32" r="27"/><ellipse cx="32" cy="32" rx="12" ry="27"/><path d="M5 32H59M9 18Q32 26 55 18M9 46Q32 38 55 46"/></svg></article>')
+}
+const wasm=new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from(atob('BINARY_HERE'),x=>x.charCodeAt(0)))).exports
+function update(){
+ let v=cmd.value,bytes=new TextEncoder().encode(v);new Uint8Array(wasm.memory.buffer,wasm.input(),bytes.length).set(bytes)
+ let flags=wasm.probe(bytes.length)
+ document.querySelectorAll('.chips button').forEach(b=>b.setAttribute('aria-pressed',options[b.textContent]===v))
+ document.querySelectorAll('article').forEach((a,i)=>{
+  let n=v.trim()&&flags<4?(flags>>i)&1:-1,tone=n<0?'#96969f':n?'#ff896f':'#69f4ce'
+  if(a.getAttribute('flag')===String(n))return
+  a.setAttribute('flag',n);a.style.setProperty('--tone',tone);document.querySelectorAll('.wire')[i].style.setProperty('--tone',tone)
+  a.querySelector('strong').textContent=n<0?'—':n?'Yes':'No'
+  a.querySelector('p').textContent=n<0?'Waiting for input':n?'OpaqueWorkspace':'External'
+  if(!matchMedia('(prefers-reduced-motion: reduce)').matches)a.querySelector('strong').animate([{transform:'translateY(5px)',opacity:.4},{}],{duration:210,easing:'ease-out'})
+ })
+}
+cmd.oninput=update;cmd.value=yt;update()
+</script></html>
