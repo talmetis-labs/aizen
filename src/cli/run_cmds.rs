@@ -753,6 +753,16 @@ fn host_browser_frames_requested(preview: bool, suppress: Option<&str>) -> bool 
     preview && suppress != Some("1")
 }
 
+fn preview_open_hint(preview: bool, selected: bool, tools: &[String]) -> &'static str {
+    if !preview || selected || !tools.iter().any(|name| name == "computer_open_browser") {
+        return "";
+    }
+    "\nNo browser tab is selected yet. Use workspace tools, shell or authorized integrations for ordinary work. \
+     Only for a requested website or a necessary visual check, call computer_open_browser once with the requested \
+     or verified ready HTTP(S) URL before any observation or action. Use the returned first view and stay on that tab. \
+     Never retry a denied or uncertain open or launch an external browser.\n"
+}
+
 async fn run_agent_cmd_scoped(mut args: AgentArgs) -> Result<()> {
     prepare_agent_task(&mut args)?;
     if let Some(surface) = args.desktop_computer.as_deref() {
@@ -777,6 +787,10 @@ async fn run_agent_cmd_scoped(mut args: AgentArgs) -> Result<()> {
     match args.output_format.as_str() {
         "stream-json" => {
             crate::ui::events::enable(true);
+            agent::builtin::set_desktop_browser_policy(
+                args.host_browser_preview,
+                args.desktop_workspace_only,
+            );
             if host_browser_frames_requested(
                 args.host_browser_preview,
                 std::env::var("AIZEN_REFLEX_NO_HOST_FRAMES").ok().as_deref(),
@@ -1359,6 +1373,14 @@ impl crate::agent::tools::Tool for DesktopMachineMap {
 async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
     let machine_search = args.desktop_machine_search;
     anyhow::ensure!(
+        !args.desktop_background
+            || (args.output_format == "stream-json"
+                && (args.desktop_computer.is_none()
+                    || (args.desktop_computer.as_deref() == Some("browser")
+                        && args.desktop_computer_workspace))),
+        "--desktop-background requires a local Desktop workspace turn over stream-json"
+    );
+    anyhow::ensure!(
         !machine_search
             || (args.output_format == "stream-json"
                 && (args.desktop_computer.is_none()
@@ -1694,6 +1716,14 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
         }
         agent::builtin::publish_active_tools(&registry);
     }
+    let desktop_jobs = args.desktop_background
+        && automation
+        && !direct_reply
+        && !surface_only
+        && super::background_task::register_if_available(&mut registry);
+    if desktop_jobs {
+        agent::builtin::publish_active_tools(&registry);
+    }
     let visible_tools = if direct_reply {
         Vec::new()
     } else {
@@ -1923,6 +1953,11 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
             })
         })
     };
+    bundle.dynamic.push_str(preview_open_hint(
+        args.host_browser_preview,
+        args.desktop_computer.is_some(),
+        &visible_tools,
+    ));
     if args.host_browser_preview {
         if let Some(port) = std::env::var("AIZEN_DESKTOP_PUBLISHED_PORT")
             .ok()
@@ -1947,7 +1982,11 @@ async fn run_agent_inner(mut args: AgentArgs) -> Result<()> {
     if mixed_workspace {
         bundle.dynamic.push_str("\nUse workspace file, shell and process tools first for local commands, edits, builds and tests. Prefer an authorized API or plugin for structured data. Use Computer Use for the interactive part on the granted surface. Prefer fresh DOM or accessibility refs, requesting pixels only for missing visual detail. Respect approvals, read-only instructions and remote boundaries. Never use a local shell to drive the user's desktop or bypass a denied action.\n");
     }
+    if desktop_jobs {
+        bundle.dynamic.push_str(super::background_task::ROUTING);
+    }
     if agent::computer::reflex_enabled()
+        && agent::computer::bound()
         && !args.desktop_workspace_only
         && !args.desktop_computer_read_only
         && !surface_only
@@ -2577,6 +2616,17 @@ mod task_file_tests {
 mod tests {
     use super::*;
     use crate::core::session_store::{parse_session_bytes, sessions_dir, set_session_slug};
+
+    #[test]
+    fn reflex_opener_hint_requires_preview_and_an_available_opener() {
+        let tools = vec!["computer_open_browser".to_owned()];
+        assert!(preview_open_hint(false, false, &tools).is_empty());
+        assert!(preview_open_hint(true, true, &tools).is_empty());
+        assert!(preview_open_hint(true, false, &[]).is_empty());
+        let hint = preview_open_hint(true, false, &tools);
+        assert!(hint.contains("computer_open_browser once"));
+        assert!(hint.contains("ordinary work") && hint.contains("Never retry"));
+    }
 
     #[test]
     fn reflex_only_suppresses_requested_legacy_host_frames() {

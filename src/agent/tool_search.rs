@@ -62,9 +62,12 @@ pub(super) fn select_matches(
         if selected.len() == MAX_RESULTS {
             break;
         }
-        if !selected.contains(&name) {
+        if registry.is_deferred(name) && !selected.contains(&name) {
             selected.push(name);
         }
+    }
+    if selected.is_empty() {
+        return false;
     }
     let active = |def: &ToolDef| registry.is_deferred(&def.function.name);
     if defs

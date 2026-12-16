@@ -163,6 +163,7 @@ fn workspace_tool(name: &str) -> bool {
             | "search_files"
             | "shell_run"
             | "process"
+            | "background_task"
             | "multi_edit"
             | "apply_patch"
             | "bash"
@@ -397,6 +398,14 @@ fn pc_observe_args(args: &Value) -> Result<Value> {
     Ok(Value::Object(wire))
 }
 
+fn require_surface(selected: bool) -> Result<()> {
+    ensure!(
+        selected,
+        "No surface selected. Use workspace tools for ordinary work. Only for a requested web task, call computer_open_browser once with the ready HTTP(S) URL if available. Do not retry a denied or uncertain request."
+    );
+    Ok(())
+}
+
 struct Observe;
 impl Tool for Observe {
     fn name(&self) -> &str {
@@ -440,6 +449,7 @@ impl Tool for Observe {
         vision_enabled()
     }
     fn execute_observation(&self, args: &Value) -> Result<super::tools::ToolObservation> {
+        require_surface(bound())?;
         if browser_v2() {
             ensure!(
                 args.get("query")
@@ -462,7 +472,7 @@ impl Tool for OpenBrowser {
         "computer_open_browser"
     }
     fn description(&self) -> &str {
-        "Start a browser session only when no surface is selected. Reuse the returned tab for the rest of the task. Never open another tab to recover from a failed action."
+        "For a requested website or visual check only, open the ready HTTP(S) URL in Aizen Preview once before observing or acting. Use the returned view and stay on that tab. Never retry denied or uncertain actions."
     }
     fn parameters(&self) -> Value {
         json!({
@@ -530,6 +540,15 @@ fn open_browser_with(
 }
 struct Act;
 impl Tool for Act {
+    fn prepare_call(
+        &self,
+        args: &Value,
+        _: &crate::core::exec_ctx::ExecutionContext,
+    ) -> Result<super::tools::PreparedToolCall> {
+        // Reject stale direct calls before requesting a side-effect approval.
+        require_surface(bound())?;
+        Ok(super::tools::PreparedToolCall::new(args.clone()))
+    }
     fn name(&self) -> &str {
         "computer_act"
     }
@@ -1334,6 +1353,7 @@ impl Act {
         args: &Value,
         include_view_for_vision: bool,
     ) -> Result<super::tools::ToolObservation> {
+        require_surface(bound())?;
         let is_windows = current_surface().is_some_and(|s| !s.browser && !s.isolated);
         if background_window() {
             validate_background_step(args)?;
@@ -2151,6 +2171,14 @@ mod tests {
         assert!(obs_schema["properties"].get("no_image").is_some());
         let open_schema = OpenBrowser.parameters();
         assert_eq!(open_schema["required"], json!(["url"]));
+    }
+
+    #[test]
+    fn unbound_computer_direct_calls_need_the_first_browser_receipt() {
+        let message = require_surface(false).unwrap_err().to_string();
+        assert!(message.contains("computer_open_browser once"));
+        assert!(message.contains("Do not retry"));
+        assert!(require_surface(true).is_ok());
     }
 
     #[test]

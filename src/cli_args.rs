@@ -1791,6 +1791,9 @@ pub(crate) struct AgentArgs {
     /// The host has verified a Git project and can serve its related repository maps.
     #[arg(long, requires = "desktop_machine_search")]
     pub(crate) desktop_machine_map: bool,
+    /// Request managed workspace jobs from Desktop over this run's stream-json transport.
+    #[arg(long, conflicts_with_all = ["desktop_computer_isolated", "desktop_computer_read_only", "desktop_computer_direct"])]
+    pub(crate) desktop_background: bool,
     /// Grant only the private VM display and input, without registering host tools.
     #[arg(long, requires = "desktop_computer")]
     pub(crate) desktop_computer_isolated: bool,

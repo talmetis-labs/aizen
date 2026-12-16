@@ -35,6 +35,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+pub(crate) mod reflex_worker;
+
 /// Max concurrent/retained processes; a new `start` over the cap prunes the oldest FINISHED one.
 /// Deliberately GLOBAL rather than per-scope: it bounds real OS resources, and a fan-out of children
 /// each entitled to its own 16 slots is exactly the runaway this guards.
@@ -723,6 +725,7 @@ fn start(
     network: bool,
     temporary: Option<crate::core::cancel::TurnCancel>,
 ) -> Result<String> {
+    super::builtin::shell_browser_policy().check(command, std::env::consts::OS)?;
     let dir = match cwd {
         Some(c) => confine(root, c, true)?,
         None => root.to_path_buf(),
@@ -1283,7 +1286,7 @@ impl Tool for Process {
         "process"
     }
     fn description(&self) -> &str {
-        "Run long builds or servers. Wait once for finite jobs; use a log cursor for server readiness. Use shell_run for quick commands."
+        "Manage long jobs owned by this CLI session, including after workspace edits. Start once, work independently, then wait once without a cursor for a finite job. Use a cursor for server readiness. Session jobs stop at CLI exit."
     }
     fn parameters(&self) -> Value {
         serde_json::json!({

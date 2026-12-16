@@ -481,8 +481,9 @@ pub(crate) fn registry_with_task(
 
 fn defer_unbound_computer_tools(r: &mut ToolRegistry) {
     if r.get("computer_observe").is_some() {
-        r.defer("computer_observe", "builtin");
-        r.defer("computer_act", "builtin");
+        // Deferred tools can still be selected from an old chat or tool_search. These two
+        // require an actual browser receipt first. Preserve the filtered entries for promotion.
+        r.hold_for_grant(&["computer_observe", "computer_act"]);
         install_tool_search(r);
     }
 }
@@ -4496,6 +4497,53 @@ pub(super) struct ShellRun {
     root: PathBuf,
 }
 
+// The CLI handles one Desktop turn per process. Its UI routing policy applies equally to
+// delegated tools, and is independent of whether the legacy video producer is enabled.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ShellBrowserPolicy {
+    Standalone,
+    Preview,
+    WorkspaceOnly,
+    Bound,
+}
+
+static DESKTOP_BROWSER: std::sync::OnceLock<ShellBrowserPolicy> = std::sync::OnceLock::new();
+
+pub(crate) fn set_desktop_browser_policy(preview: bool, workspace_only: bool) {
+    if preview || workspace_only {
+        let _ = DESKTOP_BROWSER.set(if workspace_only {
+            ShellBrowserPolicy::WorkspaceOnly
+        } else {
+            ShellBrowserPolicy::Preview
+        });
+    }
+}
+
+pub(super) fn shell_browser_policy() -> ShellBrowserPolicy {
+    if crate::agent::computer::bound() {
+        ShellBrowserPolicy::Bound
+    } else {
+        DESKTOP_BROWSER
+            .get()
+            .copied()
+            .unwrap_or(ShellBrowserPolicy::Standalone)
+    }
+}
+
+impl ShellBrowserPolicy {
+    pub(super) fn check(self, command: &str, os: &str) -> Result<()> {
+        if self == Self::Standalone || browser_open_url(command, os).is_none() {
+            return Ok(());
+        }
+        match self {
+            Self::Preview => bail!("External browser blocked. Only for a requested website, use computer_open_browser once if available. Never retry a denied or uncertain open."),
+            Self::Bound => bail!("Computer Use already has a target. Navigate in that same window or tab instead of launching an external browser."),
+            Self::WorkspaceOnly => bail!("Browser launch unavailable in a workspace job. Use workspace tools for non-UI work."),
+            Self::Standalone => Ok(()),
+        }
+    }
+}
+
 fn browser_open_url(command: &str, os: &str) -> Option<url::Url> {
     fn word(line: &str) -> Option<(&str, &str)> {
         let (word, tail) = line.split_once([' ', '\t'])?;
@@ -4638,6 +4686,27 @@ mod browser_open_tests {
     use super::*;
 
     #[test]
+    fn shell_browser_open_is_routed_only_through_the_granted_desktop_surface() {
+        use ShellBrowserPolicy::*;
+        for (os, command) in [
+            ("windows", r#"start "" "http://127.0.0.1:57817/""#),
+            ("windows", "Start-Process 'https://example.test/'"),
+            ("macos", "open https://example.test"),
+            ("linux", "xdg-open https://example.test"),
+        ] {
+            assert!(Standalone.check(command, os).is_ok());
+            let hint = Preview.check(command, os).unwrap_err().to_string();
+            assert!(hint.contains("computer_open_browser once") && hint.contains("denied"));
+            assert!(WorkspaceOnly.check(command, os).is_err());
+            assert!(Bound.check(command, os).is_err());
+            for policy in [Preview, WorkspaceOnly, Bound] {
+                assert!(policy.check("curl http://127.0.0.1:57817/", os).is_ok());
+                assert!(policy.check("cargo test", os).is_ok());
+            }
+        }
+    }
+
+    #[test]
     fn shell_browser_open_recognizes_one_quoted_http_url() {
         let url = "https://example.test/watch?v=abc&t=10%20s";
         for (os, command) in [
@@ -4723,6 +4792,11 @@ impl Tool for ShellRun {
     fn name(&self) -> &str {
         "shell_run"
     }
+    fn prepare_call(&self, args: &Value, _: &ExecutionContext) -> Result<PreparedToolCall> {
+        // Reject accidental launches before asking the user for any shell permission.
+        shell_browser_policy().check(str_arg(args, "command")?, std::env::consts::OS)?;
+        Ok(PreparedToolCall::new(args.clone()))
+    }
     fn preview(&self, args: &Value) -> Option<crate::agent::tools::ApprovalPreview> {
         let command = args.get("command")?.as_str()?;
         let dir = match args.get("cwd").and_then(|v| v.as_str()) {
@@ -4746,11 +4820,14 @@ impl Tool for ShellRun {
         })
     }
     fn description(&self) -> &str {
-        "Run shell in working dir for build/test/tools/file management; returns stdout/stderr + exit \
+        if shell_browser_policy() != ShellBrowserPolicy::Standalone {
+            return "Run quick workspace commands, returning stdout, stderr and exit code. Use dedicated file tools for inspection and a managed process for long jobs. Never launch browsers or drive the Desktop via shell. Use only the available Preview controls for requested browser interaction.";
+        }
+        "Run quick commands in the working directory. Returns stdout/stderr + exit \
          code. Open a known HTTP(S) URL with `start \"\" \"URL\"` on Windows, `open \"URL\"` on macOS, \
          or `xdg-open \"URL\"` on Linux. Use dedicated tools for read-only inspection. \
          Content search -> search_files. Timeout 120s (AIZEN_SHELL_TIMEOUT_SECS, \
-         10..3600) kills whole process tree. Long builds/servers/watchers -> process (uncapped). \
+         10..3600) kills whole process tree. Use a managed background tool for long jobs. \
          Destructive; user confirms."
     }
     fn parameters(&self) -> Value {
@@ -4790,10 +4867,8 @@ impl Tool for ShellRun {
     }
     fn execute(&self, args: &Value) -> Result<String> {
         let command = str_arg(args, "command")?;
+        shell_browser_policy().check(command, std::env::consts::OS)?;
         let browser_url = browser_open_url(command, std::env::consts::OS);
-        if browser_url.is_some() && crate::agent::computer::bound() {
-            bail!("Computer Use already has a target. Navigate in that same window or tab instead of launching an external browser.");
-        }
         let workspace_effect = browser_url.is_none();
         let ctx = crate::core::exec_ctx::current();
         if ctx.as_ref().is_some_and(|ctx| ctx.native_scope().is_some()) {
@@ -10458,7 +10533,7 @@ mod deferral_tests {
     }
 
     #[test]
-    fn unbound_computer_tools_are_deferred_without_dropping_open_browser() {
+    fn unbound_computer_tools_are_hidden_until_open_browser_succeeds() {
         struct Stub(&'static str);
         impl Tool for Stub {
             fn name(&self) -> &str {
@@ -10485,17 +10560,30 @@ mod deferral_tests {
         assert!(!adv(&r, "computer_observe"));
         assert!(!adv(&r, "computer_act"));
         assert!(adv(&r, "computer_open_browser"));
-        assert!(r.is_deferred("computer_observe"));
-        assert!(r.is_deferred("computer_act"));
+        assert!(!r.is_deferred("computer_observe"));
+        assert!(!r.is_deferred("computer_act"));
+        assert!(!r
+            .names()
+            .iter()
+            .any(|name| name == "computer_observe" || name == "computer_act"));
+        assert!(
+            crate::agent::tool_search::requested_tools(&r, "computer_observe computer_act")
+                .is_empty()
+        );
         let search = r.get("tool_search").expect("tool_search installed");
         let computer_hits = search
             .execute(&serde_json::json!({"query": "computer"}))
             .unwrap();
-        assert!(computer_hits.contains("computer_observe"));
-        assert!(computer_hits.contains("computer_act"));
+        assert!(!computer_hits.contains("computer_observe"));
+        assert!(!computer_hits.contains("computer_act"));
         let skill_hits = search
             .execute(&serde_json::json!({"query": "skill_save"}))
             .unwrap();
         assert!(skill_hits.contains("skill_save"));
+        let mut defs = r.defs();
+        assert!(crate::agent::promote_computer_surface_tools(
+            &mut r, &mut defs
+        ));
+        assert!(adv(&r, "computer_observe") && adv(&r, "computer_act"));
     }
 }

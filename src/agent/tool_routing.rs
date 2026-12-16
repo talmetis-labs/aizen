@@ -211,12 +211,12 @@ impl Group {
                  NEVER create, blank or overwrite a file through the shell — that loses data."
             }
             Group::Exec => {
-                "use the shell named in <environment>. It is fully available for builds, tests, git, \
-                 moving files, and for opening things — just run it rather than telling the user to. \
-                 Quote paths with spaces."
+                "use the shell named in <environment> for quick commands. Quote paths with spaces."
             }
             Group::LongRunning => {
-                "a dev server, watcher or long build belongs here rather than blocking the turn."
+                "start long builds, test suites, media exports, headless renders and servers here. \
+                 Continue independent work. Wait for completion or read new logs for readiness. \
+                 Verify artifacts before reporting success. Avoid polling and duplicate launches."
             }
             Group::Web => {
                 "only for what the repo and memory cannot answer. Batch distinct angles into one \
@@ -295,10 +295,11 @@ pub fn lane_for(name: &str) -> Option<Lane> {
         "reference_compare" | "reference_trace" => Lane::Todo,
         "file_edit" | "file_write" | "file_move" => Lane::FileWrite,
         "shell_run" => Lane::Shell,
-        "process" => Lane::Process,
+        "process" | "background_task" => Lane::Process,
         "web_search" | "web_fetch" | "web_crawl" => Lane::Web,
         "computer_observe"
         | "computer_act"
+        | "computer_open_browser"
         | "browser_navigate"
         | "browser_snapshot"
         | "browser_click"
