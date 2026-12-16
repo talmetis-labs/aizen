@@ -4329,7 +4329,12 @@ async fn execute_execution_calls_with_policy(
                                 } else {
                                     None
                                 };
-                                if let Some(error) = lease_error {
+                                // A correction may have arrived during approval or while
+                                // acquiring the worktree lease. Leave it for the next turn
+                                // boundary and settle this call without starting its worker.
+                                if let Some(error) = lease_error
+                                    .or_else(|| reflex_dispatch_error(cfg, name, &args.args))
+                                {
                                     tools::ToolOutcome::failed_with_effect_state(
                                         note_unrun_prepared_call(name, args, error, cfg),
                                         baseline_effect,
@@ -4850,12 +4855,26 @@ pub(crate) async fn execute_human_plan_migration(
     Ok(result.outcome.observation.text)
 }
 
+fn reflex_dispatch_error(
+    cfg: &AgentConfig,
+    name: &str,
+    args: &serde_json::Value,
+) -> Option<String> {
+    if !cfg.enable_steering || process_observation_or_cleanup(name, args) {
+        return None;
+    }
+    computer::pending_steer_error(computer::reflex_enabled()).map(str::to_owned)
+}
+
 fn gate_prepared_and_approve(
     tool: &dyn tools::Tool,
     prepared: &tools::PreparedToolCall,
     cfg: &AgentConfig,
 ) -> Option<String> {
     let args = &prepared.args;
+    if let Some(error) = reflex_dispatch_error(cfg, tool.name(), args) {
+        return Some(error);
+    }
     if !process_observation_or_cleanup(tool.name(), args)
         && process::check_background_effects().is_err()
     {

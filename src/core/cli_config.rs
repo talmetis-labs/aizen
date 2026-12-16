@@ -443,7 +443,17 @@ pub struct ResolvedEndpoint {
     pub model: String,
 }
 
+/// Desktop may pin its resolved account, endpoint and model for one agent
+/// process. Keep the full triple together, even for roles that use the same
+/// model alias on a different provider. This never grants tool or image access.
+pub(crate) fn reflex_route_pinned() -> bool {
+    std::env::var("AIZEN_REFLEX_PIN_ROUTE").as_deref() == Ok("1")
+}
+
 pub fn resolve_role(role: &str, main: &ResolvedEndpoint) -> ResolvedEndpoint {
+    if reflex_route_pinned() {
+        return main.clone();
+    }
     let up = role.to_ascii_uppercase();
     let cfg = load();
     let rc = cfg.roles.as_ref().and_then(|r| match role {
@@ -707,6 +717,9 @@ pub struct ModelEndpoint {
 /// This is what makes "assign a model to a sub-agent" work across providers: the model carries its
 /// own gateway with it instead of being sent to the parent's.
 pub fn endpoint_for_model(model: &str, caller: &ResolvedEndpoint) -> ResolvedEndpoint {
+    if reflex_route_pinned() {
+        return caller.clone();
+    }
     let cfg = load();
     let entry = cfg
         .model_endpoints
@@ -814,6 +827,9 @@ pub fn update_check_enabled(cfg: &CliConfig) -> bool {
 }
 
 pub fn role_configured(role: &str) -> bool {
+    if reflex_route_pinned() {
+        return false;
+    }
     let up = role.to_ascii_uppercase();
     if env_nonempty(&format!("AIZEN_{up}_MODEL")).is_some()
         || env_nonempty(&format!("AIZEN_{up}_BASE_URL")).is_some()
@@ -1411,6 +1427,9 @@ pub fn effort_model_in(cfg: &CliConfig, tier: &str) -> Option<String> {
 /// `ep` with its model swapped for the one `models_by_effort` names for `tier` — unchanged when
 /// the tier has no entry, is `None`, or names the model already in use.
 pub fn route_endpoint_for_effort(ep: &ResolvedEndpoint, tier: Option<&str>) -> ResolvedEndpoint {
+    if reflex_route_pinned() {
+        return ep.clone();
+    }
     let mut out = ep.clone();
     if let Some(model) = tier.and_then(|t| effort_model_in(&load(), t)) {
         out.model = model;
@@ -2816,6 +2835,38 @@ mod tests {
 #[cfg(test)]
 mod effort_routing_tests {
     use super::*;
+
+    #[test]
+    fn reflex_pinned_route_retains_selected_model_provider_and_account() {
+        let _home = crate::core::config::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _env = crate::core::config::EnvGuard::set([
+            ("AIZEN_REFLEX_PIN_ROUTE", "1"),
+            ("AIZEN_COMPUTER_USE_MODEL", "other"),
+            ("AIZEN_COMPUTER_USE_API_KEY", "other-key"),
+            ("AIZEN_COMPUTER_USE_BASE_URL", "https://other.invalid/v1"),
+            ("AIZEN_SUMMARIZER_MODEL", "other"),
+            ("AIZEN_MODEL_SELECTED_BASE_URL", "https://other.invalid/v1"),
+        ]);
+        let main = ResolvedEndpoint {
+            base_url: "https://selected.invalid/v1".into(),
+            api_key: "selected-key".into(),
+            model: "selected".into(),
+        };
+        assert!(!role_configured("computer_use"));
+        for resolved in [
+            resolve_role("computer_use", &main),
+            resolve_role("summarizer", &main),
+            route_endpoint_for_effort(&main, Some("low")),
+            subagent_endpoint(&main),
+            endpoint_for_model("other", &main),
+        ] {
+            assert_eq!(resolved.model, main.model);
+            assert_eq!(resolved.base_url, main.base_url);
+            assert_eq!(resolved.api_key, main.api_key);
+        }
+    }
 
     #[test]
     fn role_effort_parallel_snapshot_keeps_role_overrides_independent() {

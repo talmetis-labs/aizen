@@ -655,6 +655,9 @@ pub(crate) fn child_role_endpoint(
     model: Option<&str>,
     fallback: &crate::core::cli_config::ResolvedEndpoint,
 ) -> crate::core::cli_config::ResolvedEndpoint {
+    if crate::core::cli_config::reflex_route_pinned() {
+        return fallback.clone();
+    }
     let cfg = crate::core::cli_config::load();
     let canonical = crate::agent::roles::canonical(role)
         .map(|p| p.name)
@@ -686,6 +689,9 @@ pub(crate) fn child_specialist_endpoint(
     model: Option<&str>,
     fallback: &crate::core::cli_config::ResolvedEndpoint,
 ) -> crate::core::cli_config::ResolvedEndpoint {
+    if crate::core::cli_config::reflex_route_pinned() {
+        return fallback.clone();
+    }
     if let Some((_, mut ep)) = crate::core::cli_config::agent_route(&def.slug()) {
         if let Some(model) = model {
             ep.model = model.to_string();
