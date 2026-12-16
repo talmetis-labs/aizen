@@ -59,6 +59,7 @@ pub struct ImageDeliveryReceipt {
 }
 
 struct ImageRequestAuthority {
+    has_references: bool,
     ctx: crate::core::exec_ctx::ExecutionContext,
     base_url: String,
     model: String,
@@ -67,9 +68,7 @@ struct ImageRequestAuthority {
 
 impl ImageRequestAuthority {
     fn validate(&self) -> anyhow::Result<()> {
-        let Some(references) = self.ctx.references_checked()? else {
-            return Ok(());
-        };
+        let references = self.ctx.references_checked()?;
         let route = if crate::llm::oauth_codex::is_codex_base_url(&self.base_url) {
             anyhow::ensure!(
                 crate::llm::oauth_codex::load_token().is_some(),
@@ -85,7 +84,11 @@ impl ImageRequestAuthority {
             self.route.clone()
         };
         anyhow::ensure!(
-            route == self.route && references.scope().route.eq(&route),
+            route == self.route
+                && references.is_some() == self.has_references
+                && references
+                    .as_ref()
+                    .is_none_or(|refs| refs.scope().route.eq(&route)),
             "reference route/account changed; return to the controller for a fresh grant"
         );
         Ok(())
@@ -117,7 +120,9 @@ pub async fn with_image_delivery<T>(
     call: impl std::future::Future<Output = anyhow::Result<T>>,
 ) -> anyhow::Result<(T, ImageDeliveryReceipt)> {
     let references = ctx.references_checked()?;
-    let authority = references.as_ref().map(|_| ImageRequestAuthority {
+    let pinned = crate::core::cli_config::reflex_route_pinned();
+    let authority = (references.is_some() || pinned).then(|| ImageRequestAuthority {
+        has_references: references.is_some(),
         ctx: ctx.clone(),
         base_url: base_url.to_owned(),
         model: model.to_owned(),
@@ -128,6 +133,9 @@ pub async fn with_image_delivery<T>(
     });
     if let Some(authority) = &authority {
         authority.validate()?;
+        if pinned {
+            ctx.visual().check_pinned_route(&authority.route.account)?;
+        }
     }
     let send_policy = crate::llm::image_send::ImageSendPolicy::snapshot_environment();
     let mut original_reference_ids = BTreeSet::new();
@@ -196,6 +204,29 @@ pub fn validate_image_request() -> anyhow::Result<()> {
         .unwrap_or(Ok(()))
 }
 
+/// The OAuth store can change between obtaining the bearer and sending a retry.
+/// Check the actual account used for this request as well as the live grant.
+pub(super) fn validate_codex_image_request(
+    access: &str,
+    account: Option<&str>,
+) -> anyhow::Result<()> {
+    validate_image_request()?;
+    IMAGE_REQUEST
+        .try_with(|scope| {
+            if let Some(auth) = &scope.authority {
+                if crate::llm::oauth_codex::is_codex_base_url(&auth.base_url) {
+                    let account = codex_image_account(access, account);
+                    anyhow::ensure!(
+                        auth.route.account == image_route_hash(&auth.route.destination, &account),
+                        "Image request account changed. Start a fresh run and reselect references."
+                    );
+                }
+            }
+            Ok(())
+        })
+        .unwrap_or(Ok(()))
+}
+
 /// Selected references honor the frozen effective policy; capability is never disclosure consent.
 pub fn require_reference_vision(policy: VisionPolicy) -> anyhow::Result<()> {
     match policy {
@@ -211,7 +242,7 @@ pub fn require_reference_vision(policy: VisionPolicy) -> anyhow::Result<()> {
 
 pub fn validate_reference_vision(policy: VisionPolicy) -> anyhow::Result<()> {
     let selected = IMAGE_REQUEST
-        .try_with(|scope| scope.authority.is_some())
+        .try_with(|scope| scope.authority.as_ref().is_some_and(|a| a.has_references))
         .unwrap_or(false);
     if selected {
         require_reference_vision(policy)?;
@@ -560,6 +591,22 @@ impl ImageSelectionPlan {
             .enumerate()
             .filter(|(_, m)| m.role == "user")
         {
+            // A live history may retain input bytes even when a visual note was evicted.
+            // A new stamped turn must reselect them. An unstamped continuation can retry.
+            if !message.images.is_empty()
+                && (mi < plan.current_turn
+                    || (compact_references && policy != VisionPolicy::Supported))
+            {
+                plan.reasons
+                    .entry(mi)
+                    .or_default()
+                    .insert(if mi < plan.current_turn {
+                        "Earlier input pixels omitted. Reselect the files for this turn if needed."
+                    } else {
+                        "Input pixels omitted. This route has no confirmed vision support."
+                    });
+                continue;
+            }
             for (ii, url) in message.images.iter().enumerate() {
                 if message.visual_context.iter().any(|state| {
                     (state.releases_pixels() || (compact_references && state.omit_surface_replay()))
@@ -837,8 +884,16 @@ fn visual_descriptors_on_surface(
         };
         if omitted_screen {
             descriptor = descriptor.replacen("pixels active", "historical screen omitted", 1);
-        } else if historical_tool {
+        } else if historical_tool
+            || (!state.tool_image && projection.is_some_and(|(mi, plan)| mi < plan.current_turn))
+        {
             descriptor = descriptor.replacen("pixels active", "earlier turn, pixels omitted", 1);
+        } else if !state.tool_image
+            && message.role == "user"
+            && !delivered
+            && projection.is_some_and(|(mi, plan)| !plan.includes_user(mi, state.image_index))
+        {
+            descriptor = descriptor.replacen("pixels active", "pixels omitted", 1);
         } else if (surface_bound || compact_desktop_references()) && delivered {
             let reference = !state.tool_image
                 || message.tool_images[state.image_index]
@@ -1032,6 +1087,8 @@ async fn prepare_selected_images(
             validate_image_request()?;
             if let Some(preview) = preview {
                 previews.insert((mi, ii), preview);
+            } else if plan.surface_references {
+                anyhow::bail!("This animated reference exceeds the auto preview budget. Select a still frame or explicitly choose Original for this file.");
             }
             continue;
         }
@@ -1183,24 +1240,26 @@ pub fn effective_destination_key(base_url: &str, model: &str) -> String {
 pub fn effective_image_route_key(base_url: &str, model: &str, api_key: &str) -> String {
     let account = if crate::llm::oauth_codex::is_codex_base_url(base_url) {
         crate::llm::oauth_codex::load_token()
-            .map(|token| {
-                token
-                    .account_id
-                    .map(|id| format!("codex-account:{id}"))
-                    .unwrap_or_else(|| {
-                        format!(
-                            "codex-token:{}",
-                            crate::core::tool_media::sha256(token.access_token.as_bytes())
-                        )
-                    })
-            })
+            .map(|token| codex_image_account(&token.access_token, token.account_id.as_deref()))
             .unwrap_or_else(|| "codex-account-unavailable".to_owned())
     } else {
         crate::core::tool_media::sha256(api_key.as_bytes())
     };
-    crate::core::tool_media::sha256(
-        format!("{}\0{account}", effective_destination_key(base_url, model)).as_bytes(),
-    )
+    image_route_hash(&effective_destination_key(base_url, model), &account)
+}
+
+fn codex_image_account(access: &str, account: Option<&str>) -> String {
+    match account.filter(|id| !id.trim().is_empty()) {
+        Some(id) => format!("codex-account:{id}"),
+        None => format!(
+            "codex-token:{}",
+            crate::core::tool_media::sha256(access.as_bytes())
+        ),
+    }
+}
+
+fn image_route_hash(destination: &str, account: &str) -> String {
+    crate::core::tool_media::sha256(format!("{destination}\0{account}").as_bytes())
 }
 
 pub fn vision_policy_in(
@@ -1303,7 +1362,9 @@ pub(super) async fn prepare_wire_messages(
     destination: &str,
 ) -> anyhow::Result<(Vec<Message>, crate::core::media_budget::MediaLease)> {
     use super::image_send::{batch, ImageSendPolicy};
-    let plan = ImageSelectionPlan::new(messages, policy, Some(destination));
+    let surface_bound = crate::agent::computer::bound();
+    let plan =
+        ImageSelectionPlan::new_with_surface(messages, policy, Some(destination), surface_bound);
     validate_selection(&plan)?;
     validate_reference_vision(policy)?;
     let send_policy = request_send_policy();
@@ -1319,12 +1380,13 @@ pub(super) async fn prepare_wire_messages(
         })
         .sum();
     let lease = reserve_wire(&plan, user_uri_bytes)?;
-    let (projection, receipt) = project_messages_inner(
+    // Use the exact selection we budgeted and prepared, including across async transforms.
+    let (projection, receipt) = project_selected_messages(
         messages,
-        policy,
-        Some(destination),
+        &plan,
         Some(send_policy),
         Some(&previews),
+        surface_bound,
     );
     let shrinkable = (plan.surface_references || receipt.user_images.len() > 1)
         && receipt.user_images.iter().any(|r| {
@@ -1381,8 +1443,18 @@ fn project_messages_inner_with_surface(
     previews: Option<&BatchPreviews>,
     surface_bound: bool,
 ) -> (Projection, ImageDeliveryReceipt) {
-    let mut receipt = ImageDeliveryReceipt::default();
     let plan = ImageSelectionPlan::new_with_surface(messages, policy, destination, surface_bound);
+    project_selected_messages(messages, &plan, send_policy, previews, surface_bound)
+}
+
+fn project_selected_messages(
+    messages: &[Message],
+    plan: &ImageSelectionPlan,
+    send_policy: Option<crate::llm::image_send::ImageSendPolicy>,
+    previews: Option<&BatchPreviews>,
+    surface_bound: bool,
+) -> (Projection, ImageDeliveryReceipt) {
+    let mut receipt = ImageDeliveryReceipt::default();
     let mut selected = BTreeMap::<usize, Vec<(ProjectedToolImage, String)>>::new();
     for occurrence in &plan.tool_images {
         let image = &messages[occurrence.message_index].tool_images[occurrence.image_index];
@@ -1472,7 +1544,7 @@ fn project_messages_inner_with_surface(
             original,
             &mut descriptor_budget,
             surface_bound,
-            Some((index, &plan)),
+            Some((index, plan)),
         ) {
             let content = message.content.get_or_insert_with(String::new);
             if !content.is_empty() {
@@ -3169,6 +3241,60 @@ pub(crate) mod tests {
                 .is_empty()
         );
         assert_eq!(messages[0].images, vec![source; 4]);
+    }
+
+    #[test]
+    fn reflex_compact_user_images_require_current_turn_and_vision_even_without_notes() {
+        use crate::core::types::UserTurnId;
+        let mut earlier = Message::user_with_images("", vec![image(1).data_url()]);
+        earlier.user_turn_id = Some(UserTurnId::new().unwrap());
+        let mut current = Message::user_with_images("current", vec![image(2).data_url()]);
+        current.user_turn_id = Some(UserTurnId::new().unwrap());
+        let history = [earlier, current, Message::user("synthetic continuation")];
+        for bound in [true, false] {
+            let select = |policy| ImageSelectionPlan::select(&history, policy, None, bound, true);
+            let plan = select(VisionPolicy::Supported);
+            assert_eq!(plan.user_images, [(1, 0)]);
+            let (wire, _) = project_selected_messages(&history, &plan, None, None, bound);
+            assert!(wire.messages[0].images.is_empty());
+            assert!(wire.messages[0]
+                .content
+                .as_ref()
+                .unwrap()
+                .contains("Earlier input"));
+            assert_eq!(wire.messages[1].images, history[1].images);
+            assert!(select(VisionPolicy::Unknown).user_images.is_empty());
+            assert!(select(VisionPolicy::Unsupported).user_images.is_empty());
+        }
+        assert_eq!(
+            ImageSelectionPlan::select(&history, VisionPolicy::Supported, None, false, false)
+                .user_images
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn reflex_image_route_pins_account_per_execution_even_without_references() {
+        let mut visual = crate::core::visual_context::VisualContext::default();
+        let route = |key| effective_image_route_key("http://localhost:9000/v1", "fixture", key);
+        visual.check_pinned_route(&route("A")).unwrap();
+        visual.check_pinned_route(&route("A")).unwrap();
+        assert!(visual.check_pinned_route(&route("B")).is_err());
+        let mut other = crate::core::visual_context::VisualContext::default();
+        other.check_pinned_route(&route("B")).unwrap();
+        assert_eq!(
+            codex_image_account("old", Some("A")),
+            codex_image_account("new", Some("A"))
+        );
+        assert_ne!(
+            codex_image_account("same", Some("A")),
+            codex_image_account("same", Some("B"))
+        );
+        assert_ne!(
+            codex_image_account("old", None),
+            codex_image_account("new", Some(""))
+        );
     }
 
     #[test]

@@ -165,6 +165,8 @@ impl VisualRequirements {
 
 #[derive(Debug, Default)]
 pub struct VisualContext {
+    // Volatile, hashed endpoint/model/account. Never serialized or shared via the image cache.
+    pinned_route: Option<String>,
     entries: BTreeMap<String, Entry>,
     // The 32 live note slots can be displaced by pinned attachments before the
     // corresponding tool payloads are evicted. Keep only retained delivery keys,
@@ -181,6 +183,15 @@ fn valid_id(id: &str) -> bool {
 }
 
 impl VisualContext {
+    pub(crate) fn check_pinned_route(&mut self, route: &str) -> anyhow::Result<()> {
+        let pinned = self.pinned_route.get_or_insert_with(|| route.to_owned());
+        anyhow::ensure!(
+            pinned.as_str() == route,
+            "Image route/account changed during this run. Start a fresh run and reselect any references."
+        );
+        Ok(())
+    }
+
     #[cfg(test)]
     pub fn refresh(
         &mut self,

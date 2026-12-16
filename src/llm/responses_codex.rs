@@ -525,7 +525,7 @@ async fn stream_turn_at_projected(
         let (access, account) = &access_account;
         let headers = build_headers(access, account.as_deref(), session_id);
         let remaining = send_budget.saturating_sub(send_started.elapsed());
-        crate::llm::media::validate_image_request()?;
+        crate::llm::media::validate_codex_image_request(access, account.as_deref())?;
         super::delegated::before_send()?;
         crate::llm::media::record_wire_attempt();
         let resp = tokio::time::timeout(
