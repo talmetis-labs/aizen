@@ -75,3 +75,7 @@ jobs:
           gh release create "$tag" --repo "${{ github.repository }}" --title "$tag" \
             --notes "Automated build for $tag." 2>/dev/null || true
           gh release upload "$tag" "$ASSET" "$ASSET.sha256" --clobber --repo "${{ github.repository }}"
+          # Publish the tag's original notices once for all three binaries.
+          if [[ "${{ matrix.plat }}" == "linux-x86_64" ]]; then
+            gh release upload "$tag" LICENSE NOTICE --clobber --repo "${{ github.repository }}"
+          fi

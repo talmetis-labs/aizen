@@ -102,9 +102,20 @@ trước khi ký. Xem [CONTRIBUTING.md](CONTRIBUTING.md) (tiếng Anh).
 
 ## Giấy phép
 
-**[Apache License 2.0](LICENSE)** — mã nguồn mở, cho phép sử dụng thương mại. Hãy giữ nguyên giấy
-phép và các thông báo bản quyền, nêu rõ thay đổi của bạn, và chuyển kèm file [NOTICE](NOTICE). Kèm
-theo khoản cấp quyền sáng chế tường minh (§3).
+**[Apache License 2.0](LICENSE)** cho phép sử dụng thương mại và cấp quyền về sáng chế (Điều 3).
+Khi phân phối lại Aizen, hãy gửi kèm giấy phép và đánh dấu các tệp bạn đã sửa. Nếu phân phối
+bản phái sinh, bạn phải giữ các thông báo liên quan trong mã nguồn và ghi công theo
+[NOTICE](NOTICE) ở nơi người nhận đọc được (Điều 4). Cách đơn giản nhất là gửi kèm cả LICENSE
+và NOTICE. Điều 4(d) cũng cho phép đặt phần ghi công trong mã nguồn, tài liệu hoặc nơi giao diện
+thường hiển thị thông báo của bên thứ ba.
+
+Bạn có thể chép phần ghi công Aizen dưới đây từ [NOTICE](NOTICE) và giữ các thông báo khác có liên quan.
+
+> Aizen
+> Copyright 2026 Aizen authors
+>
+> This product includes software developed by the Aizen authors
+> (https://github.com/talmetis-labs/aizen).
 
 "Aizen" và logo là nhãn hiệu của các tác giả Aizen; §6 không cấp quyền nhãn hiệu, nên một fork không
 được tự nhận mình là Aizen. Các bản phát hành đến hết v0.5.5 dùng PolyForm Noncommercial; mọi bản sau
