@@ -53,7 +53,7 @@ use std::time::{Duration, Instant};
 /// **Same host is not same credential.** The two prefixes take different papers and neither error
 /// says so: the `ak_…` key on `/auth/*` is `401 {"error":"Not signed in"}`, and a session JWT buys
 /// nothing under `/v1/`. Merging the hosts removed a wrong-host bug, not the wrong-credential one.
-pub const DEFAULT_GATEWAY: &str = "https://aizen.talmetis.com";
+pub const DEFAULT_GATEWAY: &str = "https://talmetis.com";
 
 /// The `cli-config.json` profile a pin writes into unless the caller names another.
 pub const DEFAULT_PROFILE: &str = "aizen";
@@ -63,7 +63,7 @@ pub const DEFAULT_PROFILE: &str = "aizen";
 ///
 /// The live root is [`openai_base`], which honours `AIZEN_GATEWAY_URL`; this is only what a build
 /// with no override points at. A test keeps the two from drifting apart.
-pub const DEFAULT_OPENAI_BASE: &str = "https://aizen.talmetis.com/v1";
+pub const DEFAULT_OPENAI_BASE: &str = "https://talmetis.com/v1";
 
 /// Roots this project shipped before the two names became one. `api.talmetis.com` still answers
 /// `/v1/`, and copies pinned against it are in the field, so it stays RECOGNISED even though nothing
@@ -73,7 +73,12 @@ pub const DEFAULT_OPENAI_BASE: &str = "https://aizen.talmetis.com/v1";
 /// [`base_is_gateway`] fails silently in the false-negative direction: an unrecognised root turns an
 /// already-pinned machine's own endpoint into "somebody else's API", and what the person sees is a
 /// wizard asking for a key that does not exist, not a sentence about a host.
-const LEGACY_ROOTS: [&str; 2] = ["https://api.talmetis.com/v1", "https://api.talmetis.com"];
+const LEGACY_ROOTS: [&str; 4] = [
+    "https://aizen.talmetis.com/v1",
+    "https://aizen.talmetis.com",
+    "https://api.talmetis.com/v1",
+    "https://api.talmetis.com",
+];
 
 const START_ROUTE: &str = "/v1/device/start";
 const TOKEN_ROUTE: &str = "/v1/device/token";
@@ -506,7 +511,11 @@ fn base_is_gateway(base: &str, pin: Option<&Pin>) -> bool {
     if b.is_empty() {
         return false;
     }
-    if b == DEFAULT_OPENAI_BASE || b == openai_base(None) || LEGACY_ROOTS.contains(&b) {
+    if b == DEFAULT_GATEWAY
+        || b == DEFAULT_OPENAI_BASE
+        || b == openai_base(None)
+        || LEGACY_ROOTS.contains(&b)
+    {
         return true;
     }
     let same = |u: &str| {
@@ -2244,7 +2253,11 @@ mod tests {
 
         // The root this build ships with, with and without a pin.
         assert!(base_is_gateway(DEFAULT_OPENAI_BASE, None));
+        assert_eq!(DEFAULT_OPENAI_BASE, "https://talmetis.com/v1");
+        assert!(base_is_gateway("https://talmetis.com", None));
         assert!(base_is_gateway("https://aizen.talmetis.com/v1/", None));
+        assert!(base_is_gateway("https://aizen.talmetis.com", None));
+        assert!(!base_is_gateway("https://talmetis.com.example/v1", None));
 
         // The root shipped before the two names merged. Nothing dials it now, but machines pinned
         // against it are still running, and their own endpoint must not read as a stranger's.

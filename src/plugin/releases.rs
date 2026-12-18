@@ -17,7 +17,7 @@ use url::Url;
 
 // Stable IPC channel identifier used by installed Desktop clients.
 pub(crate) const REPOSITORY: &str = "talmetis-labs/aizen-mnemos-releases";
-pub(crate) const CHANNEL: &str = "https://aizen.talmetis.com/downloads/mnemos";
+pub(crate) const CHANNEL: &str = "https://talmetis.com/downloads/mnemos";
 const TARGETS: [&str; 3] = [
     "aarch64-apple-darwin",
     "x86_64-pc-windows-msvc",

@@ -7,6 +7,13 @@ development log lives in that monorepo's history.
 
 ## [Unreleased]
 
+## [0.7.15] — 2026-12-18
+
+- Run approved Reflex background jobs in dedicated workers with a compatible Aizen Desktop. Keep ordinary workspace jobs independent of Computer Use permissions.
+- Match browser tools to the active grant, check for interruptions between actions and avoid opening an external browser when Preview owns the task.
+- Limit repeated visual context and keep reference images scoped to the selected account.
+- Use talmetis.com for new sign-ins, model requests and the Mnemos release catalog. Keep existing gateway pins and explicit endpoint overrides.
+
 ## [0.7.14] — 2026-12-14
 
 - Reduce repeated image payloads and compact older tool exchanges locally when possible. Preserve recent actions, pinned references and user instructions.

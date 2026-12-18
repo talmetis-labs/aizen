@@ -69,7 +69,7 @@ aizen plugin update mnemos --version X.Y.Z --sha256 <64-lowercase-hex> --yes
 aizen plugin recover-update mnemos
 ```
 
-Core reads the anonymous release catalog at `https://aizen.talmetis.com/downloads/mnemos/releases.json`. Checks display verified installed and downloadable versions separately and do not execute
+Core reads the anonymous release catalog at `https://talmetis.com/downloads/mnemos/releases.json`. Checks display verified installed and downloadable versions separately and do not execute
 providers, create Memory data or change provider configuration. For an installed Mnemos, startup
 performs a bounded nonblocking availability check on the same 24-hour cadence as Aizen's updater.
 `update_check: false` or `AIZEN_NO_UPDATE_CHECK=1` disables automatic checks; explicit checks still

@@ -33,7 +33,7 @@ dependencies = [
 
 [[package]]
 name = "aizen"
-version = "0.7.14"
+version = "0.7.15"
 dependencies = [
  "anyhow",
  "arboard",
