@@ -2297,8 +2297,20 @@ mod tests {
         ));
         // The pairing domain still counts, and case never decided a host.
         assert!(url_hits_gateway(
-            "https://Aizen.Talmetis.com/v1/device/token",
+            "https://Talmetis.COM/v1/device/token",
             Some(&pin),
+            gw
+        ));
+
+        // A legacy endpoint belongs to an existing pin, not every new session.
+        let old_request = "https://Aizen.Talmetis.com/v1/device/token";
+        assert!(!url_hits_gateway(old_request, Some(&pin), gw));
+        let mut legacy = split_host_pin();
+        legacy.gateway = "https://aizen.talmetis.com".into();
+        assert!(url_hits_gateway(old_request, Some(&legacy), gw));
+        assert!(!url_hits_gateway(
+            "https://talmetis.com.example/v1/device/token",
+            Some(&legacy),
             gw
         ));
 
