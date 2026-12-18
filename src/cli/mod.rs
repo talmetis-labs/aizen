@@ -4,6 +4,7 @@
 pub mod account_cmd;
 pub mod agents_cmd;
 pub mod apps;
+mod background_task;
 pub mod codebase_cmd;
 pub mod compact;
 pub mod coop_cmd;

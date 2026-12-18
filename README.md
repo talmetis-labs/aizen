@@ -97,9 +97,21 @@ Apache-2.0, and §3 also grants the maintainer the right to license contribution
 before you sign. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
-**[Apache License 2.0](LICENSE)** — open source, commercial use allowed. Keep the license and
-copyright notices, state your changes, and pass along the [NOTICE](NOTICE) file. Includes an express
-patent grant (§3).
+**[Apache License 2.0](LICENSE)** allows commercial use and includes a patent grant (§3).
+When redistributing Aizen, include the license and mark the files you changed. When distributing a
+derivative work, retain applicable notices in the source and reproduce the relevant credits from
+[NOTICE](NOTICE) in a readable form (§4). The simplest way is to ship LICENSE and NOTICE together.
+Section 4(d) also allows the credits in the source, documentation or a display that normally shows
+third-party notices.
+
+Use this attribution from [NOTICE](NOTICE) for Aizen and retain any other applicable notices.
+
+> Aizen
+> Copyright 2026 Aizen authors
+>
+> This product includes software developed by the Aizen authors
+> (https://github.com/talmetis-labs/aizen).
+
 "Aizen" and the logo are trademarks of the Aizen authors; §6 grants no trademark rights, so a fork
 must not present itself as Aizen. Rebranding a fork is allowed — the code is yours — but it means
 following the checklist in [TRADEMARK.md](TRADEMARK.md), not running a find-and-replace. Releases up

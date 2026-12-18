@@ -97,10 +97,20 @@ fn suppress_hard_error_dialogs() {
 #[cfg(not(windows))]
 fn suppress_hard_error_dialogs() {}
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     crate::ui::tui::install_panic_hook();
     suppress_hard_error_dialogs();
+    // A single approved Desktop job uses pipes only. Take its one-shot grant before starting
+    // runtime threads or any process that could inherit the environment.
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == "--reflex-worker") && args.next().is_none() {
+        return agent::process::reflex_worker::serve();
+    }
+    cli_main()
+}
+
+#[tokio::main]
+async fn cli_main() -> Result<()> {
     let mut cli = Cli::try_parse().unwrap_or_else(|error| {
         crate::core::provider_key::handle_parse_error(error, std::env::args_os().skip(1))
     });

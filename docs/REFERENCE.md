@@ -627,7 +627,7 @@ aizen gateway env               # the two base URLs, for a tool that is not this
 aizen gateway logout            # drop the local key
 ```
 
-One domain is all the CLI knows: `https://aizen.talmetis.com`, overridable with `AIZEN_GATEWAY_URL`
+One domain is all the CLI knows: `https://talmetis.com`, overridable with `AIZEN_GATEWAY_URL`
 (falling back to `OMNIROUTE_PUBLIC_API_BASE_URL`). The page you open comes back from the gateway —
 nothing here builds a URL.
 

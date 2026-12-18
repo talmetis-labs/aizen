@@ -691,6 +691,14 @@ pub(crate) fn block_for_tool<T>(f: impl std::future::Future<Output = Result<T>>)
 /// read one consistent snapshot.
 pub type DeferredSurface = (Vec<String>, Vec<(String, usize)>);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Visibility {
+    Advertised,
+    Deferred,
+    /// Held for a successful grant handshake. Excluded from discovery and the skills catalog.
+    PendingGrant,
+}
+
 /// One registry slot: the tool plus how it is surfaced to the model.
 ///
 /// `deferred` tools are REGISTERED but not ADVERTISED: they execute normally when called by name,
@@ -700,7 +708,7 @@ pub type DeferredSurface = (Vec<String>, Vec<(String, usize)>);
 #[derive(Clone)]
 struct Entry {
     tool: std::sync::Arc<dyn Tool>,
-    deferred: bool,
+    visibility: Visibility,
     /// Where a deferred tool came from (the MCP server key) — feeds the per-server counts in the
     /// prompt's deferred-surface note. Keep it for eager MCP tools in case a request defers them.
     origin: Option<String>,
@@ -728,7 +736,7 @@ impl ToolRegistry {
     pub(super) fn register_from(&mut self, tool: Box<dyn Tool>, origin: Option<String>) {
         self.tools.push(Entry {
             tool: std::sync::Arc::from(tool),
-            deferred: false,
+            visibility: Visibility::Advertised,
             origin,
         });
     }
@@ -741,7 +749,7 @@ impl ToolRegistry {
     pub fn register_deferred(&mut self, tool: std::sync::Arc<dyn Tool>, origin: String) {
         self.tools.push(Entry {
             tool,
-            deferred: true,
+            visibility: Visibility::Deferred,
             origin: Some(origin),
         });
     }
@@ -762,7 +770,7 @@ impl ToolRegistry {
     pub(crate) fn is_deferred(&self, name: &str) -> bool {
         self.tools
             .iter()
-            .any(|e| e.deferred && e.tool.name() == name)
+            .any(|e| e.visibility == Visibility::Deferred && e.tool.name() == name)
     }
 
     /// Look up a tool by exact name.
@@ -788,17 +796,18 @@ impl ToolRegistry {
     pub fn defs(&self) -> Vec<ToolDef> {
         self.tools
             .iter()
-            .filter(|e| !e.deferred && e.tool.name() != "image_context")
+            .filter(|e| e.visibility == Visibility::Advertised && e.tool.name() != "image_context")
             .map(|e| ToolDef::function(e.tool.name(), e.tool.description(), e.tool.parameters()))
             .collect()
     }
 
-    /// EVERY registered tool name (advertised + deferred), in registration order — the dispatchable
+    /// Every available tool name (advertised + deferred), in registration order — the dispatchable
     /// surface. The skills `requires:` gate uses this: a skill whose tool is deferred still works,
     /// because a deferred tool is callable once discovered.
     pub fn names(&self) -> Vec<String> {
         self.tools
             .iter()
+            .filter(|e| e.visibility != Visibility::PendingGrant)
             .map(|e| e.tool.name().to_string())
             .collect()
     }
@@ -808,7 +817,7 @@ impl ToolRegistry {
     pub fn advertised_names(&self) -> Vec<String> {
         self.tools
             .iter()
-            .filter(|e| !e.deferred && e.tool.name() != "image_context")
+            .filter(|e| e.visibility == Visibility::Advertised && e.tool.name() != "image_context")
             .map(|e| e.tool.name().to_string())
             .collect()
     }
@@ -818,7 +827,11 @@ impl ToolRegistry {
     pub fn deferred_summary(&self) -> Option<DeferredSurface> {
         let mut names = Vec::new();
         let mut by_origin: Vec<(String, usize)> = Vec::new();
-        for e in self.tools.iter().filter(|e| e.deferred) {
+        for e in self
+            .tools
+            .iter()
+            .filter(|e| e.visibility == Visibility::Deferred)
+        {
             names.push(e.tool.name().to_string());
             let origin = e.origin.clone().unwrap_or_default();
             match by_origin.iter_mut().find(|(o, _)| *o == origin) {
@@ -852,15 +865,26 @@ impl ToolRegistry {
     /// returning its handle for the `tool_search` index. `None` when no tool has that name.
     pub fn defer(&mut self, name: &str, origin: &str) -> Option<std::sync::Arc<dyn Tool>> {
         let e = self.tools.iter_mut().find(|e| e.tool.name() == name)?;
-        e.deferred = true;
+        if e.visibility == Visibility::PendingGrant {
+            return None;
+        }
+        e.visibility = Visibility::Deferred;
         e.origin.get_or_insert_with(|| origin.to_owned());
         Some(e.tool.clone())
+    }
+
+    pub(super) fn hold_for_grant(&mut self, names: &[&str]) {
+        for entry in &mut self.tools {
+            if names.contains(&entry.tool.name()) {
+                entry.visibility = Visibility::PendingGrant;
+            }
+        }
     }
 
     pub(crate) fn advertise(&mut self, names: &[&str]) {
         for entry in &mut self.tools {
             if names.contains(&entry.tool.name()) {
-                entry.deferred = false;
+                entry.visibility = Visibility::Advertised;
             }
         }
     }
@@ -869,7 +893,7 @@ impl ToolRegistry {
     pub fn deferred_entries(&self) -> Vec<(std::sync::Arc<dyn Tool>, String)> {
         self.tools
             .iter()
-            .filter(|e| e.deferred)
+            .filter(|e| e.visibility == Visibility::Deferred)
             .map(|e| (e.tool.clone(), e.origin.clone().unwrap_or_default()))
             .collect()
     }

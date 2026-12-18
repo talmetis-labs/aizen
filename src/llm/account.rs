@@ -8,7 +8,7 @@
 //!   * `/auth/*` — a session JWT from `POST /auth/login`. Plans, combos, marketplace model
 //!     subscriptions, paid plugins, and your own BYOK endpoints.
 //!
-//! Both prefixes answer on `aizen.talmetis.com`, so the doors are told apart by PREFIX, not by
+//! Both prefixes answer on `talmetis.com`, so the doors are told apart by PREFIX, not by
 //! domain. Presenting the wrong paper is the mistake that survives the hosts being merged, and it
 //! does not say what is wrong: a gateway key on `/auth/*` gives `401 {"error":"Not signed in"}`,
 //! which reads as "you never logged in" when it means "wrong KIND of credential", and sends people
@@ -58,7 +58,7 @@ use std::time::Duration;
 /// The web host: where `/auth/*` lives. The same name as [`crate::llm::gateway::DEFAULT_GATEWAY`],
 /// which serves `/v1/*` — one domain, two prefixes, two credentials. Separate constants on purpose:
 /// an override may move either one alone.
-pub const DEFAULT_WEB: &str = "https://aizen.talmetis.com";
+pub const DEFAULT_WEB: &str = "https://talmetis.com";
 
 const LOGIN_ROUTE: &str = "/auth/login";
 const ME_ROUTE: &str = "/auth/me";

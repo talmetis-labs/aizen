@@ -651,6 +651,17 @@ pub(crate) fn computer_observation_with_meta(
     start_stdin_reader();
     let (id, rx) = {
         let mut run = lock();
+        // Final admission at the same event boundary that publishes
+        // steer_queued. A request already sent still needs a host receipt.
+        anyhow::ensure!(
+            !approval_interrupted(),
+            "computer request cancelled before dispatch"
+        );
+        if let Some(error) =
+            crate::agent::computer::pending_steer_error(crate::agent::computer::reflex_enabled())
+        {
+            anyhow::bail!(error);
+        }
         let id = format!("computer-{}", uuid(&mut run));
         let rx = run
             .register_waiter(&id)
@@ -668,7 +679,7 @@ pub(crate) fn computer_observation_with_meta(
     let result = loop {
         if approval_interrupted() || Instant::now() >= deadline {
             break Err(anyhow::anyhow!(
-                "computer request interrupted; observe again before any further action"
+                "computer request interrupted. Its effect is unknown. Observe again before any further action and never repeat an unverified input."
             ));
         }
         match rx.recv_timeout(std::time::Duration::from_millis(80)) {

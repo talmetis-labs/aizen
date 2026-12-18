@@ -387,8 +387,8 @@ fn anonymous_transport_accepts_only_the_first_party_catalog_and_versioned_assets
     .is_ok());
     for bad in [
         file.replace("https://", "http://"),
-        file.replace("aizen.talmetis.com", "aizen.talmetis.com.example"),
-        file.replace("aizen.talmetis.com", "user@aizen.talmetis.com"),
+        file.replace("talmetis.com", "talmetis.com.example"),
+        file.replace("talmetis.com", "user@talmetis.com"),
         format!("{file}?token=1"),
         format!("{file}#fragment"),
         asset_url("0.1.1", "extra.zip"),

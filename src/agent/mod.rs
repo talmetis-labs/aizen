@@ -158,6 +158,9 @@ fn shell_line(os: &str) -> &'static str {
             "powershell — $env:VAR, chain with `;` and `if ($?) { }`, Test-Path, backtick escapes; \
              no bash-isms, and `&&`/`||` are not available"
         }
+        _ if builtin::shell_browser_policy() != builtin::ShellBrowserPolicy::Standalone => {
+            "sh (POSIX) — $VAR, chain with `&&`, `test -f`"
+        }
         "macos" => "sh (POSIX) — $VAR, chain with `&&`, `test -f`; open a file/URL with `open`",
         _ => "sh (POSIX) — $VAR, chain with `&&`, `test -f`; open a file/URL with `xdg-open`",
     }
@@ -3221,8 +3224,9 @@ where
             tc.function.name == "computer_open_browser"
                 && !result_is_failure(registry, &tc.function.name, result)
         });
-        let promoted_computer =
-            opened_browser && promote_computer_surface_tools(registry, &mut defs);
+        let promoted_computer = opened_browser
+            && computer::bound()
+            && promote_computer_surface_tools(registry, &mut defs);
         let matched: Vec<_> = calls
             .iter()
             .zip(&results)
@@ -4235,12 +4239,23 @@ async fn execute_execution_calls_with_policy(
                                 }.err().map(|error| {
                                     format!("error: approved managed destination unavailable: {error}")
                                 }));
+                                // Desktop starts a separate Core worker, which must hold its own
+                                // writer lease. Never deadlock on a lease already owned by this turn.
+                                if placement_error.is_none()
+                                    && writer_lease.is_some()
+                                    && name == "background_task"
+                                    && args.args["action"] == "start"
+                                {
+                                    placement_error = Some("error: this turn already owns the workspace. Nothing was submitted. Use process for this job under the same owner.".into());
+                                }
                                 let target_dir = tool.workspace_target_prepared(args);
                                 let resource_only = cfg.exec_ctx.native_scope().is_some()
                                     || builtin::plan_write_proof(args).is_some_and(|proof| {
                                         proof.check_prepared(&cfg.exec_ctx, args).is_ok()
                                     })
-                                    || matches!(tool.name(), "native_owner_undo" | "git_change")
+                                    // Desktop's Core worker takes and holds the ordinary process
+                                    // writer lease itself. Taking it here too would self-deadlock.
+                                    || matches!(tool.name(), "native_owner_undo" | "git_change" | "background_task")
                                     || (args.delegation.is_some()
                                         && matches!(tool.name(), "task" | "workflow"));
                                 let background_active = matches!(
@@ -4257,7 +4272,10 @@ async fn execute_execution_calls_with_policy(
                                     && cfg.exec_ctx.native_scope().is_none()
                                     && !matches!(
                                         tool.name(),
-                                        "native_owner_undo" | "process" | "shell_run"
+                                        "native_owner_undo"
+                                            | "process"
+                                            | "shell_run"
+                                            | "background_task"
                                     )
                                     && cfg.enable_verify_gate
                                     && verify_baseline.is_none()
@@ -4329,7 +4347,12 @@ async fn execute_execution_calls_with_policy(
                                 } else {
                                     None
                                 };
-                                if let Some(error) = lease_error {
+                                // A correction may have arrived during approval or while
+                                // acquiring the worktree lease. Leave it for the next turn
+                                // boundary and settle this call without starting its worker.
+                                if let Some(error) = lease_error
+                                    .or_else(|| reflex_dispatch_error(cfg, name, &args.args))
+                                {
                                     tools::ToolOutcome::failed_with_effect_state(
                                         note_unrun_prepared_call(name, args, error, cfg),
                                         baseline_effect,
@@ -4850,12 +4873,26 @@ pub(crate) async fn execute_human_plan_migration(
     Ok(result.outcome.observation.text)
 }
 
+fn reflex_dispatch_error(
+    cfg: &AgentConfig,
+    name: &str,
+    args: &serde_json::Value,
+) -> Option<String> {
+    if !cfg.enable_steering || process_observation_or_cleanup(name, args) {
+        return None;
+    }
+    computer::pending_steer_error(computer::reflex_enabled()).map(str::to_owned)
+}
+
 fn gate_prepared_and_approve(
     tool: &dyn tools::Tool,
     prepared: &tools::PreparedToolCall,
     cfg: &AgentConfig,
 ) -> Option<String> {
     let args = &prepared.args;
+    if let Some(error) = reflex_dispatch_error(cfg, tool.name(), args) {
+        return Some(error);
+    }
     if !process_observation_or_cleanup(tool.name(), args)
         && process::check_background_effects().is_err()
     {
@@ -5415,6 +5452,7 @@ fn run_prepared_tool_body_cached(
                     | "git_inspect"
                     | "git_change"
                     | "process"
+                    | "background_task"
                     | "symbol_replace"
                     | "symbol_insert"
             ) || tool.name().starts_with("lsp_")

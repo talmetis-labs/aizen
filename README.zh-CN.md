@@ -100,8 +100,18 @@ aizen            # 直接进入 REPL,开始输入
 
 ## 许可证
 
-**[Apache License 2.0](LICENSE)**——开源,允许商业使用。请保留许可证与版权声明、注明你的
-修改,并随附 [NOTICE](NOTICE) 文件。其中包含明确的专利授权(第 3 条)。
+**[Apache License 2.0](LICENSE)** 允许商业使用，并包含专利授权（第 3 条）。
+再分发 Aizen 时，请附上许可证并标明修改过的文件。分发衍生作品时，须在源码中保留相关声明，
+并以可读的形式保留 [NOTICE](NOTICE) 中适用的署名（第 4 条）。最简单的做法是随附 LICENSE
+和 NOTICE。第 4(d) 条也允许将署名放在源码、文档或通常显示第三方声明的界面中。
+
+以下是可直接复制的 Aizen 署名，摘自 [NOTICE](NOTICE)。请一并保留其他相关声明。
+
+> Aizen
+> Copyright 2026 Aizen authors
+>
+> This product includes software developed by the Aizen authors
+> (https://github.com/talmetis-labs/aizen).
 
 "Aizen" 与 logo 是 Aizen 作者的商标;第 6 条未授予任何商标权,因此分叉版本不得以 Aizen 的
 名义呈现。v0.5.5 及之前的版本采用 PolyForm Noncommercial 许可证;之后的全部版本均为
